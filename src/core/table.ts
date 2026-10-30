@@ -16,7 +16,7 @@ import { serialize, deserialize } from "./serializer.js";
 import { KvdbError } from "./errors.js";
 import { toPhysicalKey, toUserKey, toPhysicalPrefix, namespacePrefix } from "./key.js";
 import type { KeyScope } from "./key.js";
-import { parseWhere, parseSchemaWhere, parseFindOptions } from "../query/parser.js";
+import { parseWhere, parseSchemaWhere, parseFindOptions, parsePath } from "../query/parser.js";
 import { collectFieldPaths } from "../query/paths.js";
 import type { HookRuntime } from "../plugins/runtime.js";
 import type { AutoIndexManager } from "./auto-index.js";
@@ -1456,15 +1456,26 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     const initial = options.default ?? 0;
     let finalValue = 0;
 
+    let pathSegments: string[] | undefined;
+    if (options.path) {
+      const parsed = parsePath(options.path);
+      pathSegments = parsed.segments.map((seg) => {
+        const segKey = "index" in seg ? String(seg.index) : seg.key;
+        if (segKey === "__proto__" || segKey === "constructor" || segKey === "prototype") {
+          throw new KvdbError("CONFIG", `Invalid path segment "${segKey}": prototype pollution prevention`);
+        }
+        return segKey;
+      });
+    }
+
     await this.update(
       key,
       (curr: any) => {
-        if (options.path) {
+        if (pathSegments && pathSegments.length > 0) {
           const obj = (curr && typeof curr === "object" && !Array.isArray(curr)) ? { ...curr } : {};
-          const segments = options.path.split(".");
           let target = obj;
-          for (let i = 0; i < segments.length - 1; i++) {
-            const seg = segments[i]!;
+          for (let i = 0; i < pathSegments.length - 1; i++) {
+            const seg = pathSegments[i]!;
             if (!target[seg] || typeof target[seg] !== "object" || Array.isArray(target[seg])) {
               target[seg] = {};
             } else {
@@ -1472,7 +1483,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
             }
             target = target[seg];
           }
-          const lastSeg = segments[segments.length - 1]!;
+          const lastSeg = pathSegments[pathSegments.length - 1]!;
           const currentNum = typeof target[lastSeg] === "number"
             ? target[lastSeg]
             : (Number(target[lastSeg]) || initial);

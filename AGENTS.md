@@ -133,7 +133,7 @@ git commit -m "feat: <描述当前步骤>"
 
 ## 7. 技术基线(本项目已确认)
 
-- Node.js v24+(开发机 v24.2),pnpm 10.x,TypeScript 5.8。
+- Node.js v24+ / v26+ (开发机 v26.12, better-sqlite3 13.x), pnpm 10.x, TypeScript 5.8。
 - 包管理器:**pnpm**。
 - 模块格式:ESM(`"type": "module"`),同时产出 ESM + CJS + `.d.ts`(由 tsup/构建工具)。
 - 装饰器:**TC39 标准装饰器**(TS 5.x 原生),**不**用 `experimentalDecorators`。

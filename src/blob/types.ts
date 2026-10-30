@@ -24,4 +24,10 @@ export interface BlobOptions {
    * Optional TTL for the blob in milliseconds.
    */
   ttlMs?: number;
+
+  /**
+   * Maximum allowed blob size in bytes before rejecting with KvdbError.
+   * Default: 100 MB (104,857,600 bytes). Set 0 or Infinity to disable limit.
+   */
+  maxBlobSize?: number;
 }

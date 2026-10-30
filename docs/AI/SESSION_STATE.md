@@ -7,13 +7,34 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: 中长期高价值进阶功能落地 (软删除、PubSub、分块Blob、可观测性) (TASK-036-ADVANCED-PRODUCTIVITY-EXTENSIONS)
-- **当前 Task**: 实施 Table 软删除与恢复、跨实例 Pub/Sub 与 Table.watch、大对象分块存储 Chunked Blob、内置 Metrics 与可观测性钩子
-- **当前状态**: **DONE** (代码实现、类型契约、304 个单元测试全量绿灯、26 个官方示例全量绿灯、规范与 SKILL 技能库已同步完成)
+- **当前 Goal**: Node.js 26 生态升级与生产审计全面优化落地 (TASK-037-NODE26-AND-PRODUCTION-AUDIT-OPTIMIZATIONS)
+- **当前 Task**: 升级 better-sqlite3 13.x 原生适配 Node 26、跨实例 PubSub 轮询 B-Tree 物理索引优化、Table.increment 路径白名单与防原型污染加固、Chunked Blob 100MB 上限 DoS 防护
+- **当前状态**: **DONE** (代码实现、类型契约、311 个单元测试全量绿灯、26 个官方示例全量绿灯、构建打包正常、事实来源文档同步完成)
 
 ---
 
-## 2. 本次任务交付清单 (TASK-036-ADVANCED-PRODUCTIVITY-EXTENSIONS)
+## 2. 本次任务交付清单 (TASK-037-NODE26-AND-PRODUCTION-AUDIT-OPTIMIZATIONS)
+
+1. **Node.js 26 生态升级与原生依赖编译配置 (`package.json`, `AGENTS.md`, `docs/AI/DECISIONS.md`)**:
+   - `better-sqlite3` 升级至最新 `^13.0.3`，彻底解决 Node 26.12 上因 V8 API 变更（`GetPrototype` -> `GetPrototypeV2` 等）导致的 native compilation 失败问题。
+   - 在 `package.json` 的 `pnpm.onlyBuiltDependencies` 中配置 `"better-sqlite3"`，确保现代 pnpm 环境顺利执行构建脚本。
+   - 在 Node.js v26.12.1 环境下，311 个自动化测试与 26 个实战用例 100% 全绿通过。
+2. **Pub/Sub 跨实例轮询 B-Tree 物理索引优化 (`src/pubsub/pubsub.ts`)**:
+   - 在 `PubSubManager.ensurePolling()` 中自动为内部事件表建立 `timestamp` 物理索引 (`eventTable.ensureIndex("timestamp")`)。
+   - 将每 50ms 轮询从无索引的“全表扫描”优化为原生 B-Tree 索引点查与范围扫描，显著降低底层数据库在高并发场景下的 CPU 与 I/O 消耗。
+3. **`Table.increment` 属性路径白名单与防原型污染加固 (`src/core/table.ts`)**:
+   - 在 `increment` 处理 `options.path` 时引入 `parsePath` 语法与字符集白名单校验（`/^[A-Za-z0-9_$-]+$/`）。
+   - 强力校验并拦截 `__proto__`, `constructor`, `prototype` 等敏感属性名，彻底杜绝对象原型链篡改与属性注入隐患。
+4. **Chunked Blob 100MB 单包上限与 DoS 防护 (`src/blob/blob.ts`, `src/blob/types.ts`)**:
+   - `BlobOptions` 增加 `maxBlobSize?: number` 配置项（默认 100MB，支持 0/Infinity 关闭上限）。
+   - 上传超大 Buffer 前快速执行长度校验并明确抛出 `KvdbError("CONFIG", ...)`，防止无界超大文件导致底层数十万分块写入击穿连接池与耗尽内存。
+5. **针对性单元测试与回归保障**:
+   - 新增 `test/unit/node26-and-audit-optimizations.test.ts`，涵盖全部 4 大加固维度的 7 项深度测试用例。
+   - 全量 311 项测试套件 100% 绿灯，构建打包平稳。
+
+---
+
+## 3. 前次任务交付清单 (TASK-036-ADVANCED-PRODUCTIVITY-EXTENSIONS)
 
 1. **逻辑软删除与数据恢复 (`src/core/table.ts`)**:
    - `softDelete: true` 配置开关：在所有数据库（SQLite 含 `:memory:`、PostgreSQL、MySQL、MongoDB、Redis）上统一实现逻辑软删除。

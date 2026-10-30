@@ -24,6 +24,7 @@ export class PubSubManager {
   private lastProcessedTimestamp = Date.now();
   private readonly pollIntervalMs: number;
   private isClosed = false;
+  private indexEnsured = false;
 
   constructor(db: KVDB, options: PubSubOptions = {}) {
     this.db = db;
@@ -125,6 +126,10 @@ export class PubSubManager {
 
   private ensurePolling(): void {
     if (this.pollTimer || this.isClosed) return;
+    if (!this.indexEnsured) {
+      this.indexEnsured = true;
+      this.eventTable.ensureIndex("timestamp").catch(() => {});
+    }
     this.pollTimer = setInterval(() => {
       this.pollEvents().catch(() => {});
     }, this.pollIntervalMs);

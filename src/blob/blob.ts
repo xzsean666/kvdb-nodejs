@@ -1,8 +1,10 @@
 // Chunked Blob Storage implementation (docs/SPEC.md §25)
 import type { Table } from "../core/table.js";
 import type { BlobMeta, BlobOptions } from "./types.js";
+import { KvdbError } from "../core/errors.js";
 
 const DEFAULT_CHUNK_SIZE = 256 * 1024; // 256 KB
+const DEFAULT_MAX_BLOB_SIZE = 100 * 1024 * 1024; // 100 MB
 
 export class BlobStorage {
   /**
@@ -19,6 +21,14 @@ export class BlobStorage {
       : Buffer.isBuffer(data)
         ? data
         : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+
+    const maxBlobSize = options.maxBlobSize !== undefined ? options.maxBlobSize : DEFAULT_MAX_BLOB_SIZE;
+    if (maxBlobSize > 0 && buffer.length > maxBlobSize) {
+      throw new KvdbError(
+        "CONFIG",
+        `Blob size ${buffer.length} bytes exceeds maximum allowed limit of ${maxBlobSize} bytes`,
+      );
+    }
 
     const chunkSize = options.chunkSize && options.chunkSize > 0
       ? options.chunkSize

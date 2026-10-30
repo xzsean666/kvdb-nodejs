@@ -181,6 +181,16 @@
   1. **Table 实例单例化缓存**：`KVDB` 内部使用 `tableCache: Map<string, Table>` 对标准命名空间进行单例复用，根治无界内存泄漏，并确保整个进程内同命名空间共享微批缓冲与 100% 跨调用 RYW。
   2. **In-Flight Snapshot 穿透读**：批处理执行期间将正在落盘的快照维护为 `inFlightSnapshot`。点查 `get(k)` 优先命中 pending 与 in-flight 内存层（0-RTT 直读）；对于不相干的 Key 直接放行读取底层 DB/Cache，杜绝全局读阻塞。
 
+### KD-17. Node.js 26 生态升级与 better-sqlite3 13.x 深度适配及生产审计加固
+- **背景与理由**：
+  开发机环境已演进至 Node.js v26.12.1，而旧版 `better-sqlite3@11.10.0` 在 Node.js 26 下因 V8 引擎内部 API 变更（`GetPrototype` -> `GetPrototypeV2` 等）编译失败。同时全面架构审计中发现了 Pub/Sub 轮询表缺乏物理索引、`table.increment` 属性路径未作原型链校验、Blob 缺乏单包上限等潜在优化点。
+- **决策内容**：
+  1. **升级 SQLite 引擎至 `better-sqlite3@^13.0.3`**：原生全面兼容 Node.js 26.x 与 Node.js 24.x 双主版本，并在 `package.json` 的 `pnpm.onlyBuiltDependencies` 中配置原生编译许可。
+  2. **Pub/Sub 轮询索引自动保障**：在 `PubSubManager.ensurePolling()` 中自动为事件表建立 `timestamp` 物理索引，将跨实例轮询查询优化为毫秒级 B-Tree 索引扫描，消除全表扫描。
+  3. **`table.increment` 属性路径白名单与防原型污染加固**：复用 `parsePath` 严格校验 `/^[A-Za-z0-9_$-]+$/`，对 `__proto__`, `constructor`, `prototype` 执行强阻断，杜绝原型篡改。
+  4. **Blob 单次上传上限保护**：在 `BlobOptions` 中增加 `maxBlobSize` 限制（默认 100MB），超出限制快速失败，有效防范资源耗尽 DoS。
+
+
 
 
 
