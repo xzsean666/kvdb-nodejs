@@ -134,8 +134,8 @@ describe("TASK-034: Production Hardening Upgrade", () => {
     it("clean() batches deletions without unbounded memory pressure", async () => {
       const queue = db.queue<{ msg: string }>("task34_clean_q");
 
-      const j1 = await queue.push({ msg: "To clean 1" });
-      const j2 = await queue.push({ msg: "To clean 2" });
+      await queue.push({ msg: "To clean 1" });
+      await queue.push({ msg: "To clean 2" });
 
       // Mark as completed
       const t1 = await queue.pop();

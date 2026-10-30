@@ -1,41 +1,55 @@
 # kvdb-sdk
 
-A high-performance, multi-driver, extensible **KV Database SDK** for Node.js:
-a unified data interface across SQLite / PostgreSQL / MongoDB, JSON value storage
-with JSON-field querying, TTL, prefix scans, batch operations, an independent
-cache system, and decorator-based method caching — fully typed.
+A high-performance, multi-driver, extensible **KV Database SDK** for Node.js (>=22/24/26):
+a unified data interface across **SQLite / PostgreSQL / MongoDB / Redis / MySQL**, featuring JSON value storage with native JSON-field querying, dynamic multi-key secondary indexing, TTL expiration, prefix scans, micro-batch write coalescing, reliable task queues, distributed locks, rate limiters, idempotency guards, pub/sub change-watching, chunked blob streaming, APM metrics, an independent cache system, and TC39 standard decorator caching — fully typed in TypeScript.
 
 > **Project docs:** start with [`AGENTS.md`](./AGENTS.md), then
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md),
-> [`docs/SPEC.md`](./docs/SPEC.md), [`docs/BUILD.md`](./docs/BUILD.md).
+> [`docs/SPEC.md`](./docs/SPEC.md), [`docs/BUILD.md`](./docs/BUILD.md),
+> and AI skill guidelines in [`docs/AI/SKILL.md`](./docs/AI/SKILL.md).  
 > Current status / backlog: [`docs/AI/SESSION_STATE.md`](./docs/AI/SESSION_STATE.md).
 
-## Install
+---
+
+## Installation
 
 ```bash
 pnpm add kvdb-sdk
-# install only the backends you use (optional peer deps)
-pnpm add better-sqlite3   # SQLite
+
+# Install only the backends you actually use (optional peer dependencies)
+pnpm add better-sqlite3   # SQLite (or use in-memory ':memory:' with zero setup)
 pnpm add pg               # PostgreSQL
 pnpm add mongodb          # MongoDB
+pnpm add ioredis          # Redis
+pnpm add mysql2           # MySQL / MariaDB
 ```
 
-## Quick start
+---
+
+## Quick Start
 
 ```ts
 import { KVDB } from "kvdb-sdk";
 
+// Initialize instance (supports sqlite, postgres, mongodb, redis, mysql)
 const db = new KVDB({ driver: "sqlite", url: "./data.db", tablePrefix: "app_" });
 const users = db.table<{ name: string; profile: { age: number } }>("users");
 
+// Basic CRUD with TTL
 await users.set("u1", { name: "Ann", profile: { age: 20 } }, { ttlMs: 60_000 });
 const u = await users.get("u1");
+
+// Mongo-style JSON field queries
 const adults = await users.find({ where: { "profile.age": { $gt: 18 } } });
 
 await db.close();
 ```
 
+---
+
 ## Dynamic Multi-Keys & Native Physical Indexes
+
+Break out of single string key constraints. Map high-frequency search keys directly into physical columns or top-level fields backed by native B-Tree indexes:
 
 ```ts
 // Define physical schema with custom primary key and indexed secondary keys
@@ -61,31 +75,17 @@ const eth = await tokens.getBy("symbol", "ETH");
 await tokens.addKey("isL2", { type: "boolean", default: false, index: true });
 ```
 
-## Standalone cache + decorators
+---
 
-```ts
-import { Cache, Cacheable, setDefaultCache } from "kvdb-sdk";
+## Production-Ready Features & Developer Extensions
 
-const cache = new Cache({ stores: ["memory", "sqlite-memory"] });
-setDefaultCache(cache);
-
-class UserService {
-  @Cacheable({ ttlMs: 30_000 })
-  async getUser(id: string) {
-    /* expensive fetch */
-    return { id };
-  }
-}
-```
-
-## Reliable Job Queue (Production Ready)
-
-Zero external message broker dependency (no Redis or RabbitMQ required). Built on top of physical schema tables with atomic leases, visibility timeouts, exponential backoff retries, dead-letter queues, and concurrency control:
+### 1. Reliable Task Queue (Zero External Brokers Needed)
+Built on physical tables with atomic leases, visibility timeouts, exponential backoff retries, dead-letter recovery, and concurrency control:
 
 ```ts
 const emailQueue = db.queue<{ to: string; subject: string }>("emails");
 
-// Producer: enqueue with priority, delay, or deduplication
+// Producer: enqueue with priority, delay, or backoff
 await emailQueue.push(
   { to: "alice@example.com", subject: "Welcome!" },
   { priority: 10, maxAttempts: 5, backoff: { type: "exponential", delayMs: 1000 } }
@@ -96,16 +96,115 @@ const worker = emailQueue.process(async (job) => {
   await sendEmail(job.payload.to, job.payload.subject);
 }, { concurrency: 4 });
 
-// Graceful shutdown
 await worker.stop();
 ```
 
-## Status
+### 2. Distributed Locks & Mutex
+Cross-process mutual exclusion with lease auto-heartbeat renewals and token guards:
 
-SQLite is covered by unit tests and a real-database compliance suite. The
-PostgreSQL and MongoDB drivers are implemented against the same compliance suite
-but have not yet been run against a live database in CI — see
-[`docs/AI/SESSION_STATE.md`](./docs/AI/SESSION_STATE.md) for the one-line commands to verify.
+```ts
+const result = await db.withLock("lock:order:1001", async (lock) => {
+  return await processOrder(1001);
+}, { ttlMs: 10_000, waitTimeoutMs: 5_000 });
+```
+
+### 3. High-Performance Sliding Window Rate Limiter
+Sub-millisecond sliding window traffic estimation with $O(1)$ memory complexity:
+
+```ts
+const limiter = db.rateLimiter({ windowMs: 60_000, limit: 100 });
+const allowed = await limiter.consume("ip:192.168.1.1");
+if (!allowed.allowed) {
+  throw new Error(`Rate limit exceeded. Retry in ${allowed.retryAfterMs}ms`);
+}
+```
+
+### 4. Idempotency Execution Guard
+Prevents duplicate processing on payments or webhook deliveries:
+
+```ts
+const order = await db.idempotent("payment:tx_987654", async () => {
+  return await chargeCard();
+}, { ttlMs: 86_400_000 });
+```
+
+### 5. Distributed Cron Scheduler
+Standard 5-segment Cron scheduling with Exactly-Once guarantees across clusters:
+
+```ts
+await emailQueue.schedule("weekly-report", "0 9 * * 1", { type: "weekly" });
+```
+
+### 6. Logical Soft-Delete & Instant Restore
+Transparently filter deleted records with one-click restore capabilities:
+
+```ts
+const posts = db.table("posts", { softDelete: true });
+await posts.delete("post-1"); // Marks _deletedAt
+const post = await posts.get("post-1"); // undefined
+await posts.restore("post-1"); // Restores data
+```
+
+### 7. Pub/Sub & Table Key-Watching
+Cross-process and local event bus for real-time change notifications:
+
+```ts
+const unsub = users.watch("u1", (event) => {
+  console.log(`User u1 changed: ${event.type}`);
+});
+```
+
+### 8. Chunked Blob Storage
+Automatically slice large buffers, images, or documents into 256KB chunks to bypass MongoDB 16MB or MySQL packet size limits:
+
+```ts
+await users.putBlob("avatar-u1", imageBuffer, { contentType: "image/png" });
+const buffer = await users.getBlob("avatar-u1");
+```
+
+### 9. Built-in Observability & APM Metrics
+Real-time throughput, cache hit ratios, and sliding window latency percentiles (P95/P99):
+
+```ts
+const metrics = db.getMetrics();
+console.log(`P95 Latency: ${metrics.latency.p95Ms}ms, Cache Hit Ratio: ${metrics.cacheHitRatio}`);
+```
+
+### 10. Standalone Cache + TC39 Decorators
+Multi-tier caching with SWR (Stale-While-Revalidate) and SingleFlight deduplication:
+
+```ts
+import { Cache, Cacheable, setDefaultCache } from "kvdb-sdk";
+
+const cache = new Cache({ stores: ["memory", "sqlite-memory"] });
+setDefaultCache(cache);
+
+class UserService {
+  @Cacheable({ ttlMs: 30_000 })
+  async getUser(id: string) {
+    return { id };
+  }
+}
+```
+
+### 11. Keyv / Web Framework Ecosystem Adapter
+Plug KVDB directly into Apollo Server, Cache-Manager, or Unstorage:
+
+```ts
+import { createKeyvAdapter } from "kvdb-sdk";
+const keyvAdapter = createKeyvAdapter(users);
+```
+
+---
+
+## Quality & Status
+
+- **Node.js Compatibility**: Certified for Node.js 22, 24, and 26 (Node 26.12+ V8 engine native compilation fully supported with better-sqlite3 13.x).
+- **Test Suite**: 311 unit tests running across all core logic, multi-key engines, and extensions.
+- **Full-Database Compliance Suite**: Dockerized end-to-end tests covering SQLite, PostgreSQL, MongoDB, Redis, and MySQL (`scripts/run-docker-compliance.sh`).
+- **Examples**: 26 real-world runnable examples (`pnpm examples`).
+
+---
 
 ## Development
 
@@ -113,9 +212,12 @@ but have not yet been run against a live database in CI — see
 pnpm install
 pnpm typecheck
 pnpm test
-pnpm test:compliance   # set KVDB_TEST_PG_URL / KVDB_TEST_MONGO_URL for PG/Mongo
+pnpm examples
+pnpm test:compliance:all   # Runs full multi-database compliance tests via Docker
 pnpm build
 ```
+
+---
 
 ## License
 

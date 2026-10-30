@@ -732,7 +732,6 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
   }
 
   delete(key: string | number): boolean {
-    const pk = this.pkName;
     return this.statements.delete.run(key).changes > 0;
   }
 

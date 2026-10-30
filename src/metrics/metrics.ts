@@ -1,4 +1,4 @@
-// Observability & Metrics implementation (docs/SPEC.md §26)
+// Observability & Metrics implementation (docs/SPEC.md §27)
 import type {
   DatabaseMetrics,
   LatencyPercentiles,

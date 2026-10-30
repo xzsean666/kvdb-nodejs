@@ -184,12 +184,12 @@ class UserService {
 
 ---
 
-## 13. 不在 v1 范围(明确排除,避免投机抽象)
+## 13. 初始设计边界与非目标(明确排除,避免投机抽象)
 
-- Redis / MySQL / Cloud / Custom 远程后端(契约预留,实现延后)。
+- Redis / MySQL 远程后端（v1 阶段延后，已在 Milestone 3 中全量支持并实现 Docker 合规验证）。
 - typed JSON path 的编译期校验。
-- 跨 namespace / 跨实例事务。
-- 分布式缓存一致性协议。
+- 跨 namespace / 跨实例分布式事务。
+- 分布式缓存强一致性协议。
 
 ## 14. 动态多键（Multi-Key）与物理 Schema Table
 
@@ -470,9 +470,9 @@ await queue.retryFailed();
 
 ---
 
-## 13. 高性能微批处理与写聚合 (Auto Batch & Coalescing)
+## 17. 高性能微批处理与写聚合 (Auto Batch & Coalescing)
 
-### 13.1 配置与启动
+### 17.1 配置与启动
 Auto Batch 可以在全局 `KVDBOptions` 中配置，也可以在具体的 `TableOptions` 中按表独立定制：
 
 ```ts
@@ -497,7 +497,7 @@ const table = db.table("events", {
 });
 ```
 
-### 13.2 核心行为与语义保证
+### 17.2 核心行为与语义保证
 1. **Multi-Key 增量浅合并**: 同 Key 多次写入携带不同二级键时，自动进行字段增量合并（`{ ...existing.keys, ...newItem.keys }`），并阻断原型链污染。
 2. **读己之写一致性 (RYW)**: `get(k)` / `find()` 在执行前检测是否有待写缓存，自动排空或内存直通，确保 100% 读到最新状态。
 3. **并发更新防击穿与内存直通**: 针对同一 Key 的连续 `update`，若处于缓冲中直接在内存完成原子计算，0 次数据库网络往返；初次查询自动建立 Promise 防击穿队列。
@@ -506,7 +506,7 @@ const table = db.table("events", {
 
 ---
 
-## 17. 分布式锁与互斥控制 (Distributed Lock & Mutex)
+## 18. 分布式锁与互斥控制 (Distributed Lock & Mutex)
 
 为跨进程互斥、单实例任务执行、库存防超卖等场景提供零外部依赖的分布式互斥锁，支持 SQLite（含 `:memory:` 与物理文件）、PostgreSQL、MySQL、MongoDB、Redis 全量驱动。
 
@@ -535,7 +535,7 @@ if (lock) {
 
 ---
 
-## 18. 高频原子数值计算 (Atomic Increment & Decrement)
+## 19. 高频原子数值计算 (Atomic Increment & Decrement)
 
 在 `Table` 提供不依赖全量反序列化与手动合并的极速原子数值计算：
 
@@ -550,7 +550,7 @@ await table.increment("user:101", 10, { path: "metrics.likes" });
 
 ---
 
-## 19. 高性能业务与 API 限流器 (RateLimiter)
+## 20. 高性能业务与 API 限流器 (RateLimiter)
 
 基于滑动窗口近似算法（Sliding Window Counter）构建，跨全数据库一致：
 
@@ -569,7 +569,7 @@ if (!res.allowed) {
 
 ---
 
-## 20. 接口与任务幂等性守护器 (Idempotency Guard)
+## 21. 接口与任务幂等性守护器 (Idempotency Guard)
 
 防止支付 Webhook、表单重复点击导致的重复扣款或重复处理：
 
@@ -584,7 +584,7 @@ const result = await db.idempotent(`pay:order:${orderId}`, async () => {
 
 ---
 
-## 21. 分布式 Cron 定时任务调度器 (Distributed Cron Scheduler)
+## 22. 分布式 Cron 定时任务调度器 (Distributed Cron Scheduler)
 
 基于持久化 `Queue` 扩展，标准 5 段 Cron 表达式解析，原生保证集群多节点 Exactly-Once 触发：
 
@@ -602,7 +602,7 @@ await queue.unschedule("daily-sync");
 
 ---
 
-## 22. Keyv 标准生态适配器 (Keyv Store Adapter)
+## 23. Keyv 标准生态适配器 (Keyv Store Adapter)
 
 使任何数据库支持的 KVDB 表无缝兼容 Node.js 社区生态（Apollo Server, Cache-Manager, Unstorage 等）：
 
@@ -613,7 +613,7 @@ const store = table.asKeyv();
 
 ---
 
-## 23. 软删除与数据恢复 (Soft Delete & Restore)
+## 24. 软删除与数据恢复 (Soft Delete & Restore)
 
 配置 `softDelete: true` 时，删除操作标记 `_deletedAt` 逻辑删除，而不是物理移除数据：
 
@@ -640,7 +640,7 @@ await users.hardDelete("u1");
 
 ---
 
-## 24. 变更监听与事件广播 (Pub/Sub & Table Watch)
+## 25. 变更监听与事件广播 (Pub/Sub & Table Watch)
 
 支持跨实例、跨进程事件广播，支持对单个 Key 的实时变更监听：
 
@@ -666,7 +666,7 @@ await watcher.unsubscribe();
 
 ---
 
-## 25. 大对象分块存取 (Chunked Blob Storage)
+## 26. 大对象分块存取 (Chunked Blob Storage)
 
 突破单文档大小限制（MongoDB 16MB、MySQL max_allowed_packet、Redis/SQLite 大单键），自动按 256KB 切片并维护元数据清单：
 
@@ -690,7 +690,7 @@ await table.deleteBlob("report.pdf");
 
 ---
 
-## 26. 内置可观测性与链路指标 (Observability & Metrics)
+## 27. 内置可观测性与链路指标 (Observability & Metrics)
 
 原生零依赖统计读写吞吐、慢查询、P95/P99 延时分位数、缓存命中率：
 

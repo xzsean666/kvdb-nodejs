@@ -11,7 +11,6 @@ import type {
   DriverCapabilities,
   ProviderName,
   UpdateMutator,
-  UpdateResult,
 } from "../types.js";
 import type { KVEntry, RawEntry } from "../../cache/types.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";

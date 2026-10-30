@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import { KVDB } from "../../src/core/kvdb.js";
 import { Cache } from "../../src/cache/cache.js";
 import { serialize, deserialize } from "../../src/core/serializer.js";

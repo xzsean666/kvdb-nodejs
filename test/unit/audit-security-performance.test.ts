@@ -17,7 +17,7 @@ import { SqliteCacheStore } from "../../src/cache/stores/sqlite-store.js";
 import { PostgresDriver } from "../../src/drivers/postgres/postgres-driver.js";
 import { MongoDriver } from "../../src/drivers/mongodb/mongodb-driver.js";
 import type { Pool, QueryResult } from "pg";
-import type { Db, Collection, MongoClient } from "mongodb";
+import type { Db, MongoClient } from "mongodb";
 
 describe("Comprehensive Audit: Security, Performance & Soundness", () => {
   describe("1. Security: SQL Keyword Columns & ANSI Quoting", () => {

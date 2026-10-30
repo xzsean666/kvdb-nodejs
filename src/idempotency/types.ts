@@ -1,4 +1,4 @@
-// Idempotency types (docs/SPEC.md §20)
+// Idempotency types (docs/SPEC.md §21)
 
 export interface IdempotentOptions {
   /**

@@ -1,4 +1,4 @@
-// Chunked Blob Storage types (docs/SPEC.md §25)
+// Chunked Blob Storage types (docs/SPEC.md §26)
 
 export interface BlobMeta {
   readonly key: string;

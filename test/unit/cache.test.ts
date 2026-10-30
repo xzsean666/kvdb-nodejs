@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { Cache } from "../../src/cache/cache.js";
 import { MemoryStore } from "../../src/cache/stores/memory-store.js";
 

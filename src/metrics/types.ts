@@ -1,4 +1,4 @@
-// Observability & Metrics types (docs/SPEC.md §26)
+// Observability & Metrics types (docs/SPEC.md §27)
 
 export interface LatencyPercentiles {
   readonly avgMs: number;

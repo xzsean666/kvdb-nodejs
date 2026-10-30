@@ -249,7 +249,7 @@ describe("Reliable Queue Subsystem (TASK-028-QUEUE)", () => {
       }
 
       const completedJobs: number[] = [];
-      const worker = db.worker<typeof queue extends Queue<infer P, infer R> ? P : never, number>(
+      const worker = db.worker<typeof queue extends Queue<infer P, infer _R> ? P : never, number>(
         queue,
         async (job) => {
           await new Promise((r) => setTimeout(r, 20));
@@ -259,7 +259,7 @@ describe("Reliable Queue Subsystem (TASK-028-QUEUE)", () => {
         { concurrency: 3, pollIntervalMs: 50 },
       );
 
-      worker.on("completed", (job, result) => {
+      worker.on("completed", (_job, result) => {
         completedJobs.push(result);
       });
 

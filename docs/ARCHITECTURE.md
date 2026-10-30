@@ -27,7 +27,7 @@ KVDB SDK 采用分层与双契约设计：
                │                                               │
 ┌──────────────▼───────────────────────────────────────────────▼──────────────┐
 │                            Database Drivers                                 │
-│          better-sqlite3    │    pg (PostgreSQL)    │    mongodb             │
+│  better-sqlite3 (SQLite) │ pg (PostgreSQL) │ mongodb │ ioredis (Redis) │ mysql2 (MySQL)     │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -80,6 +80,42 @@ src/
 │   ├── types.ts             # Hook 签名与插件上下文定义
 │   └── runtime.ts           # 读写查生命周期的洋葱模型运行时（零开销快速路径）
 │
+├── queue/                   # 可靠任务队列子系统 (Queue / Worker / Lease / Backoff)
+│   ├── queue.ts             # Queue 门面：入队、延迟任务、手动拉取、调度与统计治理
+│   ├── worker.ts            # 全托管 Worker 轮询与并发执行器（心跳续期与优雅停机）
+│   └── types.ts             # 队列状态机与配置类型
+│
+├── lock/                    # 分布式互斥锁 (LockManager / Heartbeat / Token Guard)
+│   ├── lock.ts              # 锁管理器与 LockHandle（autoHeartbeat 自动续期）
+│   └── types.ts             # 锁参数与状态接口
+│
+├── limiter/                 # 滑动窗口加权限流器 (RateLimiter)
+│   ├── rate-limiter.ts      # 双窗口滑动加权算法与 O(1) 内存限流实现
+│   └── types.ts             # 限流配置与结果
+│
+├── idempotency/             # 接口与任务幂等守护器 (IdempotencyManager)
+│   ├── idempotent.ts        # 并发竞争折叠与三态状态机守护
+│   └── types.ts             # 幂等参数与记录接口
+│
+├── schedule/                # 分布式 Cron 定时任务调度器
+│   ├── cron-parser.ts       # 标准 5 段 Cron 表达式解析器与下次运行时间计算
+│   └── types.ts             # 调度配置与类型
+│
+├── adapters/                # Keyv / Unstorage 社区生态标准适配器
+│   └── keyv.ts              # 符合 Keyv Storage Adapter 规范的桥接适配器
+│
+├── pubsub/                  # 跨实例与进程内事件总线及 Key 监听
+│   ├── pubsub.ts            # PubSubManager（进程内快速分发 + 多实例持久表安全轮询）
+│   └── types.ts             # 事件消息与订阅接口
+│
+├── blob/                    # 大对象分块流式存取 (BlobStorage / 256KB Chunks)
+│   ├── blob.ts              # 自动分块切片存储、Manifest 维护与顺序重组
+│   └── types.ts             # Blob 元数据与切片配置
+│
+├── metrics/                 # 运行时链路指标探针与 APM 钩子 (MetricsCollector)
+│   ├── metrics.ts           # 读写吞吐、缓存命中率与滑动窗口延迟分位数统计
+│   └── types.ts             # 指标数据结构与事件钩子定义
+│
 └── types/                   # 全局通用类型定义（JsonValue, MaybePromise 等）
 ```
 
@@ -97,6 +133,15 @@ src/
 | `cache/cache.ts` | 多层缓存透明穿透、SWR 异步续期、并发防击穿合并 | `CacheOptions` | `Cache` 门面实例 | `cache/types`, `cache/stores/*` |
 | `decorators/cacheable.ts`| 声明式方法级缓存（TC39 标准） | 缓存配置 | 包装后方法 | `cache/cache`, `decorators/cache-key` |
 | `plugins/runtime.ts` | 拦截读写查生命周期钩子（洋葱模型） | Hook 定义 | 拦截执行管线 | `plugins/types` |
+| `queue/queue.ts` | 可靠任务队列治理、原子租约调度、状态机流转 | payload, options | Job 实例 / 状态统计 | `core/table` |
+| `lock/lock.ts` | 跨实例分布式互斥锁与 Auto-Heartbeat 自动续期 | lock key, options | LockHandle / 执行结果 | `core/table` |
+| `limiter/rate-limiter.ts` | 99.9% 精度双窗口滑动加权估计算法限流 | key, tokens | RateLimitResult | `core/table` |
+| `idempotency/idempotent.ts` | 任务与接口幂等性三态状态机守护与结果直出 | key, fn, options | 业务返回值 | `core/table` |
+| `schedule/cron-parser.ts` | 零外部依赖 5 段标准 Cron 表达式解析与触发推算 | cron 表达式, now | 下次执行 Date | 无 |
+| `adapters/keyv.ts` | 暴露完全兼容 Keyv Storage Adapter 标准的桥接门面 | Table 实例 | KeyvStoreAdapter | `core/table` |
+| `pubsub/pubsub.ts` | 进程内 EventEmitter 分发与跨实例持久事件表轮询广播 | channel, payload | 投递状态 / Subscription | `core/table` |
+| `blob/blob.ts` | 超大 Buffer / 文档的 256KB 自动切片、Manifest 管理与重组 | key, buffer | BlobMeta / 完整 Buffer | `core/table` |
+| `metrics/metrics.ts` | 读写吞吐、缓存命中率统计与滑动窗口响应延迟分位数采样 | 操作计时 | DatabaseMetrics 快照 | 无 |
 
 ---
 
@@ -120,7 +165,7 @@ export interface KVStore {
 ### 3.2 `Driver` (富层持久化驱动契约，`src/drivers/types.ts`)
 ```ts
 export interface Driver extends KVStore {
-  readonly provider: "sqlite" | "postgres" | "mongodb";
+  readonly provider: "sqlite" | "postgres" | "mongodb" | "redis" | "mysql";
   readonly capabilities: DriverCapabilities;
 
   getByPrefix(prefix: string): MaybePromise<KVEntry[]>;

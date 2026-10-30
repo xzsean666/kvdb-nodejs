@@ -1,8 +1,7 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { KVDB } from "../../src/core/kvdb.js";
 import { WriteBatcher, compareKeysDeterministic, sanitizeSecondaryKeys } from "../../src/core/batcher.js";
 import type { MultiKeySchema } from "../../src/core/table-schema.js";
-import { KvdbError } from "../../src/core/errors.js";
 
 describe("TASK-029: Auto Batch & Write Coalescing Engine", () => {
   let db: KVDB;

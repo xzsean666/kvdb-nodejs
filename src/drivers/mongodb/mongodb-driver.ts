@@ -380,7 +380,7 @@ export class MongoDriver implements Driver {
       await collection.createIndex({ expiresAt: 1 }, { name: `${collName}_expiresAt_idx` });
     }
 
-    return new MongoSchemaTable(this.db, collection, registry, collName, name, resolved);
+    return new MongoSchemaTable(collection, registry, collName, name, resolved);
   }
 
   async dropSchemaTable(name: string): Promise<void> {
@@ -403,7 +403,6 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
   schema: TableSchema<Columns>;
 
   constructor(
-    private readonly db: Db,
     private readonly collection: Collection<SchemaDocument>,
     private readonly registry: Collection<{ _id: string; schema_json: string }>,
     private readonly physicalName: string,

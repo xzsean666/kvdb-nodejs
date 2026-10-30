@@ -1,4 +1,4 @@
-// Rate limiter types (docs/SPEC.md §19)
+// Rate limiter types (docs/SPEC.md §20)
 
 export interface RateLimiterOptions {
   /**

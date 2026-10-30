@@ -6,7 +6,6 @@ import {
   schemasEqual,
   type MultiKeySchema,
   type KeyDefinition,
-  type InferKeyType,
   type InferPrimaryKeyType,
   type InferKeysRecord,
 } from "../../src/core/table-schema.js";

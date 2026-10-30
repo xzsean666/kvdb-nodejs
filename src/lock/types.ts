@@ -1,4 +1,4 @@
-// Distributed Lock & Mutex types (docs/SPEC.md §17)
+// Distributed Lock & Mutex types (docs/SPEC.md §18)
 
 export interface LockOptions {
   /**

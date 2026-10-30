@@ -1,4 +1,4 @@
-// Chunked Blob Storage implementation (docs/SPEC.md §25)
+// Chunked Blob Storage implementation (docs/SPEC.md §26)
 import type { Table } from "../core/table.js";
 import type { BlobMeta, BlobOptions } from "./types.js";
 import { KvdbError } from "../core/errors.js";

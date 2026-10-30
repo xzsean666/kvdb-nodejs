@@ -11,7 +11,6 @@ import type { QueryNode, FindOptions } from "../query/ast.js";
 import type {
   TableSchema,
   MultiKeySchema,
-  PhysicalRecord,
   KeyDefinition,
   TableIndexDefinition,
   MultiKeyIndexDefinition,
@@ -19,7 +18,7 @@ import type {
 
 import type { JsonValue } from "../types/json.js";
 
-export interface SchemaTableDriver<Value = JsonValue, Columns extends Record<string, unknown> = Record<string, unknown>> {
+export interface SchemaTableDriver<_Value = JsonValue, Columns extends Record<string, unknown> = Record<string, unknown>> {
   schema: TableSchema<Columns>;
   setRecord(key: string | number, value: string, columns: Record<string, unknown>, ttlMs?: number): MaybePromise<void>;
   getRecord(key: string | number): MaybePromise<{ key: string | number; value: string; columns: Record<string, unknown>; expiresAt?: number } | undefined>;

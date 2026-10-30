@@ -1,4 +1,4 @@
-// High-performance Sliding Window Rate Limiter (docs/SPEC.md §19)
+// High-performance Sliding Window Rate Limiter (docs/SPEC.md §20)
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
 import type { RateLimiterOptions, RateLimitResult } from "./types.js";

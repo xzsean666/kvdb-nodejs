@@ -12,7 +12,7 @@ import type { Driver, UpdateResult } from "../drivers/types.js";
 import type { Cache } from "../cache/cache.js";
 import type { RawEntry } from "../cache/types.js";
 import type { JsonValue } from "../types/json.js";
-import { serialize, deserialize } from "./serializer.js";
+import { serialize, deserialize, stableStringify } from "./serializer.js";
 import { KvdbError } from "./errors.js";
 import { toPhysicalKey, toUserKey, toPhysicalPrefix, namespacePrefix } from "./key.js";
 import type { KeyScope } from "./key.js";
@@ -1623,16 +1623,6 @@ function safeClone<T>(val: T): T {
 }
 
 function canonicalQueryString(query: FindQuery): string {
-  return JSON.stringify(sortObject(query as unknown));
-}
-
-function sortObject(val: unknown): unknown {
-  if (val === null || typeof val !== "object") return val;
-  if (Array.isArray(val)) return val.map(sortObject);
-  const out: Record<string, unknown> = {};
-  for (const k of Object.keys(val as Record<string, unknown>).sort()) {
-    out[k] = sortObject((val as Record<string, unknown>)[k]);
-  }
-  return out;
+  return stableStringify(query);
 }
 

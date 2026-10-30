@@ -44,7 +44,7 @@ import type { IdempotentOptions } from "../idempotency/types.js";
 import { PubSubManager } from "../pubsub/pubsub.js";
 import type { PubSubOptions } from "../pubsub/types.js";
 import { MetricsCollector } from "../metrics/metrics.js";
-import type { DatabaseMetrics, MetricHook } from "../metrics/types.js";
+import type { DatabaseMetrics } from "../metrics/types.js";
 
 
 /** Driver names accepted in config (mirrors docs/SPEC.md and the README). */

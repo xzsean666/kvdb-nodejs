@@ -1,8 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { KVDB } from "../../src/core/kvdb.js";
 import { PubSubManager } from "../../src/pubsub/pubsub.js";
-import { BlobStorage } from "../../src/blob/blob.js";
-import { MetricsCollector } from "../../src/metrics/metrics.js";
 
 describe("Advanced Productivity Extensions (TASK-036)", () => {
   let db: KVDB;

@@ -1,4 +1,4 @@
-// Distributed Lock and Mutex implementation (docs/SPEC.md §17)
+// Distributed Lock and Mutex implementation (docs/SPEC.md §18)
 import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
@@ -11,11 +11,9 @@ const DEFAULT_WAIT_TIMEOUT_MS = 5_000;
 const DEFAULT_RETRY_INTERVAL_MS = 100;
 
 export class LockManager {
-  private readonly db: KVDB;
   private readonly lockTable: Table<LockRecord>;
 
   constructor(db: KVDB, tableName: string = DEFAULT_LOCK_TABLE) {
-    this.db = db;
     this.lockTable = db.table<LockRecord>(tableName, { autoBatch: false });
   }
 

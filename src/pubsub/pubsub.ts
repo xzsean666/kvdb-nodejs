@@ -1,4 +1,4 @@
-// Cross-instance Pub/Sub & Key Watching implementation (docs/SPEC.md §24)
+// Cross-instance Pub/Sub & Key Watching implementation (docs/SPEC.md §25)
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";
@@ -15,7 +15,6 @@ const DEFAULT_POLL_INTERVAL_MS = 50;
 const MESSAGE_TTL_MS = 60_000; // 60 seconds event retention
 
 export class PubSubManager {
-  private readonly db: KVDB;
   private readonly eventTable: Table<PubSubMessage>;
   private readonly localBus = new EventEmitter();
   private readonly channelSubscribers = new Map<string, Set<MessageHandler<any>>>();
@@ -27,7 +26,6 @@ export class PubSubManager {
   private indexEnsured = false;
 
   constructor(db: KVDB, options: PubSubOptions = {}) {
-    this.db = db;
     this.eventTable = db.table<PubSubMessage>(
       options.tableName ?? DEFAULT_PUBSUB_TABLE,
       { autoBatch: false, internal: true },

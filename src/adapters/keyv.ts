@@ -1,4 +1,4 @@
-// Keyv & Unstorage Ecosystem Adapter (docs/SPEC.md §22)
+// Keyv & Unstorage Ecosystem Adapter (docs/SPEC.md §23)
 import type { Table } from "../core/table.js";
 
 /**

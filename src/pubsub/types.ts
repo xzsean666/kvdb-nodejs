@@ -1,4 +1,4 @@
-// Pub/Sub & Key Watching types (docs/SPEC.md §24)
+// Pub/Sub & Key Watching types (docs/SPEC.md §25)
 
 export interface PubSubMessage<T = unknown> {
   channel: string;

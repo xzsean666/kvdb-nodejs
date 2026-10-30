@@ -125,7 +125,7 @@ export {
   evolveSchemaAddIndex,
 } from "./core/table-schema.js";
 
-// Micro-batch write & coalescing engine (docs/SPEC.md §13).
+// Micro-batch write & coalescing engine (docs/SPEC.md §17).
 export {
   WriteBatcher,
   compareKeysDeterministic,
@@ -158,27 +158,27 @@ export type {
   JobProcessor,
 } from "./queue/types.js";
 
-// Distributed Lock & Mutex (docs/SPEC.md §17)
+// Distributed Lock & Mutex (docs/SPEC.md §18)
 export { LockManager } from "./lock/lock.js";
 export type { LockOptions, LockHandle, LockRecord } from "./lock/types.js";
 
-// Rate Limiter (docs/SPEC.md §19)
+// Rate Limiter (docs/SPEC.md §20)
 export { RateLimiter } from "./limiter/rate-limiter.js";
 export type { RateLimiterOptions, RateLimitResult } from "./limiter/types.js";
 
-// Idempotency (docs/SPEC.md §20)
+// Idempotency (docs/SPEC.md §21)
 export { IdempotencyManager } from "./idempotency/idempotent.js";
 export type { IdempotentOptions, IdempotencyRecord, IdempotencyStatus } from "./idempotency/types.js";
 
-// Distributed Cron & Schedule (docs/SPEC.md §21)
+// Distributed Cron & Schedule (docs/SPEC.md §22)
 export { parseCronExpression, getNextCronTime } from "./schedule/cron-parser.js";
 export type { ScheduledJob, ScheduleOptions, CronOrInterval } from "./schedule/types.js";
 
-// Keyv Ecosystem Adapter (docs/SPEC.md §22)
+// Keyv Ecosystem Adapter (docs/SPEC.md §23)
 export { createKeyvAdapter } from "./adapters/keyv.js";
 export type { KeyvStoreAdapter } from "./adapters/keyv.js";
 
-// Pub/Sub & Key Watching (docs/SPEC.md §24)
+// Pub/Sub & Key Watching (docs/SPEC.md §25)
 export { PubSubManager } from "./pubsub/pubsub.js";
 export type {
   PubSubMessage,
@@ -188,11 +188,11 @@ export type {
   TableWatchEvent,
 } from "./pubsub/types.js";
 
-// Chunked Blob Storage (docs/SPEC.md §25)
+// Chunked Blob Storage (docs/SPEC.md §26)
 export { BlobStorage } from "./blob/blob.js";
 export type { BlobMeta, BlobOptions } from "./blob/types.js";
 
-// Observability & Metrics (docs/SPEC.md §26)
+// Observability & Metrics (docs/SPEC.md §27)
 export { MetricsCollector } from "./metrics/metrics.js";
 export type {
   DatabaseMetrics,

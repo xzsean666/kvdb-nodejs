@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { KVDB } from "../../src/core/kvdb.js";
 import { Cache } from "../../src/cache/cache.js";
 import { RedisStore } from "../../src/cache/stores/redis-store.js";
-import { RedisDriverFactory } from "../../src/drivers/redis/redis-driver.js";
 
 const REDIS_URL = process.env.KVDB_TEST_REDIS_URL;
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import type { Db, Collection, MongoClient } from "mongodb";
+import type { Db, MongoClient } from "mongodb";
 import { MongoDriver } from "../../src/drivers/mongodb/mongodb-driver.js";
 import type { MultiKeySchema } from "../../src/core/table-schema.js";
 import type { SchemaTableDriver } from "../../src/drivers/types.js";
@@ -64,7 +64,7 @@ describe("MongoDB Multi-Key Driver (TASK-019)", () => {
           createdIndexes.push({ collection: collName, spec, options });
           return "idx_ok";
         }),
-        find: vi.fn((filter: any) => {
+        find: vi.fn((_filter: any) => {
           let results: any[] = [];
           for (const doc of docs.values()) {
             results.push({ ...doc });

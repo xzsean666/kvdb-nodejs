@@ -3,7 +3,7 @@
 // Provides robust relational KV storage, ACID transactions with row-level locks (SELECT ... FOR UPDATE),
 // dynamic Schema Table support, and AST-level JSON querying.
 
-import type { Pool, PoolConnection, RowDataPacket, ResultSetHeader } from "mysql2/promise";
+import type { Pool, RowDataPacket, ResultSetHeader } from "mysql2/promise";
 import type {
   Driver,
   DriverFactory,
@@ -17,9 +17,7 @@ import type { KVEntry, RawEntry } from "../../cache/types.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { MysqlDialect } from "./dialect.js";
-import { evaluateQuery, sortDocuments } from "../../query/evaluator.js";
-import { deserialize, serialize } from "../../core/serializer.js";
-import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
+import { KvdbConfigError } from "../../core/errors.js";
 import type {
   TableSchema,
   MultiKeySchema,
@@ -29,7 +27,6 @@ import type {
 } from "../../core/table-schema.js";
 import {
   validateTableSchema,
-  validateMultiKeySchema,
   normalizeTableSchema,
   schemasEqual,
   evolveSchemaAddKey,

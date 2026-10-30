@@ -1,4 +1,4 @@
-// Idempotency execution guard (docs/SPEC.md §20)
+// Idempotency execution guard (docs/SPEC.md §21)
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
 import { KvdbIdempotencyError } from "../core/errors.js";

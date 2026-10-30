@@ -1,4 +1,4 @@
-// Schedule types (docs/SPEC.md §21)
+// Schedule types (docs/SPEC.md §22)
 import type { JobOptions } from "../queue/types.js";
 
 export type CronOrInterval = string | { cron?: string; everyMs?: number };

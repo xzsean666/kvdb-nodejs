@@ -2,8 +2,6 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { unlinkSync, existsSync } from "node:fs";
 import {
   KVDB,
-  KvdbLockError,
-  KvdbRateLimitError,
 } from "../../src/index.js";
 
 describe("Deep Concurrency & Stress Tests for Universal Extensions (TASK-035)", () => {
