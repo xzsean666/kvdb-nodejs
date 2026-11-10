@@ -98,7 +98,13 @@ export class SqliteCacheStore implements KVStore {
 
     this.database.exec("PRAGMA case_sensitive_like = ON;");
     this.database.exec("PRAGMA busy_timeout = 5000;");
-    if (file !== ":memory:") this.database.exec("PRAGMA journal_mode = WAL;");
+    if (file !== ":memory:") {
+      this.database.exec("PRAGMA journal_mode = WAL;");
+      this.database.exec("PRAGMA synchronous = NORMAL;");
+      this.database.exec("PRAGMA mmap_size = 268435456;");
+      this.database.exec("PRAGMA cache_size = -64000;");
+    }
+    this.database.exec("PRAGMA temp_store = MEMORY;");
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS "${table}" (
         key        TEXT PRIMARY KEY,

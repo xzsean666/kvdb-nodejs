@@ -30,7 +30,7 @@ import type {
 } from "./table-schema.js";
 import { validateColumnValues } from "./table-schema.js";
 import type { SchemaTableDriver } from "../drivers/types.js";
-import { WriteBatcher, resolveAutoBatchOptions } from "./batcher.js";
+import { WriteBatcher, resolveAutoBatchOptions, DEFAULT_AUTOBATCH_OPTIONS } from "./batcher.js";
 import type { AutoBatchOptions, BatchFlushPayload, BatchFlushResult } from "./batcher.js";
 import { createKeyvAdapter } from "../adapters/keyv.js";
 import type { KeyvStoreAdapter } from "../adapters/keyv.js";
@@ -115,7 +115,9 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   private readonly queryCachePrefix: string;
 
   constructor(private readonly deps: TableDependencies) {
-    const opts = resolveAutoBatchOptions(deps.autoBatch);
+    const opts = typeof deps.autoBatch === "boolean"
+      ? (deps.autoBatch ? DEFAULT_AUTOBATCH_OPTIONS : undefined)
+      : deps.autoBatch;
     if (opts) {
       this.autoBatchOptions = opts;
       this.writeBatcher = new WriteBatcher<Value>(
@@ -1241,6 +1243,112 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   }
 
   /**
+   * Stream matching entries using an async generator (constant O(1) heap memory).
+   */
+  async *findCursor(
+    query: FindQuery = {},
+  ): AsyncGenerator<{ key: string; value: Value }, void, unknown> {
+    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
+      await this.writeBatcher.flush();
+    }
+
+    const schema = await this.schemaDriver();
+    if (schema) {
+      const mergedWhere = {
+        ...(query.where ?? {}),
+        ...(query.columns ? { columns: query.columns } : {}),
+      };
+      const whereNode = parseSchemaWhere(mergedWhere, schema.schema);
+      const findOpts = parseFindOptions(query, schema.schema);
+      if (schema.findCursor) {
+        for await (const row of schema.findCursor(whereNode, findOpts)) {
+          const val = deserialize<Value>(row.value);
+          if (
+            this.softDeleteEnabled &&
+            !query.includeDeleted &&
+            val &&
+            typeof val === "object" &&
+            (val as any)._deletedAt !== undefined
+          ) {
+            continue;
+          }
+          yield { key: String(row.key), value: val };
+        }
+      } else {
+        const rows = await schema.find(whereNode, findOpts);
+        for (const row of rows) {
+          const val = deserialize<Value>(row.value);
+          if (
+            this.softDeleteEnabled &&
+            !query.includeDeleted &&
+            val &&
+            typeof val === "object" &&
+            (val as any)._deletedAt !== undefined
+          ) {
+            continue;
+          }
+          yield { key: String(row.key), value: val };
+        }
+      }
+    } else {
+      const driver = await this.deps.getDriver();
+      const whereParsed = parseWhere(query.where);
+      const findOpts = parseFindOptions(query);
+      const parsed = this.deps.hooks.has("beforeQuery")
+        ? await this.deps.hooks.run("beforeQuery", {
+            namespace: this.namespace,
+            where: whereParsed,
+            options: findOpts,
+          })
+        : {
+            namespace: this.namespace,
+            where: whereParsed,
+            options: findOpts,
+          };
+      const prefix = namespacePrefix(this.deps.scope);
+      if (driver.findCursor) {
+        for await (const entry of driver.findCursor(parsed.where, parsed.options, prefix)) {
+          const val = deserialize<Value>(entry.value);
+          if (
+            this.softDeleteEnabled &&
+            !query.includeDeleted &&
+            val &&
+            typeof val === "object" &&
+            (val as any)._deletedAt !== undefined
+          ) {
+            continue;
+          }
+          yield {
+            key: toUserKey(this.deps.scope, entry.key),
+            value: val,
+          };
+        }
+      } else {
+        const entries = await driver.find(parsed.where, parsed.options, prefix);
+        for (const entry of entries) {
+          const val = deserialize<Value>(entry.value);
+          if (
+            this.softDeleteEnabled &&
+            !query.includeDeleted &&
+            val &&
+            typeof val === "object" &&
+            (val as any)._deletedAt !== undefined
+          ) {
+            continue;
+          }
+          yield {
+            key: toUserKey(this.deps.scope, entry.key),
+            value: val,
+          };
+        }
+      }
+      if (this.deps.hooks.has("afterQuery")) {
+        await this.deps.hooks.run("afterQuery", parsed);
+      }
+    }
+  }
+
+  /**
    * Count records matching a query filter with native database-level aggregation.
    */
   async count(query: FindQuery = {}): Promise<number> {
@@ -1344,6 +1452,76 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       await this.deps.cache.set(qKey, records, this.queryCacheTtlMs);
     }
     return records;
+  }
+
+  /**
+   * Stream matching physical records using an async generator (constant O(1) heap memory).
+   */
+  async *findRecordsCursor(
+    query: FindQuery = {},
+  ): AsyncGenerator<PhysicalRecord<Columns, Value>, void, unknown> {
+    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
+      await this.writeBatcher.flush();
+    }
+
+    const schema = await this.schemaDriver();
+    if (!schema) {
+      for await (const item of this.findCursor(query)) {
+        yield {
+          key: item.key as any,
+          columns: {} as Partial<Columns>,
+          keys: {} as Partial<Columns>,
+          value: item.value,
+        };
+      }
+    } else {
+      const mergedWhere = {
+        ...(query.where ?? {}),
+        ...(query.columns ? { columns: query.columns } : {}),
+      };
+      const whereNode = parseSchemaWhere(mergedWhere, schema.schema);
+      const findOpts = parseFindOptions(query, schema.schema);
+      if (schema.findCursor) {
+        for await (const row of schema.findCursor(whereNode, findOpts)) {
+          const val = deserialize<Value>(row.value);
+          if (
+            this.softDeleteEnabled &&
+            !query.includeDeleted &&
+            val &&
+            typeof val === "object" &&
+            (val as any)._deletedAt !== undefined
+          ) {
+            continue;
+          }
+          yield {
+            key: row.key as any,
+            columns: row.columns as Partial<Columns>,
+            keys: row.columns as Partial<Columns>,
+            value: val,
+          };
+        }
+      } else {
+        const rows = await schema.find(whereNode, findOpts);
+        for (const row of rows) {
+          const val = deserialize<Value>(row.value);
+          if (
+            this.softDeleteEnabled &&
+            !query.includeDeleted &&
+            val &&
+            typeof val === "object" &&
+            (val as any)._deletedAt !== undefined
+          ) {
+            continue;
+          }
+          yield {
+            key: row.key as any,
+            columns: row.columns as Partial<Columns>,
+            keys: row.columns as Partial<Columns>,
+            value: val,
+          };
+        }
+      }
+    }
   }
 
   async getRecord(key: string | number): Promise<PhysicalRecord<Columns, Value> | undefined> {

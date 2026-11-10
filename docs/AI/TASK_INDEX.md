@@ -49,12 +49,14 @@
 | **TASK-037-NODE26-AND-PRODUCTION-AUDIT-OPTIMIZATIONS** | Node.js 26 生态升级与生产审计优化全量落地 | M3+ | **DONE** | TASK-036-ADVANCED-PRODUCTIVITY-EXTENSIONS | `package.json`, `src/core/*`, `src/pubsub/*`, `src/blob/*`, `test/unit/*` |
 | **TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP** | 文档全量规范优化与代码冗余清理 | M3+ | **DONE** | TASK-037-NODE26-AND-PRODUCTION-AUDIT-OPTIMIZATIONS | `README.md`, `docs/*`, `src/*`, `test/*` |
 | **TASK-039-MIGRATE-TO-NODE-SQLITE** | 彻底迁移至 Node.js 内置原生 node:sqlite 并移除 better-sqlite3 | M3+ | **DONE** | TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP | `src/drivers/sqlite/*`, `src/cache/*`, `package.json`, `test/*` |
+| **TASK-040-SECURITY-PERFORMANCE-AUDIT** | 全栈安全防原型污染与原生 Statement 生命周期审计加固 | M3+ | **DONE** | TASK-039-MIGRATE-TO-NODE-SQLITE | `src/drivers/sqlite/*`, `src/cache/*`, `src/query/*`, `test/*` |
+| **TASK-041-DEEP-PERFORMANCE-AND-STREAMING-OPTIMIZATIONS** | 引擎级性能极限调优、大数据流式游标与基准看板建设 | M3+ | **DONE** | TASK-040-SECURITY-PERFORMANCE-AUDIT | `src/drivers/*`, `src/core/*`, `bench/*`, `package.json`, `test/*` |
 
 ---
 
 ## 2. 状态流转总览
 
-- **已完成 (DONE)**: TASK-001 ~ TASK-039 全部任务 (共 39 项任务已 100% 全部完成交付)
+- **已完成 (DONE)**: TASK-001 ~ TASK-041 全部任务 (共 41 项任务已全部交付)
 - **进行中 (IN_PROGRESS)**: 0 项
 - **后续规划 (TODO)**: 0 项
 - **待审查/验证中 (REVIEW)**: 0 项

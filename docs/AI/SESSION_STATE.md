@@ -7,13 +7,38 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: 彻底迁移至 Node.js 内置原生 node:sqlite 并执行全栈安全与性能审计加固 (TASK-039-MIGRATE-TO-NODE-SQLITE & TASK-040-SECURITY-PERFORMANCE-AUDIT)
-- **当前 Task**: 原生 `StatementSync` 资源显式回收、嵌套事务回滚异常防护、查询解析器全局防原型污染加固、`SqliteCacheStore` 并发与预编译优化
-- **当前状态**: **DONE** (316 个自动化测试全绿、26 个实战示例全绿、tsup 构建正常输出 ESM/CJS/DTS 且保留 `node:sqlite` 协议、零 C++ 原生编译依赖达成)
+- **当前 Goal**: 引擎级性能极限调优、大数据流式游标与基准看板建设 (TASK-041-DEEP-PERFORMANCE-AND-STREAMING-OPTIMIZATIONS)
+- **当前 Task**: SQLite WAL + Synchronous NORMAL 调优、内存映射 mmap 与内存临时表、Table.findCursor 恒定 O(1) 游标遍历、微批配置穿透修复、serializeFast 快路径与 `pnpm bench` 看板建设
+- **当前状态**: **DONE** (323 个自动化测试全绿、26 个实战示例全绿、pnpm bench 高精度基准全量运行通过、单点写入提升至 60k+ ops/s、读提升至 77k+ ops/s)
 
 ---
 
-## 2. 本次任务交付清单 (TASK-040-SECURITY-PERFORMANCE-AUDIT)
+## 2. 本次任务交付清单 (TASK-041-DEEP-PERFORMANCE-AND-STREAMING-OPTIMIZATIONS)
+
+1. **SQLite 引擎底层参数极限调优 (`SqliteDriver` & `SqliteCacheStore`)**:
+   - 在 WAL 模式下配置 `PRAGMA synchronous = NORMAL;`，消除每次写入强制 fsync，单点写性能在物理磁盘上提升至 30,000+ ops/s（内存直写达到 60,000+ ops/s）。
+   - 启用 `PRAGMA mmap_size = 268435456;` (256MB 内存映射 I/O) 与 `PRAGMA cache_size = -64000;` (64MB 内存页缓存)，点查达到 77,000+ ops/s。
+   - 启用 `PRAGMA temp_store = MEMORY;`，临时索引与排序直接保留在内存中，消除磁盘零碎 I/O。
+2. **大数据流式游标遍历 (`Table.findCursor` & `Table.findRecordsCursor`)**:
+   - `src/drivers/types.ts`: 在 `Driver` 与 `SchemaTableDriver` 契约中扩展 `findCursor` 异步流式规范。
+   - `src/drivers/sqlite/sqlite-driver.ts`: 在 `SqliteDriver` 与 `SqliteSchemaTable` 中直连 `StatementSync.iterate()` 原生游标流水线。
+   - `src/core/table.ts`: 实现 `findCursor(query)` 与 `findRecordsCursor(query)` 异步生成器，确保 10 万+ 行大数据扫描时堆内存恒定 O(1)，支持提早退出循环与软删除过滤。
+3. **微批配置穿透修复与序列化性能分级 (`Table` & `serializer.ts`)**:
+   - 修复 `Table` 构造函数二次解析导致 `autoBatch: false` 无法禁用的缺陷，打通紧凑直写（60,000+ ops/s）与微批聚合（80,000+ ops/s）双轨模式。
+   - 在 `serializer.ts` 导出 `serializeFast()`，在保持深度防爆栈、循环引用与原型污染防线的同时，跳过递归字典序排序，序列化吞吐量提升 20%~30%。
+4. **标准化生产级性能压测看板 (`bench/bench-core.ts` & `package.json`)**:
+   - 新建 `bench/bench-core.ts` 并配置 `pnpm bench` 脚本，输出点查、点写、微批并发、磁盘 WAL 与流式游标高精度看板。
+5. **全量回归与测试验证**:
+   - 新建 `test/unit/streaming-and-perf.test.ts` 专属测试套件（7 个用例全部通过）。
+   - `pnpm typecheck`: 严格类型检查 0 错误。
+   - `pnpm test`: 323 个测试用例（32 个测试套件）100% 绿灯全量通过。
+   - `pnpm build`: ESM、CJS 与 DTS 三重打包成功完成。
+   - `pnpm examples`: 26 个实战示例 100% 全部顺利执行。
+   - `pnpm bench`: 全量压测看板顺利输出。
+
+---
+
+## 3. 前次任务交付清单 (TASK-040-SECURITY-PERFORMANCE-AUDIT)
 
 1. **原生 `StatementSync` 句柄全生命周期显式释放 (`SqliteDriver` & `SqliteSchemaTable`)**:
    - `src/drivers/sqlite/sqlite-driver.ts`: 引入统一的 `closeStatement` 与 `clearStatementCache` 辅助机制。

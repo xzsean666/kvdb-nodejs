@@ -190,7 +190,13 @@ class SqliteDriver implements Driver {
 
     this.database.exec("PRAGMA case_sensitive_like = ON;");
     this.database.exec("PRAGMA busy_timeout = 5000;");
-    if (file !== ":memory:") this.database.exec("PRAGMA journal_mode = WAL;");
+    if (file !== ":memory:") {
+      this.database.exec("PRAGMA journal_mode = WAL;");
+      this.database.exec("PRAGMA synchronous = NORMAL;");
+      this.database.exec("PRAGMA mmap_size = 268435456;");
+      this.database.exec("PRAGMA cache_size = -64000;");
+    }
+    this.database.exec("PRAGMA temp_store = MEMORY;");
 
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS ${quoteIdent(table)} (
@@ -347,6 +353,38 @@ class SqliteDriver implements Driver {
     const stmt = getCachedStatement(this.queryStatements, this.database, sql);
     const rows = stmt.all(...(params as any[])) as { key: string; value: string }[];
     return rows.map((row) => ({ key: row.key, value: row.value }));
+  }
+
+  async *findCursor(
+    where: QueryNode,
+    options: FindOptions = {},
+    keyPrefix?: string,
+  ): AsyncIterable<KVEntry> {
+    const compiled = compileWhere(where, this.dialect);
+    const clauses = [`("expires_at" IS NULL OR "expires_at" > ?)`, `(${compiled.sql})`];
+    const params: unknown[] = [Date.now(), ...compiled.params];
+    if (keyPrefix) {
+      clauses.push(`"key" LIKE ? ESCAPE '\\'`);
+      params.push(`${escapeLike(keyPrefix)}%`);
+    }
+
+    let sql = `SELECT "key", "value" FROM ${quoteIdent(this.table)} WHERE ${clauses.join(" AND ")}`;
+    if (options.sort && options.sort.length > 0) {
+      sql += ` ORDER BY ${compileOrderBy(options.sort, this.dialect)}`;
+    }
+    if (options.limit !== undefined) {
+      sql += ` LIMIT ?`;
+      params.push(options.limit);
+    }
+    if (options.offset !== undefined) {
+      sql += options.limit === undefined ? ` LIMIT -1 OFFSET ?` : ` OFFSET ?`;
+      params.push(options.offset);
+    }
+
+    const stmt = getCachedStatement(this.queryStatements, this.database, sql);
+    for (const row of stmt.iterate(...(params as any[])) as Iterable<{ key: string; value: string }>) {
+      yield { key: row.key, value: row.value };
+    }
   }
 
   count(where: QueryNode, keyPrefix?: string): number {
@@ -852,6 +890,50 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
         columns,
       };
     });
+  }
+
+  async *findCursor(
+    where: QueryNode,
+    options: FindOptions = {},
+  ): AsyncIterable<{ key: string | number; value: string; columns: Record<string, unknown> }> {
+    validateQueryColumns(where, this.schema);
+    const dialect = new SqliteDialect("value");
+    const compiled = compileWhere(where, dialect);
+    const params: unknown[] = [Date.now(), ...compiled.params];
+    let sql = `SELECT * FROM ${quoteIdent(
+      this.table,
+    )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) AND (${compiled.sql})`;
+    if (options.sort?.length) sql += ` ORDER BY ${compileOrderBy(options.sort, dialect)}`;
+    if (options.limit !== undefined) {
+      sql += " LIMIT ?";
+      params.push(options.limit);
+    }
+    if (options.offset !== undefined) {
+      sql += options.limit === undefined ? " LIMIT -1 OFFSET ?" : " OFFSET ?";
+      params.push(options.offset);
+    }
+
+    const stmt = getCachedStatement(this.queryStatements, this.database, sql);
+    const pk = this.pkName;
+    for (const row of stmt.iterate(...(params as any[])) as Iterable<Record<string, unknown>>) {
+      const columns: Record<string, unknown> = {};
+      for (const [name, definition] of Object.entries(this.secondaryKeys)) {
+        const raw = row[name];
+        columns[name] =
+          raw === null
+            ? null
+            : definition.type === "json" && typeof raw === "string"
+            ? JSON.parse(raw)
+            : definition.type === "boolean"
+            ? Boolean(raw)
+            : raw;
+      }
+      yield {
+        key: row[pk] as string | number,
+        value: row.value as string,
+        columns,
+      };
+    }
   }
 
   count(where: QueryNode): number {

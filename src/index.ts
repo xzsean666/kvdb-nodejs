@@ -202,6 +202,10 @@ export type {
   MetricHook,
 } from "./metrics/types.js";
 
+// Canonical & High-Speed Serialization
+export { serialize, serializeFast, deserialize, stableStringify } from "./core/serializer.js";
+export type { SerializeOptions } from "./core/serializer.js";
+
 
 
 

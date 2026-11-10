@@ -30,6 +30,11 @@ export interface SchemaTableDriver<_Value = JsonValue, Columns extends Record<st
   delete(key: string | number): MaybePromise<boolean>;
   clear(): MaybePromise<void>;
   find(where: QueryNode, options?: FindOptions): MaybePromise<Array<{ key: string | number; value: string; columns: Record<string, unknown> }>>;
+  /** Stream matching records using native database cursor or generator. */
+  findCursor?(
+    where: QueryNode,
+    options?: FindOptions,
+  ): AsyncIterable<{ key: string | number; value: string; columns: Record<string, unknown> }>;
   /** Count matching records using native database aggregation. */
   count?(where: QueryNode): MaybePromise<number>;
   /** Optional atomic batch record insertion. */
@@ -117,6 +122,12 @@ export interface Driver extends KVStore {
    * physical table across every namespace).
    */
   find(where: QueryNode, options?: FindOptions, keyPrefix?: string): MaybePromise<KVEntry[]>;
+  /** Stream matching entries using native database cursor or generator. */
+  findCursor?(
+    where: QueryNode,
+    options?: FindOptions,
+    keyPrefix?: string,
+  ): AsyncIterable<KVEntry>;
   /** Count matching entries using native database aggregation. */
   count?(where: QueryNode, keyPrefix?: string): MaybePromise<number>;
 

@@ -38,6 +38,7 @@
     "test:e2e": "vitest run test/e2e",
     "example": "tsx",
     "examples": "tsx examples/run-all.ts",
+    "bench": "tsx bench/bench-core.ts",
     "lint": "eslint .",
     "format": "prettier --write ."
   },

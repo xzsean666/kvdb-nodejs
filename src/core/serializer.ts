@@ -21,15 +21,32 @@ function secureReviver(key: string, value: unknown): unknown {
   return value;
 }
 
+export interface SerializeOptions {
+  /**
+   * Sort object keys recursively (deterministic JSON output for hash stability).
+   * @default true
+   */
+  canonical?: boolean;
+}
+
 /**
  * Serialize a value to canonical JSON text.
- * - Object keys are sorted (deterministic output).
+ * - Object keys are sorted when `canonical: true` (deterministic output).
  * - `undefined` object properties are dropped (JSON semantics).
  * - Cycles, functions, symbols, and non-finite numbers throw.
  * - Max nesting depth is guarded against stack overflows.
  */
-export function serialize(value: unknown): string {
-  return canonicalize(value, new WeakSet(), []);
+export function serialize(value: unknown, options?: SerializeOptions): string {
+  const canonical = options?.canonical ?? true;
+  return canonicalize(value, new WeakSet(), [], canonical);
+}
+
+/**
+ * Fast-path serialization without recursive key sorting.
+ * Preserves depth guard, cycle rejection, prototype filtering, and NaN protection.
+ */
+export function serializeFast(value: unknown): string {
+  return canonicalize(value, new WeakSet(), [], false);
 }
 
 /** Parse canonical JSON text back into a value with prototype pollution protection. */
@@ -48,7 +65,7 @@ export function deserialize<T = JsonValue>(text: string): T {
  */
 export function stableStringify(value: unknown): string {
   if (value === undefined) return "undefined";
-  return canonicalize(value, new WeakSet(), []);
+  return canonicalize(value, new WeakSet(), [], true);
 }
 
 function formatPath(pathStack: (string | number)[]): string {
@@ -63,6 +80,7 @@ function canonicalize(
   value: unknown,
   seen: WeakSet<object>,
   pathStack: (string | number)[],
+  canonical = true,
 ): string {
   if (pathStack.length > MAX_SERIALIZE_DEPTH) {
     throw new KvdbSerializationError(`Maximum JSON depth of ${MAX_SERIALIZE_DEPTH} exceeded at ${formatPath(pathStack)}`);
@@ -106,7 +124,7 @@ function canonicalize(
           arrayStr += "null";
         } else {
           pathStack.push(i);
-          arrayStr += canonicalize(item, seen, pathStack);
+          arrayStr += canonicalize(item, seen, pathStack, canonical);
           pathStack.pop();
         }
       }
@@ -116,10 +134,13 @@ function canonicalize(
     // Respect a custom toJSON (Date, etc.) before treating as a plain object.
     const maybeToJson = (object as { toJSON?: () => unknown }).toJSON;
     if (typeof maybeToJson === "function") {
-      return canonicalize(maybeToJson.call(object), seen, pathStack);
+      return canonicalize(maybeToJson.call(object), seen, pathStack, canonical);
     }
 
-    const keys = Object.keys(object as Record<string, unknown>).sort();
+    const keys = Object.keys(object as Record<string, unknown>);
+    if (canonical) {
+      keys.sort();
+    }
     let objStr = "{";
     let first = true;
     for (let i = 0; i < keys.length; i++) {
@@ -128,7 +149,7 @@ function canonicalize(
       const propertyValue = (object as Record<string, unknown>)[k];
       if (propertyValue !== undefined) {
         pathStack.push(k);
-        const serializedProp = canonicalize(propertyValue, seen, pathStack);
+        const serializedProp = canonicalize(propertyValue, seen, pathStack, canonical);
         pathStack.pop();
         if (!first) objStr += ",";
         objStr += `${JSON.stringify(k)}:${serializedProp}`;
