@@ -36,6 +36,11 @@ const COMPARE_OPS: ReadonlySet<string> = new Set([
 ]);
 
 const VALID_PATH_SEGMENT = /^[A-Za-z0-9_$-]+$/;
+const DANGEROUS_PATH_SEGMENTS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 /** Parse a dotted path string into a FieldPath. */
 export function parsePath(source: string): FieldPath {
@@ -45,6 +50,9 @@ export function parsePath(source: string): FieldPath {
   const segments: PathSegment[] = source.split(".").map((part) => {
     if (part.length === 0) {
       throw new KvdbQueryError(`Empty segment in path "${source}"`);
+    }
+    if (DANGEROUS_PATH_SEGMENTS.has(part)) {
+      throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
     }
     if (/^\d+$/.test(part)) {
       return { index: Number(part) };

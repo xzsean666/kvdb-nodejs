@@ -103,7 +103,11 @@ function runTransaction<T>(
       database.exec(`RELEASE ${sp}`);
       return result;
     } catch (err) {
-      database.exec(`ROLLBACK TO ${sp}`);
+      try {
+        database.exec(`ROLLBACK TO ${sp}`);
+      } catch {
+        // Ignore rollback failure if transaction was auto-aborted
+      }
       throw err;
     }
   }
@@ -121,6 +125,41 @@ function runTransaction<T>(
     }
     throw err;
   }
+}
+
+function closeStatement(stmt: unknown): void {
+  try {
+    (stmt as { close?: () => void })?.close?.();
+  } catch {
+    // Ignore close errors
+  }
+}
+
+function getCachedStatement(
+  cache: Map<string, StatementSync>,
+  database: DatabaseSync,
+  sql: string,
+): StatementSync {
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    if (cache.size >= 128) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) {
+        closeStatement(cache.get(oldest));
+        cache.delete(oldest);
+      }
+    }
+    stmt = database.prepare(sql);
+    cache.set(sql, stmt);
+  }
+  return stmt;
+}
+
+function clearStatementCache(cache: Map<string, StatementSync>): void {
+  for (const stmt of cache.values()) {
+    closeStatement(stmt);
+  }
+  cache.clear();
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -305,16 +344,7 @@ class SqliteDriver implements Driver {
       params.push(options.offset);
     }
 
-    let stmt = this.queryStatements.get(sql);
-    if (!stmt) {
-      if (this.queryStatements.size >= 128) {
-        const oldest = this.queryStatements.keys().next().value;
-        if (oldest !== undefined) this.queryStatements.delete(oldest);
-      }
-      stmt = this.database.prepare(sql);
-      this.queryStatements.set(sql, stmt);
-    }
-
+    const stmt = getCachedStatement(this.queryStatements, this.database, sql);
     const rows = stmt.all(...(params as any[])) as { key: string; value: string }[];
     return rows.map((row) => ({ key: row.key, value: row.value }));
   }
@@ -329,22 +359,13 @@ class SqliteDriver implements Driver {
     }
 
     const sql = `SELECT COUNT(*) AS c FROM ${quoteIdent(this.table)} WHERE ${clauses.join(" AND ")}`;
-    let stmt = this.queryStatements.get(sql);
-    if (!stmt) {
-      if (this.queryStatements.size >= 128) {
-        const oldest = this.queryStatements.keys().next().value;
-        if (oldest !== undefined) this.queryStatements.delete(oldest);
-      }
-      stmt = this.database.prepare(sql);
-      this.queryStatements.set(sql, stmt);
-    }
-
+    const stmt = getCachedStatement(this.queryStatements, this.database, sql);
     const row = stmt.get(...(params as any[])) as { c: number };
     return row.c;
   }
 
   ensureIndex(jsonPath: string): void {
-    this.queryStatements.clear();
+    clearStatementCache(this.queryStatements);
     const path = parsePath(jsonPath);
     const expression = this.dialect.scalarAt(path);
     const safe = jsonPath.replace(/[^A-Za-z0-9]/g, "_");
@@ -497,7 +518,12 @@ class SqliteDriver implements Driver {
   }
 
   async close(): Promise<void> {
-    this.queryStatements.clear();
+    clearStatementCache(this.queryStatements);
+    closeStatement(this.statements?.get);
+    closeStatement(this.statements?.upsert);
+    closeStatement(this.statements?.delete);
+    closeStatement(this.statements?.getByPrefix);
+    closeStatement(this.statements?.deleteByPrefix);
     (this as any).statements = undefined;
     for (const tbl of this.schemaTables) {
       tbl.dispose();
@@ -520,10 +546,16 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
   private readonly queryStatements = new Map<string, StatementSync>();
 
   dispose(): void {
-    this.queryStatements.clear();
+    clearStatementCache(this.queryStatements);
     if (this.statements?.getBy) {
+      for (const stmt of this.statements.getBy.values()) {
+        closeStatement(stmt);
+      }
       this.statements.getBy.clear();
     }
+    closeStatement(this.statements?.get);
+    closeStatement(this.statements?.delete);
+    closeStatement(this.statements?.upsert);
     (this as any).statements = undefined;
   }
 
@@ -798,16 +830,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       params.push(options.offset);
     }
 
-    let stmt = this.queryStatements.get(sql);
-    if (!stmt) {
-      if (this.queryStatements.size >= 128) {
-        const oldest = this.queryStatements.keys().next().value;
-        if (oldest !== undefined) this.queryStatements.delete(oldest);
-      }
-      stmt = this.database.prepare(sql);
-      this.queryStatements.set(sql, stmt);
-    }
-
+    const stmt = getCachedStatement(this.queryStatements, this.database, sql);
     const rows = stmt.all(...(params as any[])) as Record<string, unknown>[];
     const pk = this.pkName;
     return rows.map((row) => {
@@ -840,16 +863,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       this.table,
     )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) AND (${compiled.sql})`;
 
-    let stmt = this.queryStatements.get(sql);
-    if (!stmt) {
-      if (this.queryStatements.size >= 128) {
-        const oldest = this.queryStatements.keys().next().value;
-        if (oldest !== undefined) this.queryStatements.delete(oldest);
-      }
-      stmt = this.database.prepare(sql);
-      this.queryStatements.set(sql, stmt);
-    }
-
+    const stmt = getCachedStatement(this.queryStatements, this.database, sql);
     const row = stmt.get(...(params as any[])) as { c: number };
     return row.c;
   }
@@ -858,7 +872,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     const evolved = evolveSchemaAddKey(this.schema, name, definition);
     if (schemasEqual(this.schema, evolved)) return;
 
-    this.queryStatements.clear();
+    clearStatementCache(this.queryStatements);
     const colSql = `${quoteIdent(name)} ${sqliteType(definition.type)}${
       definition.nullable === false ? " NOT NULL" : ""
     }${definition.default !== undefined ? ` DEFAULT ${sqlDefault(definition.default)}` : ""}`;
@@ -885,7 +899,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     const evolved = evolveSchemaAddIndex(this.schema, definition);
     if (schemasEqual(this.schema, evolved)) return;
 
-    this.queryStatements.clear();
+    clearStatementCache(this.queryStatements);
     const cols = definition.keys ?? definition.columns ?? [];
     const idxName = definition.name ?? `${this.table}_${cols.join("_")}_idx`;
     this.database.exec(

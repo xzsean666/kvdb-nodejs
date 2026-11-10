@@ -190,6 +190,18 @@
   3. **Pragma 执行统一化**：将原先的 `database.pragma(...)` 统一转换为 `database.exec("PRAGMA ...")`。
   4. **完全移除外部依赖与构建限制**：从 `package.json` 的 `peerDependencies`、`devDependencies` 中彻底删除 `better-sqlite3` 与 `@types/better-sqlite3`，并从 `pnpm.onlyBuiltDependencies` 中移除 `"better-sqlite3"`，实现 SQLite 后端**零外部依赖、零 C++ 编译、免安装 peerDep 开箱即用**。
 
+### KD-19. 原生 node:sqlite 资源生命周期治理与全栈安全审计加固
+- **背景与理由**：
+  在深度安全与性能审计中发现：
+  1. `node:sqlite` 的 `StatementSync` 在底层持有 C++ `sqlite3_stmt*` 指针，若依赖 V8 GC 终结器释放，在多变查询形态（LRU 缓存淘汰）、索引变更（`ensureIndex`/`addKey` 重置）以及连接关闭时，会导致底层 C 堆内存驻留膨胀。
+  2. 嵌套事务在执行 `SAVEPOINT` 时，若业务逻辑抛出的异常本身已导致底层事务被 SQLite 自动中断，直接执行 `ROLLBACK TO` 会抛出次生异常，进而掩盖原始业务/SQL 错误。
+  3. 针对原型链污染攻击，早期仅在 `table.increment` 中局部设防，而顶层查询解析器 `parsePath` 未阻止 `__proto__`、`constructor`、`prototype` 字段路径。
+- **决策内容**：
+  1. **StatementSync 生命周期全链路显式销毁**：统一实现 `closeStatement` 辅助机制与 `clearStatementCache`。在 LRU 淘汰最老语句、索引重置查询缓存以及 `close()`/`dispose()` 时，显式调用底层 `stmt.close()` 立即释放原生句柄，彻底杜绝 C 堆内存滞留。
+  2. **嵌套回滚异常安全防护**：对 `ROLLBACK TO ${sp}` 增加异常守卫（镜像外层事务的回滚防护），确保当底层事务已失效时不会抛出次生异常掩盖核心业务报错。
+  3. **查询解析网关级防原型污染**：在 `parsePath` 入口统一拦截 `__proto__`、`constructor`、`prototype`，使过滤条件、投影字段与排序规则在 AST 编译源头获得免疫防护。
+  4. **SqliteCacheStore 并发与资源增强**：补齐 `PRAGMA busy_timeout = 5000;` 增强跨进程/多连接竞争容忍度；将 `deleteByPrefix` 升级为预编译语句重用，并在 `iterator` 中使用 `try...finally` 保证提前 `break` 时即时释放游标语句。
+
 
 
 

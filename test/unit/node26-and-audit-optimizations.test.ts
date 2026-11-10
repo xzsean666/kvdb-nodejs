@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { KVDB } from "../../src/core/kvdb.js";
 import { KvdbError, KvdbQueryError } from "../../src/core/errors.js";
+import { parsePath } from "../../src/query/parser.js";
+import { SqliteCacheStore } from "../../src/cache/stores/sqlite-store.js";
 
 describe("Node.js 26 Ecosystem & Audit Remediation Optimizations", () => {
   let db: KVDB;
@@ -117,6 +119,81 @@ describe("Node.js 26 Ecosystem & Audit Remediation Optimizations", () => {
         maxBlobSize: 0,
       });
       expect(unlimitedMeta.size).toBe(800);
+    });
+  });
+
+  describe("5. Native Statement Lifecycle, Eviction & Resource Safety", () => {
+    it("handles LRU statement cache eviction without leaking or crashing", async () => {
+      const table = db.table<{ value: number }>("lru_test");
+      await table.set("item", { value: 42 });
+
+      // Execute 140 syntactically distinct queries to exceed statement cache limit of 128
+      for (let i = 0; i < 140; i++) {
+        const results = await table.find({
+          where: { [`f_${i}`]: { $eq: i } },
+        });
+        expect(results).toHaveLength(0);
+      }
+
+      // Ensure the table and driver still function normally after 140 evictions
+      const item = await table.get("item");
+      expect(item?.value).toBe(42);
+    });
+
+    it("cleans up statement caches on table index creation and schema evolution", async () => {
+      const table = db.table<{ num: number }>("index_cache_test");
+      await table.set("k1", { num: 100 });
+      await table.find({ where: { num: 100 } });
+
+      // Trigger index creation which invokes clearStatementCache
+      await table.ensureIndex("num");
+
+      const found = await table.find({ where: { num: 100 } });
+      expect(found).toHaveLength(1);
+    });
+  });
+
+  describe("6. Parser-Level Prototype Pollution Prevention", () => {
+    it("rejects dangerous path segments in parsePath", () => {
+      expect(() => parsePath("__proto__")).toThrow(KvdbQueryError);
+      expect(() => parsePath("__proto__.admin")).toThrow(KvdbQueryError);
+      expect(() => parsePath("user.constructor.admin")).toThrow(KvdbQueryError);
+      expect(() => parsePath("prototype.polluted")).toThrow(KvdbQueryError);
+    });
+
+    it("rejects malicious query filters attempting prototype pollution", async () => {
+      const table = db.table("security_where");
+      await expect(
+        table.find({ where: { "__proto__.evil": true } }),
+      ).rejects.toThrow(KvdbQueryError);
+
+      await expect(
+        table.find({ where: { "constructor.polluted": true } }),
+      ).rejects.toThrow(KvdbQueryError);
+    });
+  });
+
+  describe("7. SqliteCacheStore Concurrency & Resource Safety", () => {
+    it("operates with busy_timeout, pre-prepared prefix delete, and iterator finalization", async () => {
+      const store = new SqliteCacheStore({ file: ":memory:" });
+      store.set("test:1", "val1", 10000);
+      store.set("test:2", "val2", 10000);
+      store.set("other:1", "val3", 10000);
+
+      // Verify prefix delete using pre-prepared statement
+      const deleted = store.deleteByPrefix("test:");
+      expect(deleted).toBe(2);
+      expect(store.has("test:1")).toBe(false);
+      expect(store.has("other:1")).toBe(true);
+
+      // Verify early termination in iterator triggers finally and statement closure
+      for await (const [key] of store.iterator()) {
+        expect(key).toBe("other:1");
+        break;
+      }
+
+      // Verify close closes all pre-prepared statements without errors
+      expect(() => store.close()).not.toThrow();
     });
   });
 });

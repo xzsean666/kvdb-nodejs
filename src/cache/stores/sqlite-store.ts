@@ -15,6 +15,14 @@ import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+function closeStatement(stmt: unknown): void {
+  try {
+    (stmt as { close?: () => void })?.close?.();
+  } catch {
+    // Ignore close errors
+  }
+}
+
 let savepointId = 0;
 
 function runTransaction<T>(
@@ -30,7 +38,11 @@ function runTransaction<T>(
       database.exec(`RELEASE ${sp}`);
       return result;
     } catch (err) {
-      database.exec(`ROLLBACK TO ${sp}`);
+      try {
+        database.exec(`ROLLBACK TO ${sp}`);
+      } catch {
+        // Ignore rollback failure if transaction was auto-aborted
+      }
       throw err;
     }
   }
@@ -64,6 +76,7 @@ export class SqliteCacheStore implements KVStore {
     get: StatementSync;
     upsert: StatementSync;
     delete: StatementSync;
+    deleteByPrefix: StatementSync;
   };
 
   constructor(options: SqliteStoreOptions = {}) {
@@ -84,6 +97,7 @@ export class SqliteCacheStore implements KVStore {
     }
 
     this.database.exec("PRAGMA case_sensitive_like = ON;");
+    this.database.exec("PRAGMA busy_timeout = 5000;");
     if (file !== ":memory:") this.database.exec("PRAGMA journal_mode = WAL;");
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS "${table}" (
@@ -101,6 +115,7 @@ export class SqliteCacheStore implements KVStore {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`,
       ),
       delete: this.database.prepare(`DELETE FROM "${table}" WHERE key = ?`),
+      deleteByPrefix: this.database.prepare(`DELETE FROM "${table}" WHERE key LIKE ? ESCAPE '\\'`),
     };
   }
 
@@ -156,10 +171,7 @@ export class SqliteCacheStore implements KVStore {
 
   deleteByPrefix(prefix: string): number {
     const escaped = `${escapeLike(prefix)}%`;
-    const stmt = this.database.prepare(
-      `DELETE FROM "${this.table}" WHERE key LIKE ? ESCAPE '\\'`,
-    );
-    return Number(stmt.run(escaped).changes);
+    return Number(this.statements.deleteByPrefix.run(escaped).changes);
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
@@ -172,16 +184,24 @@ export class SqliteCacheStore implements KVStore {
     const statement = this.database.prepare(
       `SELECT key, value, expires_at FROM "${this.table}" WHERE ${where}`,
     );
-    for (const row of statement.iterate(...params) as Iterable<{
-      key: string;
-      value: string;
-      expires_at: number | null;
-    }>) {
-      yield [row.key, { value: row.value, expiresAt: row.expires_at ?? undefined }];
+    try {
+      for (const row of statement.iterate(...params) as Iterable<{
+        key: string;
+        value: string;
+        expires_at: number | null;
+      }>) {
+        yield [row.key, { value: row.value, expiresAt: row.expires_at ?? undefined }];
+      }
+    } finally {
+      closeStatement(statement);
     }
   }
 
   close(): void {
+    closeStatement(this.statements?.get);
+    closeStatement(this.statements?.upsert);
+    closeStatement(this.statements?.delete);
+    closeStatement(this.statements?.deleteByPrefix);
     this.database.close();
   }
 }

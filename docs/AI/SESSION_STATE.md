@@ -7,13 +7,37 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: 彻底迁移至 Node.js 内置原生 node:sqlite 并移除 better-sqlite3 (TASK-039-MIGRATE-TO-NODE-SQLITE)
-- **当前 Task**: 驱动与缓存全面直连 `node:sqlite`、封装可靠事务管理器与 Pragma 执行器、清理 `package.json` 中的 `better-sqlite3` 依赖与编译限制
-- **当前状态**: **DONE** (311 个自动化测试全绿、26 个实战示例全绿、tsup 构建正常输出 ESM/CJS/DTS 且保留 `node:sqlite` 协议、零 C++ 原生编译依赖达成)
+- **当前 Goal**: 彻底迁移至 Node.js 内置原生 node:sqlite 并执行全栈安全与性能审计加固 (TASK-039-MIGRATE-TO-NODE-SQLITE & TASK-040-SECURITY-PERFORMANCE-AUDIT)
+- **当前 Task**: 原生 `StatementSync` 资源显式回收、嵌套事务回滚异常防护、查询解析器全局防原型污染加固、`SqliteCacheStore` 并发与预编译优化
+- **当前状态**: **DONE** (316 个自动化测试全绿、26 个实战示例全绿、tsup 构建正常输出 ESM/CJS/DTS 且保留 `node:sqlite` 协议、零 C++ 原生编译依赖达成)
 
 ---
 
-## 2. 本次任务交付清单 (TASK-039-MIGRATE-TO-NODE-SQLITE)
+## 2. 本次任务交付清单 (TASK-040-SECURITY-PERFORMANCE-AUDIT)
+
+1. **原生 `StatementSync` 句柄全生命周期显式释放 (`SqliteDriver` & `SqliteSchemaTable`)**:
+   - `src/drivers/sqlite/sqlite-driver.ts`: 引入统一的 `closeStatement` 与 `clearStatementCache` 辅助机制。
+   - 在 `find()` / `count()` LRU 缓存淘汰最老语句时，显式调用底层 `stmt.close()` 释放 native C 堆上的 `sqlite3_stmt*` 句柄，消除高并发动态查询下的内存泄露隐患。
+   - 在 `ensureIndex()`、`addKey()`、`addIndex()` 索引变更重置查询缓存，以及 `close()` / `dispose()` 关闭驱动与表时，全面显式释放预编译语句。
+2. **嵌套事务回滚异常透传加固 (`SqliteDriver` & `SqliteCacheStore`)**:
+   - 在 `runTransaction` 遇到嵌套事务保存点异常回滚时，为 `database.exec("ROLLBACK TO " + sp)` 增加防护性捕获，避免底层事务已被自动中断时次生抛出 "cannot rollback - no transaction is active"，确保原始业务错误 100% 完整抛出。
+3. **查询解析网关级全局防原型污染 (`src/query/parser.ts`)**:
+   - 在 `parsePath` 入口统一校验路径分段，直接拦截 `__proto__`、`constructor`、`prototype` 并抛出清晰的 `KvdbQueryError`。
+   - 使得任何使用路径解析的语法（`where` 过滤、`sort` 排序、`increment` 字段运算、路径投影）均在 AST 编译源头获得免疫防护。
+4. **SqliteCacheStore 并发与预编译语句性能增强 (`src/cache/stores/sqlite-store.ts`)**:
+   - 补齐 `PRAGMA busy_timeout = 5000;`，使文件型缓存多进程/多 Worker 并发写入时获得与驱动层一致的等待重试容忍度。
+   - 将 `deleteByPrefix` 从每次准备临时语句重构为预编译语句池持久化复用。
+   - 在 `iterator` 游标遍历中引入 `try...finally`，确保用户提前 `break` 退出循环时即时关闭语句句柄。
+5. **全量回归与专属测试套件**:
+   - 在 `test/unit/node26-and-audit-optimizations.test.ts` 扩展 5 个专属单元测试，覆盖 LRU 淘汰安全、索引重置、解析器防原型污染拦截以及缓存存储资源管理。
+   - `pnpm typecheck`: 严格类型检查 0 错误通过。
+   - `pnpm test`: 316 个测试用例（31 个测试套件）100% 绿灯全量通过。
+   - `pnpm build`: ESM、CJS 与 DTS 三重打包成功完成。
+   - `pnpm examples`: 26 个实战示例 100% 全部顺利执行。
+
+---
+
+## 3. 前次任务交付清单 (TASK-039-MIGRATE-TO-NODE-SQLITE)
 
 1. **驱动与缓存层全面直连 Node.js 原生 `node:sqlite`**:
    - `src/drivers/sqlite/sqlite-driver.ts`: 引入 `import { DatabaseSync, StatementSync } from "node:sqlite"`，彻底移除 `better-sqlite3`。
