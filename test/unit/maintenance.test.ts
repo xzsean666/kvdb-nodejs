@@ -46,7 +46,7 @@ describe("KVDB autoIndex option (SQLite)", () => {
     await t.find({ where: { "profile.age": { $gt: 10 } } });
     await t.find({ where: { "profile.age": { $gt: 10 } } }); // 2nd -> triggers ensureIndex
 
-    const raw = (await db.raw()) as import("better-sqlite3").Database;
+    const raw = (await db.raw()) as import("node:sqlite").DatabaseSync;
     const indexes = raw
       .prepare("SELECT name FROM sqlite_master WHERE type='index'")
       .all() as { name: string }[];

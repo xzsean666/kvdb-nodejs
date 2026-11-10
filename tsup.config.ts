@@ -6,7 +6,9 @@ export default defineConfig({
   dts: true,
   sourcemap: true,
   clean: true,
-  target: "es2023",
+  platform: "node",
+  target: "node22",
   shims: true,
-  external: ["better-sqlite3", "mongodb", "pg", "mysql2", "ioredis"],
+  removeNodeProtocol: false,
+  external: ["node:sqlite", "mongodb", "pg", "mysql2", "ioredis"],
 });

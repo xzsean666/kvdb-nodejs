@@ -1,17 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import BetterSqlite3 from "better-sqlite3";
+import type { DatabaseSync } from "node:sqlite";
 import { SqliteDriverFactory } from "../../src/drivers/sqlite/sqlite-driver.js";
 import type { Driver, SchemaTableDriver } from "../../src/drivers/types.js";
 import type { MultiKeySchema } from "../../src/core/table-schema.js";
 
 describe("SQLite Multi-Key Physical Driver (TASK-017)", () => {
   let driver: Driver;
-  let rawDb: BetterSqlite3.Database;
+  let rawDb: DatabaseSync;
 
   beforeEach(async () => {
     const factory = new SqliteDriverFactory({ url: ":memory:" });
     driver = await factory.connect();
-    rawDb = driver.raw() as BetterSqlite3.Database;
+    rawDb = driver.raw() as DatabaseSync;
   });
 
   afterEach(async () => {

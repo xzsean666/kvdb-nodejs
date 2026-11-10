@@ -19,10 +19,12 @@
 ```bash
 pnpm add kvdb-sdk
 
-# 按需安装后端驱动 (optional peerDependencies，只装你使用的数据库驱动)
-pnpm add better-sqlite3      # SQLite
+# SQLite 驱动由 Node.js 内置 (node:sqlite)，零额外依赖、无需编译，开箱即用！
+# 其他远程后端驱动按需安装 (optional peerDependencies，只装你使用的数据库驱动)
 pnpm add pg                  # PostgreSQL
 pnpm add mongodb             # MongoDB
+pnpm add ioredis             # Redis
+pnpm add mysql2              # MySQL
 ```
 
 ---

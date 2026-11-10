@@ -347,7 +347,7 @@ export class KVDB {
     await this.getDriver();
   }
 
-  /** Native driver handle escape hatch (e.g. better-sqlite3 Database). */
+  /** Native driver handle escape hatch (e.g. node:sqlite DatabaseSync). */
   async raw(): Promise<unknown> {
     return (await this.getDriver()).raw();
   }

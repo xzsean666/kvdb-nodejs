@@ -139,7 +139,7 @@ export interface Driver extends KVStore {
   openSchemaTable?<Columns extends Record<string, unknown>>(name: string, schema?: TableSchema<Columns> | MultiKeySchema<Columns>): MaybePromise<SchemaTableDriver<JsonValue, Columns> | undefined>;
   dropSchemaTable?(name: string): MaybePromise<void>;
 
-  /** Native handle escape hatch (better-sqlite3 Database, pg Pool, Mongo Db). */
+  /** Native handle escape hatch (node:sqlite DatabaseSync, pg Pool, Mongo Db, etc.). */
   raw(): unknown;
 
   close(): Promise<void>;

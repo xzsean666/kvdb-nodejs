@@ -70,7 +70,8 @@
 - [x] 全数据库通用开发者扩展（分布式锁、滑动窗口限流、原子数值增减、幂等守护、分布式 Cron、Keyv 适配器，TASK-035）
 - [x] 中长期高价值进阶功能落地（逻辑软删除、跨实例 Pub/Sub、分块流式 Blob、APM 链路指标，TASK-036）
 - [x] Node.js 26 生态升级与原生依赖编译配置（better-sqlite3 13.x，TASK-037）
-- [ ] 文档全量规范优化与代码冗余清理（TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP，当前推进中 ⏳）
+- [x] 文档全量规范优化与代码冗余清理（TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP）
+- [x] 彻底迁移至 Node.js 内置原生 node:sqlite 并移除 better-sqlite3（TASK-039-MIGRATE-TO-NODE-SQLITE）
 
 
 ---

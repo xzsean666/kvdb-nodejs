@@ -133,10 +133,10 @@ git commit -m "feat: <描述当前步骤>"
 
 ## 7. 技术基线(本项目已确认)
 
-- Node.js v24+ / v26+ (开发机 v26.12, better-sqlite3 13.x), pnpm 10.x, TypeScript 5.8。
+- Node.js v24+ / v26+ (开发机 v24/v26, 原生 node:sqlite 同步模块), pnpm 10.x, TypeScript 5.8。
 - 包管理器:**pnpm**。
 - 模块格式:ESM(`"type": "module"`),同时产出 ESM + CJS + `.d.ts`(由 tsup/构建工具)。
 - 装饰器:**TC39 标准装饰器**(TS 5.x 原生),**不**用 `experimentalDecorators`。
-- SQLite 后端:现阶段用 `better-sqlite3`;`node:sqlite`(2026 仍为 RC)作为版本门控的可选适配器。
+- SQLite 后端:采用 Node.js 原生内置 `node:sqlite` (`DatabaseSync`)，实现 100% 零外部依赖、零 C++ 编译、开箱即用。详见 `docs/AI/DECISIONS.md` KD-18。
 
 > 任何会改变上述基线的决定,必须先更新本节并在 `docs/AI/DECISIONS.md` 记录理由。

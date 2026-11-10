@@ -5,18 +5,50 @@
 // from the SQLite *driver* (drivers/sqlite) so each file stays small and
 // understandable in isolation.
 //
-// better-sqlite3 is loaded via createRequire at construction time, NOT a static
-// import, so importing the Cache facade never requires better-sqlite3 unless a
-// SQLite cache store is actually instantiated (it is an optional peer dep).
+// Powered by Node.js built-in `node:sqlite` (DatabaseSync), requiring ZERO
+// external native dependencies or C++ compilation.
 
-import { createRequire } from "node:module";
-import type BetterSqlite3 from "better-sqlite3";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { KVStore, RawEntry, KVEntry } from "../types.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 
-const require = createRequire(import.meta.url);
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+let savepointId = 0;
+
+function runTransaction<T>(
+  database: DatabaseSync,
+  action: () => T,
+  mode: "IMMEDIATE" | "DEFERRED" | "EXCLUSIVE" = "IMMEDIATE",
+): T {
+  if (database.isTransaction) {
+    const sp = `cache_sp_${++savepointId}`;
+    database.exec(`SAVEPOINT ${sp}`);
+    try {
+      const result = action();
+      database.exec(`RELEASE ${sp}`);
+      return result;
+    } catch (err) {
+      database.exec(`ROLLBACK TO ${sp}`);
+      throw err;
+    }
+  }
+
+  database.exec(`BEGIN ${mode}`);
+  try {
+    const result = action();
+    database.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {
+      // Ignore rollback failure if connection was closed
+    }
+    throw err;
+  }
+}
 
 export interface SqliteStoreOptions {
   /** File path, or ":memory:". Defaults to ":memory:". */
@@ -26,15 +58,13 @@ export interface SqliteStoreOptions {
 }
 
 export class SqliteCacheStore implements KVStore {
-  private readonly database: BetterSqlite3.Database;
+  private readonly database: DatabaseSync;
   private readonly table: string;
   private readonly statements: {
-    get: BetterSqlite3.Statement;
-    upsert: BetterSqlite3.Statement;
-    delete: BetterSqlite3.Statement;
+    get: StatementSync;
+    upsert: StatementSync;
+    delete: StatementSync;
   };
-  private writeAll?: (items: KVEntry[]) => void;
-  private deleteAll?: (items: string[]) => number;
 
   constructor(options: SqliteStoreOptions = {}) {
     const table = options.table ?? "kvdb_cache";
@@ -43,20 +73,18 @@ export class SqliteCacheStore implements KVStore {
     }
     this.table = table;
 
-    let DatabaseCtor: typeof BetterSqlite3;
+    const file = options.file ?? ":memory:";
     try {
-      DatabaseCtor = require("better-sqlite3") as typeof BetterSqlite3;
+      this.database = new DatabaseSync(file);
     } catch (cause) {
       throw new KvdbConnectionError(
-        'The "better-sqlite3" package is required for SQLite cache stores. Install it with `pnpm add better-sqlite3`.',
+        'Failed to initialize Node.js built-in "node:sqlite" cache store.',
         { cause },
       );
     }
 
-    const file = options.file ?? ":memory:";
-    this.database = new DatabaseCtor(file);
-    this.database.pragma("case_sensitive_like = ON");
-    if (file !== ":memory:") this.database.pragma("journal_mode = WAL");
+    this.database.exec("PRAGMA case_sensitive_like = ON;");
+    if (file !== ":memory:") this.database.exec("PRAGMA journal_mode = WAL;");
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS "${table}" (
         key        TEXT PRIMARY KEY,
@@ -97,7 +125,7 @@ export class SqliteCacheStore implements KVStore {
   }
 
   delete(key: string): boolean {
-    return this.statements.delete.run(key).changes > 0;
+    return Number(this.statements.delete.run(key).changes) > 0;
   }
 
   has(key: string): boolean {
@@ -113,23 +141,17 @@ export class SqliteCacheStore implements KVStore {
   }
 
   setMany(entries: KVEntry[]): void {
-    if (!this.writeAll) {
-      this.writeAll = this.database.transaction((items: KVEntry[]) => {
-        for (const entry of items) this.set(entry.key, entry.value, entry.ttlMs);
-      });
-    }
-    this.writeAll(entries);
+    runTransaction(this.database, () => {
+      for (const entry of entries) this.set(entry.key, entry.value, entry.ttlMs);
+    }, "IMMEDIATE");
   }
 
   deleteMany(keys: string[]): number {
-    if (!this.deleteAll) {
-      this.deleteAll = this.database.transaction((items: string[]) => {
-        let count = 0;
-        for (const key of items) if (this.delete(key)) count++;
-        return count;
-      });
-    }
-    return this.deleteAll(keys);
+    return runTransaction(this.database, () => {
+      let count = 0;
+      for (const key of keys) if (this.delete(key)) count++;
+      return count;
+    }, "IMMEDIATE");
   }
 
   deleteByPrefix(prefix: string): number {
@@ -137,7 +159,7 @@ export class SqliteCacheStore implements KVStore {
     const stmt = this.database.prepare(
       `DELETE FROM "${this.table}" WHERE key LIKE ? ESCAPE '\\'`,
     );
-    return stmt.run(escaped).changes;
+    return Number(stmt.run(escaped).changes);
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
@@ -158,7 +180,6 @@ export class SqliteCacheStore implements KVStore {
       yield [row.key, { value: row.value, expiresAt: row.expires_at ?? undefined }];
     }
   }
-
 
   close(): void {
     this.database.close();

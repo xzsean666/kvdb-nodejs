@@ -16,8 +16,8 @@ a unified data interface across **SQLite / PostgreSQL / MongoDB / Redis / MySQL*
 ```bash
 pnpm add kvdb-sdk
 
-# Install only the backends you actually use (optional peer dependencies)
-pnpm add better-sqlite3   # SQLite (or use in-memory ':memory:' with zero setup)
+# SQLite is built directly into Node.js (node:sqlite) — ZERO dependencies, ZERO compilation!
+# Install only the remote backends you actually use (optional peer dependencies)
 pnpm add pg               # PostgreSQL
 pnpm add mongodb          # MongoDB
 pnpm add ioredis          # Redis
@@ -199,7 +199,7 @@ const keyvAdapter = createKeyvAdapter(users);
 
 ## Quality & Status
 
-- **Node.js Compatibility**: Certified for Node.js 22, 24, and 26 (Node 26.12+ V8 engine native compilation fully supported with better-sqlite3 13.x).
+- **Node.js Compatibility**: Certified for Node.js 22, 24, and 26 (Node 22.13+ / 24+ / 26+ native `node:sqlite` fully supported with zero C++ compilation steps).
 - **Test Suite**: 311 unit tests running across all core logic, multi-key engines, and extensions.
 - **Full-Database Compliance Suite**: Dockerized end-to-end tests covering SQLite, PostgreSQL, MongoDB, Redis, and MySQL (`scripts/run-docker-compliance.sh`).
 - **Examples**: 26 real-world runnable examples (`pnpm examples`).

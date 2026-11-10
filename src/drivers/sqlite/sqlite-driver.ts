@@ -1,14 +1,14 @@
-// SQLite driver — better-sqlite3 backend (docs/ARCHITECTURE.md §3, §5.2).
+// SQLite driver — Node.js native node:sqlite backend (docs/ARCHITECTURE.md §3, §5.2).
 //
 // Synchronous and in-process: the fastest way to use SQLite (no thread-pool
 // hop). All keys arriving here are already physical (core/key.ts); this driver
 // does no key rewriting. SQLite has no native TTL, so expiry is enforced here
 // via an `expires_at` column filtered on every read.
 //
-// better-sqlite3 is an optional peer dependency: it is imported lazily in the
-// factory's connect(), so installing only the backends you use stays valid.
+// Powered by Node.js built-in `node:sqlite` (DatabaseSync), requiring ZERO
+// external native dependencies or C++ compilation.
 
-import type BetterSqlite3 from "better-sqlite3";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type {
   Driver,
   DriverFactory,
@@ -72,20 +72,54 @@ export class SqliteDriverFactory implements DriverFactory {
   constructor(private readonly options: SqliteDriverOptions = {}) {}
 
   async connect(): Promise<Driver> {
-    let DatabaseCtor: typeof BetterSqlite3;
+    const file = this.options.url ?? ":memory:";
+    let database: DatabaseSync;
     try {
-      DatabaseCtor = (await import("better-sqlite3")).default;
+      database = new DatabaseSync(file);
     } catch (cause) {
       throw new KvdbConnectionError(
-        'The "better-sqlite3" package is required for the SQLite driver. Install it with `pnpm add better-sqlite3`.',
+        'Failed to initialize Node.js built-in "node:sqlite" database.',
         { cause },
       );
     }
-    const file = this.options.url ?? ":memory:";
-    const database = new DatabaseCtor(file);
     const driver = new SqliteDriver(database, file, this.options.table ?? "kvdb_kv");
     for (const path of this.options.indexes ?? []) driver.ensureIndex(path);
     return driver;
+  }
+}
+
+let savepointId = 0;
+
+function runTransaction<T>(
+  database: DatabaseSync,
+  action: () => T,
+  mode: "IMMEDIATE" | "DEFERRED" | "EXCLUSIVE" = "IMMEDIATE",
+): T {
+  if (database.isTransaction) {
+    const sp = `kvdb_sp_${++savepointId}`;
+    database.exec(`SAVEPOINT ${sp}`);
+    try {
+      const result = action();
+      database.exec(`RELEASE ${sp}`);
+      return result;
+    } catch (err) {
+      database.exec(`ROLLBACK TO ${sp}`);
+      throw err;
+    }
+  }
+
+  database.exec(`BEGIN ${mode}`);
+  try {
+    const result = action();
+    database.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {
+      // Ignore rollback failure if connection was closed or in invalid state
+    }
+    throw err;
   }
 }
 
@@ -97,18 +131,16 @@ class SqliteDriver implements Driver {
 
   private readonly dialect: SqliteDialect;
   private readonly statements: {
-    get: BetterSqlite3.Statement;
-    upsert: BetterSqlite3.Statement;
-    delete: BetterSqlite3.Statement;
-    getByPrefix: BetterSqlite3.Statement;
-    deleteByPrefix: BetterSqlite3.Statement;
+    get: StatementSync;
+    upsert: StatementSync;
+    delete: StatementSync;
+    getByPrefix: StatementSync;
+    deleteByPrefix: StatementSync;
   };
-  private readonly queryStatements = new Map<string, BetterSqlite3.Statement>();
-  private writeAll?: (items: KVEntry[]) => void;
-  private deleteAll?: (items: string[]) => number;
+  private readonly queryStatements = new Map<string, StatementSync>();
 
   constructor(
-    private readonly database: BetterSqlite3.Database,
+    private readonly database: DatabaseSync,
     file: string,
     private readonly table: string,
   ) {
@@ -117,9 +149,9 @@ class SqliteDriver implements Driver {
     }
     this.dialect = new SqliteDialect("value");
 
-    this.database.pragma("case_sensitive_like = ON");
-    this.database.pragma("busy_timeout = 5000");
-    if (file !== ":memory:") this.database.pragma("journal_mode = WAL");
+    this.database.exec("PRAGMA case_sensitive_like = ON;");
+    this.database.exec("PRAGMA busy_timeout = 5000;");
+    if (file !== ":memory:") this.database.exec("PRAGMA journal_mode = WAL;");
 
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS ${quoteIdent(table)} (
@@ -176,24 +208,22 @@ class SqliteDriver implements Driver {
   }
 
   delete(key: string): boolean {
-    return this.statements.delete.run(key).changes > 0;
+    return Number(this.statements.delete.run(key).changes) > 0;
   }
 
   update(key: string, mutate: UpdateMutator): void {
     // BEGIN IMMEDIATE takes the write lock up front, so a concurrent updater on
     // another connection waits rather than reading a stale value (lost update).
-    // better-sqlite3 transactions are synchronous, which is why mutate is sync.
-    const run = this.database.transaction((k: string) => {
-      const result = mutate(this.get(k));
+    runTransaction(this.database, () => {
+      const result = mutate(this.get(key));
       const now = Date.now();
       this.statements.upsert.run({
-        key: k,
+        key,
         value: result.value,
         expiresAt: expiresAtFromTtl(result.ttlMs, now) ?? null,
         now,
       });
-    });
-    run.immediate(key);
+    }, "IMMEDIATE");
   }
 
   has(key: string): boolean {
@@ -209,23 +239,17 @@ class SqliteDriver implements Driver {
   }
 
   setMany(entries: KVEntry[]): void {
-    if (!this.writeAll) {
-      this.writeAll = this.database.transaction((items: KVEntry[]) => {
-        for (const entry of items) this.set(entry.key, entry.value, entry.ttlMs);
-      });
-    }
-    this.writeAll(entries);
+    runTransaction(this.database, () => {
+      for (const entry of entries) this.set(entry.key, entry.value, entry.ttlMs);
+    }, "IMMEDIATE");
   }
 
   deleteMany(keys: string[]): number {
-    if (!this.deleteAll) {
-      this.deleteAll = this.database.transaction((items: string[]) => {
-        let count = 0;
-        for (const key of items) if (this.delete(key)) count++;
-        return count;
-      });
-    }
-    return this.deleteAll(keys);
+    return runTransaction(this.database, () => {
+      let count = 0;
+      for (const key of keys) if (this.delete(key)) count++;
+      return count;
+    }, "IMMEDIATE");
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
@@ -256,7 +280,7 @@ class SqliteDriver implements Driver {
   }
 
   deleteByPrefix(prefix: string): number {
-    return this.statements.deleteByPrefix.run(`${escapeLike(prefix)}%`).changes;
+    return Number(this.statements.deleteByPrefix.run(`${escapeLike(prefix)}%`).changes);
   }
 
   find(where: QueryNode, options: FindOptions = {}, keyPrefix?: string): KVEntry[] {
@@ -291,7 +315,7 @@ class SqliteDriver implements Driver {
       this.queryStatements.set(sql, stmt);
     }
 
-    const rows = stmt.all(...params) as { key: string; value: string }[];
+    const rows = stmt.all(...(params as any[])) as { key: string; value: string }[];
     return rows.map((row) => ({ key: row.key, value: row.value }));
   }
 
@@ -315,7 +339,7 @@ class SqliteDriver implements Driver {
       this.queryStatements.set(sql, stmt);
     }
 
-    const row = stmt.get(...params) as { c: number };
+    const row = stmt.get(...(params as any[])) as { c: number };
     return row.c;
   }
 
@@ -419,9 +443,11 @@ class SqliteDriver implements Driver {
   }
 
   purgeExpired(): number {
-    let total = this.database
-      .prepare(`DELETE FROM ${quoteIdent(this.table)} WHERE "expires_at" IS NOT NULL AND "expires_at" <= ?`)
-      .run(Date.now()).changes;
+    let total = Number(
+      this.database
+        .prepare(`DELETE FROM ${quoteIdent(this.table)} WHERE "expires_at" IS NOT NULL AND "expires_at" <= ?`)
+        .run(Date.now()).changes,
+    );
 
     try {
       const reg = this.database
@@ -435,11 +461,13 @@ class SqliteDriver implements Driver {
         for (const r of rows) {
           const phys = schemaTableName(r.logical_name);
           try {
-            total += this.database
-              .prepare(
-                `DELETE FROM ${quoteIdent(phys)} WHERE "expires_at" IS NOT NULL AND "expires_at" <= ?`,
-              )
-              .run(now).changes;
+            total += Number(
+              this.database
+                .prepare(
+                  `DELETE FROM ${quoteIdent(phys)} WHERE "expires_at" IS NOT NULL AND "expires_at" <= ?`,
+                )
+                .run(now).changes,
+            );
           } catch {
             // Ignore dropped or missing schema table
           }
@@ -454,7 +482,7 @@ class SqliteDriver implements Driver {
 
   private readonly schemaTables = new Set<SqliteSchemaTable<any>>();
 
-  raw(): BetterSqlite3.Database {
+  raw(): DatabaseSync {
     return this.database;
   }
 
@@ -471,8 +499,6 @@ class SqliteDriver implements Driver {
   async close(): Promise<void> {
     this.queryStatements.clear();
     (this as any).statements = undefined;
-    this.writeAll = undefined;
-    this.deleteAll = undefined;
     for (const tbl of this.schemaTables) {
       tbl.dispose();
     }
@@ -486,21 +512,12 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
 {
   schema: TableSchema<Columns>;
   private statements!: {
-    get: BetterSqlite3.Statement;
-    delete: BetterSqlite3.Statement;
-    upsert: BetterSqlite3.Statement;
-    getBy: Map<string, BetterSqlite3.Statement>;
+    get: StatementSync;
+    delete: StatementSync;
+    upsert: StatementSync;
+    getBy: Map<string, StatementSync>;
   };
-  private writeAllRecords?: (
-    items: Array<{
-      key: string | number;
-      value: string;
-      columns: Record<string, unknown>;
-      ttlMs?: number;
-    }>,
-  ) => void;
-  private deleteAllRecords?: (keys: (string | number)[]) => number;
-  private readonly queryStatements = new Map<string, BetterSqlite3.Statement>();
+  private readonly queryStatements = new Map<string, StatementSync>();
 
   dispose(): void {
     this.queryStatements.clear();
@@ -508,13 +525,10 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       this.statements.getBy.clear();
     }
     (this as any).statements = undefined;
-    this.writeAllRecords = undefined;
-    this.deleteAllRecords = undefined;
   }
 
-
   constructor(
-    private readonly database: BetterSqlite3.Database,
+    private readonly database: DatabaseSync,
     private readonly table: string,
     private readonly logicalName: string,
     schema: TableSchema<Columns>,
@@ -601,7 +615,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
         params[name] = val;
       }
     }
-    this.statements.upsert.run(params);
+    this.statements.upsert.run(params as any);
   }
 
   getRecord(
@@ -680,7 +694,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       this.statements.getBy.set(keyName, stmt);
     }
 
-    const row = stmt.get(param) as Record<string, unknown> | undefined;
+    const row = stmt.get(param as any) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     const expiry = row.expires_at as number | null;
     if (expiry !== null && expiry <= Date.now()) {
@@ -720,19 +734,18 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
         | undefined,
     ) => UpdateResult,
   ): void {
-    const run = this.database.transaction((k: string | number) => {
-      const current = this.getRecord(k);
+    runTransaction(this.database, () => {
+      const current = this.getRecord(key);
       const result = mutate(current);
       const cols = result.columns !== undefined
         ? { ...(current ? current.columns : {}), ...result.columns }
         : (current ? current.columns : {});
-      this.setRecord(k, result.value, cols, result.ttlMs);
-    });
-    run.immediate(key);
+      this.setRecord(key, result.value, cols, result.ttlMs);
+    }, "IMMEDIATE");
   }
 
   delete(key: string | number): boolean {
-    return this.statements.delete.run(key).changes > 0;
+    return Number(this.statements.delete.run(key).changes) > 0;
   }
 
   setRecords(
@@ -743,27 +756,21 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       ttlMs?: number;
     }>,
   ): void {
-    if (!this.writeAllRecords) {
-      this.writeAllRecords = this.database.transaction((batch: typeof items) => {
-        for (const item of batch) {
-          this.setRecord(item.key, item.value, item.columns, item.ttlMs);
-        }
-      });
-    }
-    this.writeAllRecords(items);
+    runTransaction(this.database, () => {
+      for (const item of items) {
+        this.setRecord(item.key, item.value, item.columns, item.ttlMs);
+      }
+    }, "IMMEDIATE");
   }
 
   deleteRecords(keys: (string | number)[]): number {
-    if (!this.deleteAllRecords) {
-      this.deleteAllRecords = this.database.transaction((batch: typeof keys) => {
-        let count = 0;
-        for (const key of batch) {
-          if (this.delete(key)) count++;
-        }
-        return count;
-      });
-    }
-    return this.deleteAllRecords(keys);
+    return runTransaction(this.database, () => {
+      let count = 0;
+      for (const key of keys) {
+        if (this.delete(key)) count++;
+      }
+      return count;
+    }, "IMMEDIATE");
   }
 
   clear(): void {
@@ -801,7 +808,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       this.queryStatements.set(sql, stmt);
     }
 
-    const rows = stmt.all(...params) as Record<string, unknown>[];
+    const rows = stmt.all(...(params as any[])) as Record<string, unknown>[];
     const pk = this.pkName;
     return rows.map((row) => {
       const columns: Record<string, unknown> = {};
@@ -843,7 +850,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       this.queryStatements.set(sql, stmt);
     }
 
-    const row = stmt.get(...params) as { c: number };
+    const row = stmt.get(...(params as any[])) as { c: number };
     return row.c;
   }
 

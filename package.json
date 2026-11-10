@@ -42,16 +42,12 @@
     "format": "prettier --write ."
   },
   "peerDependencies": {
-    "better-sqlite3": "*",
     "ioredis": "*",
     "mongodb": "*",
     "mysql2": "*",
     "pg": "*"
   },
   "peerDependenciesMeta": {
-    "better-sqlite3": {
-      "optional": true
-    },
     "ioredis": {
       "optional": true
     },
@@ -69,10 +65,8 @@
     "lru-cache": "^11.0.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.11",
     "@types/node": "^26.6.5",
     "@types/pg": "^8.20.0",
-    "better-sqlite3": "^13.0.3",
     "ioredis": "^6.0.0",
     "mongodb": "^7.0.0",
     "mysql2": "^3.24.5",
@@ -95,7 +89,6 @@
   ],
   "pnpm": {
     "onlyBuiltDependencies": [
-      "better-sqlite3",
       "esbuild"
     ]
   }

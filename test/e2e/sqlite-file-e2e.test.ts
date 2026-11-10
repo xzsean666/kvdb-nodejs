@@ -10,7 +10,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { mkdtempSync, rmSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Database } from "better-sqlite3";
+import type { DatabaseSync } from "node:sqlite";
 import { KVDB } from "../../src/core/kvdb.js";
 import { Cache } from "../../src/cache/cache.js";
 import { SqliteCacheStore } from "../../src/cache/stores/sqlite-store.js";
@@ -40,8 +40,9 @@ describe("e2e: file-backed SQLite (durability on real disk)", () => {
     const db = open();
     await db.table<number>("init").set("k", 1);
     expect(existsSync(file)).toBe(true);
-    const raw = (await db.raw()) as Database;
-    expect(raw.pragma("journal_mode", { simple: true })).toBe("wal");
+    const raw = (await db.raw()) as DatabaseSync;
+    const mode = (raw.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode;
+    expect(mode.toLowerCase()).toBe("wal");
     // WAL sidecar files exist while the connection is open.
     expect(readdirSync(dir).some((f) => f.endsWith("-wal"))).toBe(true);
     await db.close();
@@ -78,7 +79,7 @@ describe("e2e: file-backed SQLite (durability on real disk)", () => {
 
     const reader = open();
     // The index is in the persisted schema (sqlite_master).
-    const raw = (await reader.raw()) as Database;
+    const raw = (await reader.raw()) as DatabaseSync;
     const indexes = raw
       .prepare(`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='kvdb_kv'`)
       .all() as { name: string }[];

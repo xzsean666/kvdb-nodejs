@@ -7,13 +7,35 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: 文档全量规范优化与代码冗余清理 (TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP)
-- **当前 Task**: 规范化 README / SPEC / ARCHITECTURE / GOAL 文档体系与章节编号、清理各模块未使用的 import / 变量 / 属性、替换重复的查询字符串生成器为 stableStringify
-- **当前状态**: **DONE** (代码重构与死代码清理完成、311 个自动化测试全量通过、26 个官方用例全量通过、tsc strict flags 0 错误、产物构建正常、事实来源文档同步完成)
+- **当前 Goal**: 彻底迁移至 Node.js 内置原生 node:sqlite 并移除 better-sqlite3 (TASK-039-MIGRATE-TO-NODE-SQLITE)
+- **当前 Task**: 驱动与缓存全面直连 `node:sqlite`、封装可靠事务管理器与 Pragma 执行器、清理 `package.json` 中的 `better-sqlite3` 依赖与编译限制
+- **当前状态**: **DONE** (311 个自动化测试全绿、26 个实战示例全绿、tsup 构建正常输出 ESM/CJS/DTS 且保留 `node:sqlite` 协议、零 C++ 原生编译依赖达成)
 
 ---
 
-## 2. 本次任务交付清单 (TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP)
+## 2. 本次任务交付清单 (TASK-039-MIGRATE-TO-NODE-SQLITE)
+
+1. **驱动与缓存层全面直连 Node.js 原生 `node:sqlite`**:
+   - `src/drivers/sqlite/sqlite-driver.ts`: 引入 `import { DatabaseSync, StatementSync } from "node:sqlite"`，彻底移除 `better-sqlite3`。
+   - `src/cache/stores/sqlite-store.ts`: 引入 `DatabaseSync`，移除动态 `require("better-sqlite3")`。
+   - 封装 `runTransaction` 解决 `node:sqlite` 缺失 `db.transaction()` 的局限：通过读取只读属性 `database.isTransaction` 自动判断嵌套层级，外层使用 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`，嵌套层使用 `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`，提供 100% 相同级别的事务安全性与自动回滚保障。
+   - 统一将 `database.pragma(...)` 替换为原生的 `database.exec("PRAGMA ...")` 与 `database.prepare("PRAGMA ...").get()`。
+2. **彻底移除外部依赖与编译许可**:
+   - `package.json`: 彻底移除 `peerDependencies` 与 `peerDependenciesMeta` 中的 `better-sqlite3`，移除 `devDependencies` 中的 `better-sqlite3` 和 `@types/better-sqlite3`。
+   - `package.json`: 彻底从 `pnpm.onlyBuiltDependencies` 移除 `"better-sqlite3"`，实现安装 0 编译步骤。
+   - `tsup.config.ts`: 移除 `better-sqlite3` 外部依赖标记，配置 `removeNodeProtocol: false` 与 `platform: "node"`, `target: "node22"`，确保构建产物原生保留 `import from "node:sqlite"`。
+3. **开发与测试工具链兼容加固**:
+   - `vitest.config.ts`: 配置 `node-sqlite-loader` 虚拟插件，解决 Vite 5.4 在 Node 测试环境下未内置识别 `node:sqlite` 导致的 `Failed to load url sqlite` 问题。
+   - `test/unit/sqlite-multikey.test.ts`、`test/unit/maintenance.test.ts`、`test/unit/kvdb.test.ts`、`test/e2e/sqlite-file-e2e.test.ts`、`test/unit/node26-and-audit-optimizations.test.ts`: 全面将 `better-sqlite3` 类型与断言对齐为 `node:sqlite` 的 `DatabaseSync`。
+4. **全量回归验证 100% 通过**:
+   - `pnpm typecheck`: 严格类型检查 0 错误通过。
+   - `pnpm build`: ESM、CJS 与 DTS 三重打包成功完成。
+   - `pnpm test`: 311 个自动化测试用例 100% 绿灯全量通过。
+   - `pnpm examples`: 26 个实战示例 100% 全部顺利执行。
+
+---
+
+## 3. 前次任务交付清单 (TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP)
 
 1. **文档全量规范化与对齐升级**:
    - **`README.md` 全面翻新**: 补齐支持的 5 大数据库列表（SQLite, PostgreSQL, MongoDB, Redis, MySQL），补齐可选 peerDependencies 安装说明（增加 `ioredis`, `mysql2`），补齐 11 大核心生产特性与实战代码范式，更新 Node 26 认证与 Docker 合规验证状态。

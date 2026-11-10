@@ -10,8 +10,7 @@
 
 | 项目 | 用途 | 官方文档 |
 |---|---|---|
-| better-sqlite3 | SQLite 同步驱动(现阶段主力) | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md |
-| node:sqlite | Node 内置 SQLite(2026 仍为 RC,版本门控可选适配) | https://nodejs.org/api/sqlite.html |
+| node:sqlite | Node 内置原生 SQLite 同步引擎 (零依赖、零编译开箱即用) | https://nodejs.org/api/sqlite.html |
 | pg (node-postgres) | PostgreSQL 驱动 + 连接池 | https://node-postgres.com/ |
 | PostgreSQL JSON/JSONB 函数 | JSON 查询下降目标 | https://www.postgresql.org/docs/current/functions-json.html |
 | PostgreSQL GIN 索引 | jsonb 索引(`@>`/`?`/`@?`/`@@`) | https://www.postgresql.org/docs/current/gin-intro.html |
@@ -49,4 +48,4 @@
 ## 登记格式
 
 新增依赖请按表格补充,并在条目后用一句话注明:**为什么依赖它 + 有无版本陷阱**。
-例如 node:sqlite 当前为 RC,不可作为唯一 SQLite 后端。
+（例如 node:sqlite 在 Node 22.13+ / 24+ / 26+ 无需 flag 原生支持，已作为唯一内置 SQLite 后端，彻底消除 C++ 原生编译依赖）。

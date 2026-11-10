@@ -13,8 +13,8 @@ describe("Node.js 26 Ecosystem & Audit Remediation Optimizations", () => {
     await db.close();
   });
 
-  describe("1. Node.js 26 & better-sqlite3 13.x Core Compatibility", () => {
-    it("executes CRUD, batch and JSON queries on SQLite without V8 native module friction", async () => {
+  describe("1. Node.js 26 & native node:sqlite Core Compatibility", () => {
+    it("executes CRUD, batch and JSON queries on native node:sqlite without external dependencies", async () => {
       const table = db.table<{ name: string; score: number }>("gamers");
       await table.set("p1", { name: "Alice", score: 100 });
       await table.set("p2", { name: "Bob", score: 250 });

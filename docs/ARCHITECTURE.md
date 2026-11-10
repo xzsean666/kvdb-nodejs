@@ -27,7 +27,7 @@ KVDB SDK 采用分层与双契约设计：
                │                                               │
 ┌──────────────▼───────────────────────────────────────────────▼──────────────┐
 │                            Database Drivers                                 │
-│  better-sqlite3 (SQLite) │ pg (PostgreSQL) │ mongodb │ ioredis (Redis) │ mysql2 (MySQL)     │
+│  node:sqlite (SQLite)   │ pg (PostgreSQL) │ mongodb │ ioredis (Redis) │ mysql2 (MySQL)     │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -54,7 +54,7 @@ src/
 │
 ├── drivers/                 # 底层驱动适配层
 │   ├── types.ts             # Driver, DriverCapabilities, SchemaTableDriver 核心契约
-│   ├── sqlite/              # SQLite 实现（基于 better-sqlite3，Prepared Statement 缓存与立即事务）
+│   ├── sqlite/              # SQLite 实现（基于 Node.js 原生 node:sqlite，Prepared Statement 缓存与立即事务）
 │   ├── postgres/            # PostgreSQL 实现（基于 pg，行锁升序防死锁、Keyset 分页拉取）
 │   ├── mongodb/             # MongoDB 实现（基于 mongodb 驱动，CAS 原子更新与 bulkWrite）
 │   ├── redis/               # Redis 实现（基于 ioredis，服务端原子 Lua CAS、PX TTL 与 SCAN 游标）

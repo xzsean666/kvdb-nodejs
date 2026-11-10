@@ -118,7 +118,7 @@ describe("KVDB end-to-end (SQLite)", () => {
     const t = db.table<number>("nums");
     await t.set("k", 1);
     // Mutate the backend directly behind the cache's back.
-    const raw = (await db.raw()) as import("better-sqlite3").Database;
+    const raw = (await db.raw()) as import("node:sqlite").DatabaseSync;
     raw.prepare("UPDATE kvdb_kv SET value = '999' WHERE key = ?").run("nums:k");
     // Cache still serves the original value.
     expect(await t.get("k")).toBe(1);
