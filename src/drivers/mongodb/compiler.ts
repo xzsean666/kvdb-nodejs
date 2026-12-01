@@ -54,9 +54,22 @@ function resolveField(path: FieldPath, prefix: string): string {
   return prefix + renderPath(path);
 }
 
+function containsOperatorKeys(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(containsOperatorKeys);
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k.startsWith("$") || containsOperatorKeys(v)) return true;
+  }
+  return false;
+}
+
 function compileCompare(op: string, field: string, value: JsonValue): Record<string, unknown> {
-  // $eq is expressed as a bare equality; the rest map directly to Mongo operators.
-  return op === "$eq" ? { [field]: value } : { [field]: { [op]: value } };
+  // $eq is expressed as a bare equality unless the value object contains $-prefixed keys
+  // (which MongoDB would misinterpret as query operators if left unwrapped).
+  if (op === "$eq") {
+    return containsOperatorKeys(value) ? { [field]: { $eq: value } } : { [field]: value };
+  }
+  return { [field]: { [op]: value } };
 }
 
 /** Render a FieldPath as a Mongo dotted path (array indices are dotted too). */

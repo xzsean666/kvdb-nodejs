@@ -30,8 +30,9 @@ import type {
 } from "./table-schema.js";
 import { validateColumnValues } from "./table-schema.js";
 import type { SchemaTableDriver } from "../drivers/types.js";
-import { WriteBatcher, resolveAutoBatchOptions, DEFAULT_AUTOBATCH_OPTIONS } from "./batcher.js";
-import type { AutoBatchOptions, BatchFlushPayload, BatchFlushResult } from "./batcher.js";
+import { WriteBatcher, DEFAULT_AUTOBATCH_OPTIONS } from "./batcher.js";
+import type { AutoBatchOptions, BatchFlushPayload, BatchFlushResult, BatchSetItem } from "./batcher.js";
+import { isSoftDeletedValue, markSoftDeleted, unwrapSoftDeleted } from "./soft-delete.js";
 import { createKeyvAdapter } from "../adapters/keyv.js";
 import type { KeyvStoreAdapter } from "../adapters/keyv.js";
 import { BlobStorage } from "../blob/blob.js";
@@ -142,6 +143,15 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     }
   }
 
+  private async invalidateAllTableCaches(isSchema: boolean): Promise<void> {
+    if (!this.deps.cache) return;
+    await this.invalidateQueryCache();
+    const pointPrefix = isSchema
+      ? `schema:${this.deps.scope.tablePrefix}${this.deps.schemaName ?? this.namespace}:`
+      : namespacePrefix(this.deps.scope);
+    await this.deps.cache.deleteByPrefix(pointPrefix);
+  }
+
   /** Immediately flushes all queued writes in the auto-batch buffer. */
   async flush(): Promise<void> {
     if (this.writeBatcher) {
@@ -181,6 +191,24 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     }
   }
 
+  private remainingBatchTtl(item: BatchSetItem<Value>): number | undefined {
+    if (item.ttlMs === undefined) return undefined;
+    const elapsed = Date.now() - (item.enqueuedAt ?? Date.now());
+    return item.ttlMs - elapsed;
+  }
+
+  private async emitAfterWriteBatch(sets: readonly BatchSetItem<Value>[]): Promise<void> {
+    if (!this.deps.hooks.has("afterWrite")) return;
+    for (const item of sets) {
+      await this.deps.hooks.run("afterWrite", {
+        namespace: this.namespace,
+        key: String(item.key),
+        value: item.value as JsonValue,
+        ttlMs: item.ttlMs,
+      });
+    }
+  }
+
   private async flushBatch(payload: BatchFlushPayload<Value>): Promise<BatchFlushResult | void> {
     const result = await this.executeFlushBatch(payload);
     await this.invalidateQueryCache();
@@ -189,133 +217,111 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
 
   private async executeFlushBatch(payload: BatchFlushPayload<Value>): Promise<BatchFlushResult | void> {
     const schema = await this.schemaDriver();
-    const deletedKeys = new Set<string | number>();
     const isSequential =
       this.autoBatchOptions?.coalesce === false && Boolean(payload.operations?.length);
 
     if (schema) {
-      if (isSequential) {
-        for (const op of payload.operations) {
-          if (op.type === "set" && op.item) {
-            const rawKeys = op.item.keys;
-            const columns = validateColumnValues(schema.schema, rawKeys);
-            await schema.setRecord(
-              op.item.key,
-              serialize(op.item.value as JsonValue),
-              columns,
-              op.item.ttlMs,
-            );
-            if (this.deps.cache) {
-              await this.deps.cache.set(
-                this.cacheKey(String(op.item.key), true),
-                op.item.value,
-                op.item.ttlMs,
-              );
-            }
-            if (this.deps.hooks.has("afterWrite")) {
-              await this.deps.hooks.run("afterWrite", {
-                namespace: this.namespace,
-                key: String(op.item.key),
-                value: op.item.value as JsonValue,
-                ttlMs: op.item.ttlMs,
-              });
-            }
-          } else if (op.type === "delete") {
-            const ok = await schema.delete(op.key);
-            if (ok) deletedKeys.add(op.key);
-            if (this.deps.cache) {
-              await this.deps.cache.delete(this.cacheKey(String(op.key), true));
-            }
-          }
-        }
-        return { deletedKeys };
-      }
+      return this.flushSchemaBatch(schema, payload, isSequential);
+    }
+    const driver = await this.deps.getDriver();
+    return this.flushKvBatch(driver, payload, isSequential);
+  }
 
-      if (payload.sets.length > 0) {
-        const recordsToSet = payload.sets.map((item) => {
-          const rawKeys = item.keys;
-          const columns = validateColumnValues(schema.schema, rawKeys);
-          const elapsed = Date.now() - (item.enqueuedAt ?? Date.now());
-          const effectiveTtl =
-            item.ttlMs !== undefined ? item.ttlMs - elapsed : undefined;
-          return {
-            key: item.key,
-            value: serialize(item.value as JsonValue),
+  private async flushSchemaBatch(
+    schema: SchemaTableDriver,
+    payload: BatchFlushPayload<Value>,
+    isSequential: boolean,
+  ): Promise<BatchFlushResult> {
+    const deletedKeys = new Set<string | number>();
+
+    if (isSequential) {
+      for (const op of payload.operations) {
+        if (op.type === "set" && op.item) {
+          const effectiveTtl = this.remainingBatchTtl(op.item);
+          const cKey = this.cacheKey(String(op.item.key), true);
+          const columns = validateColumnValues(schema.schema, op.item.keys);
+          await schema.setRecord(
+            op.item.key,
+            serialize(op.item.value as JsonValue),
             columns,
-            ttlMs: effectiveTtl,
-          };
-        });
-
-        if (schema.setRecords && payload.sqlAggregation) {
-          await schema.setRecords(recordsToSet);
-        } else {
-          for (const r of recordsToSet) {
-            await schema.setRecord(r.key, r.value, r.columns, r.ttlMs);
+            effectiveTtl,
+          );
+          if (this.deps.cache) {
+            await this.deps.cache.set(cKey, op.item.value, effectiveTtl);
           }
-        }
-
-        if (this.deps.cache) {
-          for (const item of payload.sets) {
-            if (this.writeBatcher?.hasPending(item.key)) continue;
-            const elapsed = Date.now() - (item.enqueuedAt ?? Date.now());
-            const effectiveTtl =
-              item.ttlMs !== undefined ? item.ttlMs - elapsed : undefined;
-            await this.deps.cache.set(
-              this.cacheKey(String(item.key), true),
-              item.value,
-              effectiveTtl,
-            );
-          }
-        }
-
-        if (this.deps.hooks.has("afterWrite")) {
-          for (const item of payload.sets) {
-            await this.deps.hooks.run("afterWrite", {
-              namespace: this.namespace,
-              key: String(item.key),
-              value: item.value as JsonValue,
-              ttlMs: item.ttlMs,
-            });
+          await this.emitAfterWriteBatch([op.item]);
+        } else if (op.type === "delete") {
+          const ok = await schema.delete(op.key);
+          if (ok) deletedKeys.add(op.key);
+          if (this.deps.cache) {
+            await this.deps.cache.delete(this.cacheKey(String(op.key), true));
           }
         }
       }
-
-      if (payload.deletes.length > 0) {
-        for (const key of payload.deletes) {
-          const ok = await schema.delete(key);
-          if (ok) deletedKeys.add(key);
-        }
-
-        if (this.deps.cache) {
-          for (const key of payload.deletes) {
-            await this.deps.cache.delete(this.cacheKey(String(key), true));
-          }
-        }
-      }
-
       return { deletedKeys };
     }
 
-    const driver = await this.deps.getDriver();
+    if (payload.sets.length > 0) {
+      const recordsToSet = payload.sets.map((item) => ({
+        key: item.key,
+        value: serialize(item.value as JsonValue),
+        columns: validateColumnValues(schema.schema, item.keys),
+        ttlMs: this.remainingBatchTtl(item),
+      }));
+
+      if (schema.setRecords && payload.sqlAggregation) {
+        await schema.setRecords(recordsToSet);
+      } else {
+        for (const r of recordsToSet) {
+          await schema.setRecord(r.key, r.value, r.columns, r.ttlMs);
+        }
+      }
+
+      if (this.deps.cache) {
+        for (const item of payload.sets) {
+          if (this.writeBatcher?.hasPending(item.key)) continue;
+          await this.deps.cache.set(
+            this.cacheKey(String(item.key), true),
+            item.value,
+            this.remainingBatchTtl(item),
+          );
+        }
+      }
+      await this.emitAfterWriteBatch(payload.sets);
+    }
+
+    if (payload.deletes.length > 0) {
+      for (const key of payload.deletes) {
+        const ok = await schema.delete(key);
+        if (ok) deletedKeys.add(key);
+      }
+      if (this.deps.cache) {
+        for (const key of payload.deletes) {
+          await this.deps.cache.delete(this.cacheKey(String(key), true));
+        }
+      }
+    }
+
+    return { deletedKeys };
+  }
+
+  private async flushKvBatch(
+    driver: Driver,
+    payload: BatchFlushPayload<Value>,
+    isSequential: boolean,
+  ): Promise<BatchFlushResult> {
+    const deletedKeys = new Set<string | number>();
+
     if (isSequential) {
       for (const op of payload.operations) {
         const pk = toPhysicalKey(this.deps.scope, String(op.key));
         if (op.type === "set" && op.item) {
-          const elapsed = Date.now() - (op.item.enqueuedAt ?? Date.now());
-          const effectiveTtl =
-            op.item.ttlMs !== undefined ? op.item.ttlMs - elapsed : undefined;
+          const effectiveTtl = this.remainingBatchTtl(op.item);
           await driver.set(pk, serialize(op.item.value as JsonValue), effectiveTtl);
           if (this.deps.cache) {
             await this.deps.cache.set(pk, op.item.value, effectiveTtl);
           }
-          if (this.deps.hooks.has("afterWrite")) {
-            await this.deps.hooks.run("afterWrite", {
-              namespace: this.namespace,
-              key: String(op.item.key),
-              value: op.item.value as JsonValue,
-              ttlMs: op.item.ttlMs,
-            });
-          }
+          await this.emitAfterWriteBatch([op.item]);
         } else if (op.type === "delete") {
           const ok = await driver.delete(pk);
           if (ok) deletedKeys.add(op.key);
@@ -328,16 +334,11 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     }
 
     if (payload.sets.length > 0) {
-      const entries = payload.sets.map((item) => {
-        const elapsed = Date.now() - (item.enqueuedAt ?? Date.now());
-        const effectiveTtl =
-          item.ttlMs !== undefined ? item.ttlMs - elapsed : undefined;
-        return {
-          key: toPhysicalKey(this.deps.scope, String(item.key)),
-          value: serialize(item.value as JsonValue),
-          ttlMs: effectiveTtl,
-        };
-      });
+      const entries = payload.sets.map((item) => ({
+        key: toPhysicalKey(this.deps.scope, String(item.key)),
+        value: serialize(item.value as JsonValue),
+        ttlMs: this.remainingBatchTtl(item),
+      }));
 
       if (driver.setMany && payload.sqlAggregation) {
         await driver.setMany(entries);
@@ -350,38 +351,30 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       if (this.deps.cache) {
         for (const item of payload.sets) {
           if (this.writeBatcher?.hasPending(item.key)) continue;
-          const elapsed = Date.now() - (item.enqueuedAt ?? Date.now());
-          const effectiveTtl =
-            item.ttlMs !== undefined ? item.ttlMs - elapsed : undefined;
           await this.deps.cache.set(
             toPhysicalKey(this.deps.scope, String(item.key)),
             item.value,
-            effectiveTtl,
+            this.remainingBatchTtl(item),
           );
         }
       }
-
-      if (this.deps.hooks.has("afterWrite")) {
-        for (const item of payload.sets) {
-          await this.deps.hooks.run("afterWrite", {
-            namespace: this.namespace,
-            key: String(item.key),
-            value: item.value as JsonValue,
-            ttlMs: item.ttlMs,
-          });
-        }
-      }
+      await this.emitAfterWriteBatch(payload.sets);
     }
 
     if (payload.deletes.length > 0) {
-      const strKeys = payload.deletes.map(String);
-      const physicalKeys = strKeys.map((k) => toPhysicalKey(this.deps.scope, k));
-
-      for (let i = 0; i < physicalKeys.length; i++) {
-        const ok = await driver.delete(physicalKeys[i]!);
-        if (ok) deletedKeys.add(payload.deletes[i]!);
+      const physicalKeys = payload.deletes.map((k) => toPhysicalKey(this.deps.scope, String(k)));
+      if (payload.deletes.length > 1 && driver.deleteMany && driver.getMany) {
+        const existing = await driver.getMany(physicalKeys);
+        await driver.deleteMany(physicalKeys);
+        for (let i = 0; i < existing.length; i++) {
+          if (existing[i] !== undefined) deletedKeys.add(payload.deletes[i]!);
+        }
+      } else {
+        for (let i = 0; i < physicalKeys.length; i++) {
+          const ok = await driver.delete(physicalKeys[i]!);
+          if (ok) deletedKeys.add(payload.deletes[i]!);
+        }
       }
-
       if (this.deps.cache) {
         for (const pk of physicalKeys) {
           await this.deps.cache.delete(pk);
@@ -525,7 +518,15 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       // 1. In-memory fast path: check pending batch buffer first
       const pending = this.writeBatcher.getPending(key);
       if (pending) {
-        if (pending.type === "delete") {
+        const pendingExpired =
+          pending.type === "set" &&
+          pending.item?.ttlMs !== undefined &&
+          Date.now() - (pending.item.enqueuedAt ?? 0) >= pending.item.ttlMs;
+        const pendingSoftDeleted =
+          this.softDeleteEnabled &&
+          pending.type === "set" &&
+          isSoftDeletedValue(pending.item?.value);
+        if (pending.type === "delete" || pendingExpired || pendingSoftDeleted) {
           if (!options.upsert) {
             throw new KvdbError(
               "QUERY",
@@ -564,10 +565,14 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     if (schema) {
       let written!: Value;
       let writtenTtl: number | undefined;
+      const colsToUpdate = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
 
       if (schema.updateRecord) {
         await schema.updateRecord(key, (current) => {
-          if (current === undefined) {
+          const parsedVal = current ? deserialize<Value>(current.value) : undefined;
+          const effectivelyMissing =
+            current === undefined || (this.softDeleteEnabled && isSoftDeletedValue(parsedVal));
+          if (effectivelyMissing) {
             if (!options.upsert) {
               throw new KvdbError(
                 "QUERY",
@@ -577,25 +582,33 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
             const base = typeof options.default === "function" ? (options.default as any)() : options.default;
             written = applyPatch(base as Value, patch);
             writtenTtl = options.ttlMs;
-            const colsToUpdate = options.keys ?? options.columns;
+            const validated = validateColumnValues(
+              schema.schema,
+              colsToUpdate ?? current?.columns,
+            );
             return {
               value: serialize(written as JsonValue),
               ttlMs: writtenTtl,
-              columns: colsToUpdate as Record<string, unknown> | undefined,
+              columns: validated,
             };
           }
-          written = applyPatch(deserialize<Value>(current.value), patch);
+          written = applyPatch(parsedVal as Value, patch);
           writtenTtl = options.ttlMs ?? ttlFromExpiry(current.expiresAt);
-          const colsToUpdate = options.keys ?? options.columns;
+          const validated = colsToUpdate
+            ? validateColumnValues(schema.schema, { ...current.columns, ...colsToUpdate })
+            : undefined;
           return {
             value: serialize(written as JsonValue),
             ttlMs: writtenTtl,
-            columns: colsToUpdate as Record<string, unknown> | undefined,
+            columns: validated,
           };
         });
       } else {
         const record = await schema.getRecord(key);
-        if (record === undefined) {
+        const parsedVal = record ? deserialize<Value>(record.value) : undefined;
+        const effectivelyMissing =
+          record === undefined || (this.softDeleteEnabled && isSoftDeletedValue(parsedVal));
+        if (effectivelyMissing) {
           if (!options.upsert) {
             throw new KvdbError(
               "QUERY",
@@ -605,13 +618,14 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           const base = typeof options.default === "function" ? (options.default as any)() : options.default;
           written = applyPatch(base as Value, patch);
           writtenTtl = options.ttlMs;
-          const colsToUpdate = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
-          await schema.setRecord(key, serialize(written as JsonValue), colsToUpdate ?? {}, writtenTtl);
+          const validated = validateColumnValues(schema.schema, colsToUpdate ?? record?.columns);
+          await schema.setRecord(key, serialize(written as JsonValue), validated, writtenTtl);
         } else {
-          written = applyPatch(deserialize<Value>(record.value), patch);
+          written = applyPatch(parsedVal as Value, patch);
           writtenTtl = options.ttlMs ?? ttlFromExpiry(record.expiresAt);
-          const colsToUpdate = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
-          const mergedCols = colsToUpdate ? { ...record.columns, ...colsToUpdate } : record.columns;
+          const mergedCols = colsToUpdate
+            ? validateColumnValues(schema.schema, { ...record.columns, ...colsToUpdate })
+            : record.columns;
           await schema.setRecord(key, serialize(written as JsonValue), mergedCols, writtenTtl);
         }
       }
@@ -634,7 +648,10 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     let writtenTtl: number | undefined;
     // Pure read→merge→serialize, run by the driver under the row lock.
     const mutate = (current: RawEntry | undefined): UpdateResult => {
-      if (current === undefined) {
+      const parsedVal = current ? deserialize<Value>(current.value) : undefined;
+      const effectivelyMissing =
+        current === undefined || (this.softDeleteEnabled && isSoftDeletedValue(parsedVal));
+      if (effectivelyMissing) {
         if (!options.upsert) {
           throw new KvdbError(
             "QUERY",
@@ -646,7 +663,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         writtenTtl = options.ttlMs;
         return { value: serialize(written as JsonValue), ttlMs: writtenTtl };
       }
-      written = applyPatch(deserialize<Value>(current.value), patch);
+      written = applyPatch(parsedVal as Value, patch);
       writtenTtl = options.ttlMs ?? ttlFromExpiry(current.expiresAt);
       return { value: serialize(written), ttlMs: writtenTtl };
     };
@@ -704,6 +721,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     const cKey = this.cacheKey(strKey, true);
     let finalValue!: Value;
     let finalColumns!: Columns;
+    let finalTtl: number | undefined;
 
     if (schema.updateRecord) {
       await schema.updateRecord(key, (current) => {
@@ -724,6 +742,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         const validatedCols = validateColumnValues(schema.schema, mergedCols);
         finalColumns = validatedCols as Columns;
         const ttl = mutation.ttlMs ?? (parsedCurrent?.expiresAt ? ttlFromExpiry(parsedCurrent.expiresAt) : undefined);
+        finalTtl = ttl;
 
         return {
           value: serialize(finalValue as JsonValue),
@@ -750,11 +769,12 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       const validatedCols = validateColumnValues(schema.schema, mergedCols);
       finalColumns = validatedCols as Columns;
       const ttl = mutation.ttlMs ?? (parsedCurrent?.expiresAt ? ttlFromExpiry(parsedCurrent.expiresAt) : undefined);
+      finalTtl = ttl;
 
       await schema.setRecord(key, serialize(finalValue as JsonValue), validatedCols, ttl);
     }
 
-    if (this.deps.cache) await this.deps.cache.set(cKey, finalValue);
+    if (this.deps.cache) await this.deps.cache.set(cKey, finalValue, finalTtl);
     if (this.deps.hooks.has("afterWrite")) {
       await this.deps.hooks.run("afterWrite", {
         namespace: this.namespace,
@@ -764,6 +784,21 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     }
     await this.invalidateQueryCache();
     return { value: finalValue, columns: finalColumns };
+  }
+
+  private readBatchOverlay(key: string | number): { handled: boolean; value?: Value } {
+    if (!this.writeBatcher) return { handled: false };
+    const entry = this.writeBatcher.getPending(key) ?? this.writeBatcher.getInFlight(key);
+    if (!entry) return { handled: false };
+    if (entry.type === "set" && entry.item) {
+      const isExpired =
+        entry.item.ttlMs !== undefined &&
+        Date.now() - (entry.item.enqueuedAt ?? 0) >= entry.item.ttlMs;
+      if (!isExpired) {
+        return { handled: true, value: safeClone(entry.item.value as Value) };
+      }
+    }
+    return { handled: true, value: undefined };
   }
 
   async get(
@@ -776,38 +811,10 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       await this.deps.hooks.run("beforeRead", { namespace: this.namespace, key: strKey, value: undefined });
     }
 
-    let value: Value | undefined;
-    let handledInMemory = false;
+    const overlay = this.readBatchOverlay(key);
+    let value = overlay.value;
 
-    if (this.writeBatcher) {
-      const pending = this.writeBatcher.getPending(key);
-      if (pending) {
-        handledInMemory = true;
-        if (pending.type === "set" && pending.item) {
-          const isExpired =
-            pending.item.ttlMs !== undefined &&
-            Date.now() - (pending.item.enqueuedAt ?? 0) >= pending.item.ttlMs;
-          if (!isExpired) {
-            value = safeClone(pending.item.value as Value);
-          }
-        }
-      } else {
-        const inFlight = this.writeBatcher.getInFlight(key);
-        if (inFlight) {
-          handledInMemory = true;
-          if (inFlight.type === "set" && inFlight.item) {
-            const isExpired =
-              inFlight.item.ttlMs !== undefined &&
-              Date.now() - (inFlight.item.enqueuedAt ?? 0) >= inFlight.item.ttlMs;
-            if (!isExpired) {
-              value = safeClone(inFlight.item.value as Value);
-            }
-          }
-        }
-      }
-    }
-
-    if (!handledInMemory) {
+    if (!overlay.handled) {
       const schema = await this.schemaDriver();
       const cKey = this.cacheKey(strKey, Boolean(schema));
       const cached = this.deps.cache ? await this.deps.cache.get<Value>(cKey) : undefined;
@@ -839,10 +846,8 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       }
     }
 
-    if (this.softDeleteEnabled && !options.includeDeleted) {
-      if (value !== undefined && typeof value === "object" && value !== null && (value as any)._deletedAt !== undefined) {
-        value = undefined;
-      }
+    if (this.softDeleteEnabled && !options.includeDeleted && isSoftDeletedValue(value)) {
+      value = undefined;
     }
 
     let finalValue = value;
@@ -864,19 +869,45 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     const strKey = String(key);
 
     if (this.softDeleteEnabled && !options?.hard) {
-      const existing = await this.get(key);
-      if (existing === undefined) {
-        this.deps.metrics?.recordDelete(Date.now() - start, false, strKey);
-        return false;
-      }
-      const softDeleted = typeof existing === "object" && existing !== null
-        ? { ...(existing as any), _deletedAt: Date.now() }
-        : { _value: existing, _deletedAt: Date.now() };
+      await this.flushPendingBatchIfAny();
+      const schema = await this.schemaDriver();
+      const cKey = this.cacheKey(strKey, Boolean(schema));
+      let updated = false;
+      const deletedAt = Date.now();
 
-      await this.set(key, softDeleted as Value);
-      this.notifyWatch(strKey, undefined, "delete");
-      this.deps.metrics?.recordDelete(Date.now() - start, true, strKey);
-      return true;
+      if (schema) {
+        const rec = await schema.getRecord(key);
+        if (rec) {
+          const val = deserialize<Value>(rec.value);
+          if (!isSoftDeletedValue(val)) {
+            const softDeleted = markSoftDeleted(val, deletedAt);
+            const remainingTtl = ttlFromExpiry(rec.expiresAt);
+            await schema.setRecord(key, serialize(softDeleted as JsonValue), rec.columns, remainingTtl);
+            if (this.deps.cache) await this.deps.cache.set(cKey, softDeleted, remainingTtl);
+            updated = true;
+          }
+        }
+      } else {
+        const driver = await this.deps.getDriver();
+        const entry = await driver.get(cKey);
+        if (entry) {
+          const val = deserialize<Value>(entry.value);
+          if (!isSoftDeletedValue(val)) {
+            const softDeleted = markSoftDeleted(val, deletedAt);
+            const remainingTtl = ttlFromExpiry(entry.expiresAt);
+            await driver.set(cKey, serialize(softDeleted as JsonValue), remainingTtl);
+            if (this.deps.cache) await this.deps.cache.set(cKey, softDeleted, remainingTtl);
+            updated = true;
+          }
+        }
+      }
+
+      if (updated) {
+        await this.invalidateQueryCache();
+        this.notifyWatch(strKey, undefined, "delete");
+      }
+      this.deps.metrics?.recordDelete(Date.now() - start, updated, strKey);
+      return updated;
     }
 
     if (this.writeBatcher) {
@@ -907,19 +938,36 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
    * Restore a logically soft-deleted record.
    */
   async restore(key: string | number): Promise<boolean> {
-    const existing = await this.get(key, { includeDeleted: true });
-    if (!existing || typeof existing !== "object" || (existing as any)._deletedAt === undefined) {
-      return false;
+    await this.flushPendingBatchIfAny();
+    const schema = await this.schemaDriver();
+    const strKey = String(key);
+    const cKey = this.cacheKey(strKey, Boolean(schema));
+
+    if (schema) {
+      const rec = await schema.getRecord(key);
+      if (!rec) return false;
+      const val = deserialize<Value>(rec.value);
+      if (!isSoftDeletedValue(val)) return false;
+      const restored = unwrapSoftDeleted<Value>(val);
+      const remainingTtl = ttlFromExpiry(rec.expiresAt);
+      await schema.setRecord(key, serialize(restored as JsonValue), rec.columns, remainingTtl);
+      if (this.deps.cache) await this.deps.cache.set(cKey, restored, remainingTtl);
+      await this.invalidateQueryCache();
+      this.notifyWatch(strKey, restored, "set");
+      return true;
     }
-    let restored: Value;
-    if ("_value" in existing && Object.keys(existing).length === 2) {
-      restored = (existing as any)._value;
-    } else {
-      const copy = { ...(existing as any) };
-      delete copy._deletedAt;
-      restored = copy as Value;
-    }
-    await this.set(key, restored);
+
+    const driver = await this.deps.getDriver();
+    const entry = await driver.get(cKey);
+    if (!entry) return false;
+    const val = deserialize<Value>(entry.value);
+    if (!isSoftDeletedValue(val)) return false;
+    const restored = unwrapSoftDeleted<Value>(val);
+    const remainingTtl = ttlFromExpiry(entry.expiresAt);
+    await driver.set(cKey, serialize(restored as JsonValue), remainingTtl);
+    if (this.deps.cache) await this.deps.cache.set(cKey, restored, remainingTtl);
+    await this.invalidateQueryCache();
+    this.notifyWatch(strKey, restored, "set");
     return true;
   }
 
@@ -935,36 +983,16 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
    */
   async isDeleted(key: string | number): Promise<boolean> {
     const existing = await this.get(key, { includeDeleted: true });
-    return Boolean(existing && typeof existing === "object" && (existing as any)._deletedAt !== undefined);
+    return isSoftDeletedValue(existing);
   }
 
   async exists(key: string | number): Promise<boolean> {
     if (this.softDeleteEnabled) {
       return (await this.get(key)) !== undefined;
     }
-    if (this.writeBatcher) {
-      const pending = this.writeBatcher.getPending(key);
-      if (pending) {
-        if (pending.type === "delete") return false;
-        if (pending.type === "set") {
-          if (pending.item?.ttlMs !== undefined) {
-            const age = Date.now() - (pending.item.enqueuedAt ?? 0);
-            if (age >= pending.item.ttlMs) return false;
-          }
-          return true;
-        }
-      }
-      const inFlight = this.writeBatcher.getInFlight(key);
-      if (inFlight) {
-        if (inFlight.type === "delete") return false;
-        if (inFlight.type === "set") {
-          if (inFlight.item?.ttlMs !== undefined) {
-            const age = Date.now() - (inFlight.item.enqueuedAt ?? 0);
-            if (age >= inFlight.item.ttlMs) return false;
-          }
-          return true;
-        }
-      }
+    const overlay = this.readBatchOverlay(key);
+    if (overlay.handled) {
+      return overlay.value !== undefined;
     }
     const schema = await this.schemaDriver();
     if (schema) return (await schema.getRecord(key)) !== undefined;
@@ -980,12 +1008,12 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     const schema = await this.schemaDriver();
     if (schema) {
       await schema.clear();
-      await this.invalidateQueryCache();
+      await this.invalidateAllTableCaches(true);
       return;
     }
     const driver = await this.deps.getDriver();
     await driver.deleteByPrefix(namespacePrefix(this.deps.scope));
-    await this.invalidateQueryCache();
+    await this.invalidateAllTableCaches(false);
   }
 
   async getMany(keys: (string | number)[]): Promise<(Value | undefined)[]> {
@@ -1081,8 +1109,13 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   }
 
   async deleteMany(keys: (string | number)[]): Promise<number> {
-    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
-      await this.writeBatcher.flush();
+    await this.flushPendingBatchIfAny();
+    if (this.softDeleteEnabled) {
+      let count = 0;
+      for (const key of keys) {
+        if (await this.delete(key)) count++;
+      }
+      return count;
     }
     const schema = await this.schemaDriver();
     if (schema) {
@@ -1123,9 +1156,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   }
 
   async getByPrefix(prefix: string): Promise<{ key: string; value: Value }[]> {
-    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
-      await this.writeBatcher.flush();
-    }
+    await this.flushPendingBatchIfAny();
     const schema = await this.schemaDriver();
     if (schema) {
       throw new KvdbError(
@@ -1136,16 +1167,17 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     const driver = await this.deps.getDriver();
     const physicalPrefix = toPhysicalPrefix(this.deps.scope, prefix);
     const entries = await driver.getByPrefix(physicalPrefix);
-    return entries.map((entry) => ({
+    const mapped = entries.map((entry) => ({
       key: toUserKey(this.deps.scope, entry.key),
       value: deserialize<Value>(entry.value),
     }));
+    return this.softDeleteEnabled
+      ? mapped.filter((item) => !isSoftDeletedValue(item.value))
+      : mapped;
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
-    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
-      await this.writeBatcher.flush();
-    }
+    await this.flushPendingBatchIfAny();
     const schema = await this.schemaDriver();
     if (schema) {
       throw new KvdbError(
@@ -1153,18 +1185,65 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         "Prefix scan operations (deleteByPrefix) are not supported on physical schema tables; use find() instead.",
       );
     }
+    if (this.softDeleteEnabled) {
+      const live = await this.getByPrefix(prefix);
+      let count = 0;
+      for (const item of live) {
+        if (await this.delete(item.key)) count++;
+      }
+      return count;
+    }
     const driver = await this.deps.getDriver();
-    const count = await driver.deleteByPrefix(toPhysicalPrefix(this.deps.scope, prefix));
+    const physicalPrefix = toPhysicalPrefix(this.deps.scope, prefix);
+    const count = await driver.deleteByPrefix(physicalPrefix);
     if (count > 0) {
+      if (this.deps.cache) {
+        await this.deps.cache.deleteByPrefix(physicalPrefix);
+      }
       await this.invalidateQueryCache();
     }
     return count;
   }
 
-  async find(query: FindQuery = {}): Promise<{ key: string; value: Value }[]> {
+  private async flushPendingBatchIfAny(): Promise<void> {
     if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
       await this.writeBatcher.flush();
     }
+  }
+
+  private prepareSchemaQuery(query: FindQuery, schema: TableSchema) {
+    const mergedWhere = {
+      ...(query.where ?? {}),
+      ...(query.columns ? { columns: query.columns } : {}),
+    };
+    return {
+      whereNode: parseSchemaWhere(mergedWhere, schema),
+      findOpts: parseFindOptions(query, schema),
+    };
+  }
+
+  private async prepareKvQuery(query: FindQuery) {
+    const whereParsed = parseWhere(query.where);
+    const findOpts = parseFindOptions(query);
+    return this.deps.hooks.has("beforeQuery")
+      ? await this.deps.hooks.run("beforeQuery", {
+          namespace: this.namespace,
+          where: whereParsed,
+          options: findOpts,
+        })
+      : {
+          namespace: this.namespace,
+          where: whereParsed,
+          options: findOpts,
+        };
+  }
+
+  private shouldSkipSoftDeleted(val: unknown, includeDeleted?: boolean): boolean {
+    return Boolean(this.softDeleteEnabled && !includeDeleted && isSoftDeletedValue(val));
+  }
+
+  async find(query: FindQuery = {}): Promise<{ key: string; value: Value }[]> {
+    await this.flushPendingBatchIfAny();
     const qKey = this.queryCacheEnabled && this.deps.cache
       ? `${this.queryCachePrefix}find:${canonicalQueryString(query)}`
       : undefined;
@@ -1176,64 +1255,72 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       }
     }
 
+    const filterSoftDeleted = this.softDeleteEnabled && !query.includeDeleted;
+    const needsPostPagination =
+      filterSoftDeleted && (query.limit !== undefined || query.offset !== undefined);
+
     let result: { key: string; value: Value }[];
-    const schema = await this.schemaDriver();
-    if (schema) {
-      const mergedWhere = {
-        ...(query.where ?? {}),
-        ...(query.columns ? { columns: query.columns } : {}),
-      };
-      const whereNode = parseSchemaWhere(mergedWhere, schema.schema);
-      const findOpts = parseFindOptions(query, schema.schema);
-      const rows = await schema.find(whereNode, findOpts);
-      result = rows.map((row) => ({ key: String(row.key), value: deserialize<Value>(row.value) }));
-    } else {
-      const driver = await this.deps.getDriver();
-      const whereParsed = parseWhere(query.where);
-      const findOpts = parseFindOptions(query);
-      const parsed = this.deps.hooks.has("beforeQuery")
-        ? await this.deps.hooks.run("beforeQuery", {
-            namespace: this.namespace,
-            where: whereParsed,
-            options: findOpts,
-          })
-        : {
-            namespace: this.namespace,
-            where: whereParsed,
-            options: findOpts,
-          };
-      const entries = await driver.find(
-        parsed.where,
-        parsed.options,
-        namespacePrefix(this.deps.scope),
-      );
-      if (this.deps.hooks.has("afterQuery")) {
-        await this.deps.hooks.run("afterQuery", parsed);
-      }
-
-      if (this.deps.autoIndex) {
-        const paths = collectFieldPaths(parsed.where, parsed.options?.sort);
-        const scopedPaths = paths.map((path) => `${this.namespace}::${path}`);
-        const toIndex = this.deps.autoIndex.record(scopedPaths);
-        if (toIndex.length > 0) {
-          void Promise.all(
-            toIndex.map((scopedPath) => {
-              const path = scopedPath.slice(this.namespace.length + 2);
-              return Promise.resolve(driver.ensureIndex(path)).catch(() => {});
-            }),
-          );
+    if (needsPostPagination) {
+      const collected: { key: string; value: Value }[] = [];
+      let skipped = 0;
+      const offset = query.offset ?? 0;
+      const limit = query.limit;
+      for await (const item of this.findCursor({
+        where: query.where,
+        columns: query.columns,
+        sort: query.sort,
+        includeDeleted: query.includeDeleted,
+      })) {
+        if (skipped < offset) {
+          skipped++;
+          continue;
         }
+        collected.push(item);
+        if (limit !== undefined && collected.length >= limit) break;
       }
-      result = entries.map((entry) => ({
-        key: toUserKey(this.deps.scope, entry.key),
-        value: deserialize<Value>(entry.value),
-      }));
-    }
+      result = collected;
+    } else {
+      const schema = await this.schemaDriver();
+      if (schema) {
+        const { whereNode, findOpts } = this.prepareSchemaQuery(query, schema.schema);
+        const rows = await schema.find(whereNode, findOpts);
+        result = rows.map((row) => ({ key: String(row.key), value: deserialize<Value>(row.value) }));
+      } else {
+        const driver = await this.deps.getDriver();
+        const parsed = await this.prepareKvQuery(query);
+        const entries = await driver.find(
+          parsed.where,
+          parsed.options,
+          namespacePrefix(this.deps.scope),
+        );
+        if (this.deps.hooks.has("afterQuery")) {
+          await this.deps.hooks.run("afterQuery", parsed);
+        }
 
-    if (this.softDeleteEnabled && !query.includeDeleted) {
-      result = result.filter(
-        (item) => !(item.value && typeof item.value === "object" && (item.value as any)._deletedAt !== undefined),
-      );
+        if (this.deps.autoIndex && driver.capabilities.jsonQuery !== "none") {
+          const paths = collectFieldPaths(parsed.where, parsed.options?.sort);
+          const scopedPaths = paths.map((path) => `${this.namespace}::${path}`);
+          const toIndex = this.deps.autoIndex.record(scopedPaths);
+          if (toIndex.length > 0) {
+            void Promise.all(
+              toIndex.map((scopedPath) => {
+                const path = scopedPath.slice(this.namespace.length + 2);
+                return Promise.resolve(driver.ensureIndex(path)).catch(() => {
+                  this.deps.autoIndex?.release(scopedPath);
+                });
+              }),
+            );
+          }
+        }
+        result = entries.map((entry) => ({
+          key: toUserKey(this.deps.scope, entry.key),
+          value: deserialize<Value>(entry.value),
+        }));
+      }
+
+      if (filterSoftDeleted) {
+        result = result.filter((item) => !isSoftDeletedValue(item.value));
+      }
     }
 
     if (qKey && this.deps.cache) {
@@ -1248,103 +1335,69 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   async *findCursor(
     query: FindQuery = {},
   ): AsyncGenerator<{ key: string; value: Value }, void, unknown> {
-    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
-      await this.writeBatcher.flush();
-    }
+    await this.flushPendingBatchIfAny();
+
+    const filterSoftDeleted = this.softDeleteEnabled && !query.includeDeleted;
+    const needsPostPagination =
+      filterSoftDeleted && (query.limit !== undefined || query.offset !== undefined);
+    const effectiveQuery = needsPostPagination
+      ? { where: query.where, columns: query.columns, sort: query.sort, includeDeleted: query.includeDeleted }
+      : query;
+    const offset = needsPostPagination ? (query.offset ?? 0) : 0;
+    const limit = needsPostPagination ? query.limit : undefined;
+    let skipped = 0;
+    let yielded = 0;
 
     const schema = await this.schemaDriver();
     if (schema) {
-      const mergedWhere = {
-        ...(query.where ?? {}),
-        ...(query.columns ? { columns: query.columns } : {}),
-      };
-      const whereNode = parseSchemaWhere(mergedWhere, schema.schema);
-      const findOpts = parseFindOptions(query, schema.schema);
-      if (schema.findCursor) {
-        for await (const row of schema.findCursor(whereNode, findOpts)) {
-          const val = deserialize<Value>(row.value);
-          if (
-            this.softDeleteEnabled &&
-            !query.includeDeleted &&
-            val &&
-            typeof val === "object" &&
-            (val as any)._deletedAt !== undefined
-          ) {
+      const { whereNode, findOpts } = this.prepareSchemaQuery(effectiveQuery, schema.schema);
+      const iterable = schema.findCursor
+        ? schema.findCursor(whereNode, findOpts)
+        : await schema.find(whereNode, findOpts);
+      for await (const row of iterable) {
+        const val = deserialize<Value>(row.value);
+        if (this.shouldSkipSoftDeleted(val, query.includeDeleted)) continue;
+        if (needsPostPagination) {
+          if (skipped < offset) {
+            skipped++;
             continue;
           }
           yield { key: String(row.key), value: val };
-        }
-      } else {
-        const rows = await schema.find(whereNode, findOpts);
-        for (const row of rows) {
-          const val = deserialize<Value>(row.value);
-          if (
-            this.softDeleteEnabled &&
-            !query.includeDeleted &&
-            val &&
-            typeof val === "object" &&
-            (val as any)._deletedAt !== undefined
-          ) {
-            continue;
-          }
+          yielded++;
+          if (limit !== undefined && yielded >= limit) break;
+        } else {
           yield { key: String(row.key), value: val };
         }
       }
-    } else {
-      const driver = await this.deps.getDriver();
-      const whereParsed = parseWhere(query.where);
-      const findOpts = parseFindOptions(query);
-      const parsed = this.deps.hooks.has("beforeQuery")
-        ? await this.deps.hooks.run("beforeQuery", {
-            namespace: this.namespace,
-            where: whereParsed,
-            options: findOpts,
-          })
-        : {
-            namespace: this.namespace,
-            where: whereParsed,
-            options: findOpts,
-          };
-      const prefix = namespacePrefix(this.deps.scope);
-      if (driver.findCursor) {
-        for await (const entry of driver.findCursor(parsed.where, parsed.options, prefix)) {
-          const val = deserialize<Value>(entry.value);
-          if (
-            this.softDeleteEnabled &&
-            !query.includeDeleted &&
-            val &&
-            typeof val === "object" &&
-            (val as any)._deletedAt !== undefined
-          ) {
-            continue;
-          }
-          yield {
-            key: toUserKey(this.deps.scope, entry.key),
-            value: val,
-          };
+      return;
+    }
+
+    const driver = await this.deps.getDriver();
+    const parsed = await this.prepareKvQuery(effectiveQuery);
+    const prefix = namespacePrefix(this.deps.scope);
+    const iterable = driver.findCursor
+      ? driver.findCursor(parsed.where, parsed.options, prefix)
+      : await driver.find(parsed.where, parsed.options, prefix);
+    for await (const entry of iterable) {
+      const val = deserialize<Value>(entry.value);
+      if (this.shouldSkipSoftDeleted(val, query.includeDeleted)) continue;
+      if (needsPostPagination) {
+        if (skipped < offset) {
+          skipped++;
+          continue;
         }
+        yield { key: toUserKey(this.deps.scope, entry.key), value: val };
+        yielded++;
+        if (limit !== undefined && yielded >= limit) break;
       } else {
-        const entries = await driver.find(parsed.where, parsed.options, prefix);
-        for (const entry of entries) {
-          const val = deserialize<Value>(entry.value);
-          if (
-            this.softDeleteEnabled &&
-            !query.includeDeleted &&
-            val &&
-            typeof val === "object" &&
-            (val as any)._deletedAt !== undefined
-          ) {
-            continue;
-          }
-          yield {
-            key: toUserKey(this.deps.scope, entry.key),
-            value: val,
-          };
-        }
+        yield {
+          key: toUserKey(this.deps.scope, entry.key),
+          value: val,
+        };
       }
-      if (this.deps.hooks.has("afterQuery")) {
-        await this.deps.hooks.run("afterQuery", parsed);
-      }
+    }
+    if (this.deps.hooks.has("afterQuery")) {
+      await this.deps.hooks.run("afterQuery", parsed);
     }
   }
 
@@ -1352,12 +1405,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
    * Count records matching a query filter with native database-level aggregation.
    */
   async count(query: FindQuery = {}): Promise<number> {
-    if (this.softDeleteEnabled && !query.includeDeleted) {
-      return (await this.find(query)).length;
-    }
-    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
-      await this.writeBatcher.flush();
-    }
+    await this.flushPendingBatchIfAny();
     const qKey = this.queryCacheEnabled && this.deps.cache
       ? `${this.queryCachePrefix}count:${canonicalQueryString(query)}`
       : undefined;
@@ -1369,28 +1417,28 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       }
     }
 
-    let total: number;
-    const schema = await this.schemaDriver();
-    if (schema) {
-      const mergedWhere = {
-        ...(query.where ?? {}),
-        ...(query.columns ? { columns: query.columns } : {}),
-      };
-      const whereNode = parseSchemaWhere(mergedWhere, schema.schema);
-      if (schema.count) {
-        total = await schema.count(whereNode);
-      } else {
-        const rows = await schema.find(whereNode);
-        total = rows.length;
+    let total = 0;
+    if (this.softDeleteEnabled && !query.includeDeleted) {
+      for await (const _item of this.findCursor({
+        where: query.where,
+        columns: query.columns,
+        includeDeleted: false,
+      })) {
+        total++;
       }
     } else {
-      const driver = await this.deps.getDriver();
-      const whereParsed = parseWhere(query.where);
-      if (driver.count) {
-        total = await driver.count(whereParsed, namespacePrefix(this.deps.scope));
+      const schema = await this.schemaDriver();
+      if (schema) {
+        const { whereNode } = this.prepareSchemaQuery(query, schema.schema);
+        total = schema.count
+          ? await schema.count(whereNode)
+          : (await schema.find(whereNode)).length;
       } else {
-        const entries = await driver.find(whereParsed, undefined, namespacePrefix(this.deps.scope));
-        total = entries.length;
+        const driver = await this.deps.getDriver();
+        const whereParsed = parseWhere(query.where);
+        total = driver.count
+          ? await driver.count(whereParsed, namespacePrefix(this.deps.scope))
+          : (await driver.find(whereParsed, undefined, namespacePrefix(this.deps.scope))).length;
       }
     }
 
@@ -1400,11 +1448,8 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     return total;
   }
 
-
   async findRecords(query: FindQuery = {}): Promise<PhysicalRecord<Columns, Value>[]> {
-    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
-      await this.writeBatcher.flush();
-    }
+    await this.flushPendingBatchIfAny();
     const qKey = this.queryCacheEnabled && this.deps.cache
       ? `${this.queryCachePrefix}records:${canonicalQueryString(query)}`
       : undefined;
@@ -1416,36 +1461,54 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       }
     }
 
-    let records: PhysicalRecord<Columns, Value>[];
-    const schema = await this.schemaDriver();
-    if (!schema) {
-      const items = await this.find(query);
-      records = items.map((item) => ({
-        key: item.key as any,
-        columns: {} as Partial<Columns>,
-        keys: {} as Partial<Columns>,
-        value: item.value,
-      }));
-    } else {
-      const mergedWhere = {
-        ...(query.where ?? {}),
-        ...(query.columns ? { columns: query.columns } : {}),
-      };
-      const whereNode = parseSchemaWhere(mergedWhere, schema.schema);
-      const findOpts = parseFindOptions(query, schema.schema);
-      const rows = await schema.find(whereNode, findOpts);
-      records = rows.map((row) => ({
-        key: row.key as any,
-        columns: row.columns as Partial<Columns>,
-        keys: row.columns as Partial<Columns>,
-        value: deserialize<Value>(row.value),
-      }));
-    }
+    const filterSoftDeleted = this.softDeleteEnabled && !query.includeDeleted;
+    const needsPostPagination =
+      filterSoftDeleted && (query.limit !== undefined || query.offset !== undefined);
 
-    if (this.softDeleteEnabled && !query.includeDeleted) {
-      records = records.filter(
-        (rec) => !(rec.value && typeof rec.value === "object" && (rec.value as any)._deletedAt !== undefined),
-      );
+    let records: PhysicalRecord<Columns, Value>[];
+    if (needsPostPagination) {
+      const collected: PhysicalRecord<Columns, Value>[] = [];
+      let skipped = 0;
+      const offset = query.offset ?? 0;
+      const limit = query.limit;
+      for await (const rec of this.findRecordsCursor({
+        where: query.where,
+        columns: query.columns,
+        sort: query.sort,
+        includeDeleted: query.includeDeleted,
+      })) {
+        if (skipped < offset) {
+          skipped++;
+          continue;
+        }
+        collected.push(rec);
+        if (limit !== undefined && collected.length >= limit) break;
+      }
+      records = collected;
+    } else {
+      const schema = await this.schemaDriver();
+      if (!schema) {
+        const items = await this.find(query);
+        records = items.map((item) => ({
+          key: item.key as any,
+          columns: {} as Partial<Columns>,
+          keys: {} as Partial<Columns>,
+          value: item.value,
+        }));
+      } else {
+        const { whereNode, findOpts } = this.prepareSchemaQuery(query, schema.schema);
+        const rows = await schema.find(whereNode, findOpts);
+        records = rows.map((row) => ({
+          key: row.key as any,
+          columns: row.columns as Partial<Columns>,
+          keys: row.columns as Partial<Columns>,
+          value: deserialize<Value>(row.value),
+        }));
+      }
+
+      if (filterSoftDeleted) {
+        records = records.filter((rec) => !isSoftDeletedValue(rec.value));
+      }
     }
 
     if (qKey && this.deps.cache) {
@@ -1460,9 +1523,18 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   async *findRecordsCursor(
     query: FindQuery = {},
   ): AsyncGenerator<PhysicalRecord<Columns, Value>, void, unknown> {
-    if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
-      await this.writeBatcher.flush();
-    }
+    await this.flushPendingBatchIfAny();
+
+    const filterSoftDeleted = this.softDeleteEnabled && !query.includeDeleted;
+    const needsPostPagination =
+      filterSoftDeleted && (query.limit !== undefined || query.offset !== undefined);
+    const effectiveQuery = needsPostPagination
+      ? { where: query.where, columns: query.columns, sort: query.sort, includeDeleted: query.includeDeleted }
+      : query;
+    const offset = needsPostPagination ? (query.offset ?? 0) : 0;
+    const limit = needsPostPagination ? query.limit : undefined;
+    let skipped = 0;
+    let yielded = 0;
 
     const schema = await this.schemaDriver();
     if (!schema) {
@@ -1474,52 +1546,31 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           value: item.value,
         };
       }
-    } else {
-      const mergedWhere = {
-        ...(query.where ?? {}),
-        ...(query.columns ? { columns: query.columns } : {}),
+      return;
+    }
+
+    const { whereNode, findOpts } = this.prepareSchemaQuery(effectiveQuery, schema.schema);
+    const iterable = schema.findCursor
+      ? schema.findCursor(whereNode, findOpts)
+      : await schema.find(whereNode, findOpts);
+    for await (const row of iterable) {
+      const val = deserialize<Value>(row.value);
+      if (this.shouldSkipSoftDeleted(val, query.includeDeleted)) continue;
+      if (needsPostPagination) {
+        if (skipped < offset) {
+          skipped++;
+          continue;
+        }
+      }
+      yield {
+        key: row.key as any,
+        columns: row.columns as Partial<Columns>,
+        keys: row.columns as Partial<Columns>,
+        value: val,
       };
-      const whereNode = parseSchemaWhere(mergedWhere, schema.schema);
-      const findOpts = parseFindOptions(query, schema.schema);
-      if (schema.findCursor) {
-        for await (const row of schema.findCursor(whereNode, findOpts)) {
-          const val = deserialize<Value>(row.value);
-          if (
-            this.softDeleteEnabled &&
-            !query.includeDeleted &&
-            val &&
-            typeof val === "object" &&
-            (val as any)._deletedAt !== undefined
-          ) {
-            continue;
-          }
-          yield {
-            key: row.key as any,
-            columns: row.columns as Partial<Columns>,
-            keys: row.columns as Partial<Columns>,
-            value: val,
-          };
-        }
-      } else {
-        const rows = await schema.find(whereNode, findOpts);
-        for (const row of rows) {
-          const val = deserialize<Value>(row.value);
-          if (
-            this.softDeleteEnabled &&
-            !query.includeDeleted &&
-            val &&
-            typeof val === "object" &&
-            (val as any)._deletedAt !== undefined
-          ) {
-            continue;
-          }
-          yield {
-            key: row.key as any,
-            columns: row.columns as Partial<Columns>,
-            keys: row.columns as Partial<Columns>,
-            value: val,
-          };
-        }
+      if (needsPostPagination) {
+        yielded++;
+        if (limit !== undefined && yielded >= limit) break;
       }
     }
   }
@@ -1565,14 +1616,17 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       throw new KvdbError("UNSUPPORTED", "Driver does not support getRecordByKey");
     }
     const record = await schema.getRecordByKey(keyName, keyValue);
-    return record
-      ? {
-          key: record.key as any,
-          columns: record.columns as Partial<Columns>,
-          keys: record.columns as Partial<Columns>,
-          value: deserialize<Value>(record.value),
-        }
-      : undefined;
+    if (!record) return undefined;
+    const val = deserialize<Value>(record.value);
+    if (this.softDeleteEnabled && isSoftDeletedValue(val)) {
+      return undefined;
+    }
+    return {
+      key: record.key as any,
+      columns: record.columns as Partial<Columns>,
+      keys: record.columns as Partial<Columns>,
+      value: val,
+    };
   }
 
   async ensureIndex(jsonPath: string): Promise<void> {
@@ -1785,7 +1839,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function ttlFromExpiry(expiresAt?: number): number | undefined {
   if (expiresAt === undefined) return undefined;
   const remaining = expiresAt - Date.now();
-  return remaining > 0 ? remaining : 1;
+  return remaining > 0 ? remaining : 0;
 }
 
 function safeClone<T>(val: T): T {

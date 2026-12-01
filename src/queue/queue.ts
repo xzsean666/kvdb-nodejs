@@ -78,6 +78,8 @@ export class Queue<Payload = unknown, Result = unknown> {
       {
         schema: QUEUE_TABLE_SCHEMA,
         autoBatch: false, // Strict transactional isolation for lease polling
+        cache: false,
+        internal: true,
       },
     );
   }
@@ -218,6 +220,7 @@ export class Queue<Payload = unknown, Result = unknown> {
       const jobId = String(record.key);
       const lockToken = randomUUID();
       const lockExpiresAt = now + visibilityMs;
+      let deadLettered = false;
 
       try {
         const updated = await this.table.updateRecord(jobId, (current) => {
@@ -225,13 +228,33 @@ export class Queue<Payload = unknown, Result = unknown> {
             throw new Error("Job not found");
           }
           const rec = current.columns;
+          const isExpiredLease =
+            rec.state === "active" && typeof rec.lockExpiresAt === "number" && rec.lockExpiresAt <= now;
           const isClaimable =
             rec.state === "waiting" ||
             rec.state === "delayed" ||
-            (rec.state === "active" && typeof rec.lockExpiresAt === "number" && rec.lockExpiresAt <= now);
+            isExpiredLease;
 
           if (!isClaimable) {
             throw new Error("Job already claimed by another worker");
+          }
+
+          const currentAttempts = rec.attempts ?? 0;
+          const maxAttempts = rec.maxAttempts ?? this.defaultMaxAttempts;
+          if (isExpiredLease && currentAttempts >= maxAttempts) {
+            deadLettered = true;
+            return {
+              value: {
+                ...current.value,
+                error: "Job exceeded maxAttempts after lease expiration",
+              },
+              columns: {
+                state: "failed",
+                lockToken: null,
+                lockExpiresAt: null,
+                updatedAt: now,
+              },
+            };
           }
 
           return {
@@ -240,11 +263,16 @@ export class Queue<Payload = unknown, Result = unknown> {
               state: "active",
               lockToken,
               lockExpiresAt,
-              attempts: (rec.attempts ?? 0) + 1,
+              attempts: currentAttempts + 1,
               updatedAt: now,
             },
           };
         });
+
+        if (deadLettered) {
+          await this.triggerNextSchedule(jobId);
+          continue;
+        }
 
         return this.toJob({
           key: jobId,
@@ -265,33 +293,46 @@ export class Queue<Payload = unknown, Result = unknown> {
    */
   async ack(jobId: string, lockToken: string, result?: Result): Promise<boolean> {
     const now = Date.now();
-    const record = await this.table.getRecord(jobId);
-    if (!record) return false;
+    let shouldDelete = false;
+    let found = true;
 
-    if (record.columns.lockToken !== lockToken) {
-      throw new KvdbQueueError(`Cannot ack job "${jobId}": lock token mismatch or lease expired`);
-    }
-
-    if (record.value.removeOnComplete) {
-      await this.triggerNextSchedule(jobId);
-      return this.table.delete(jobId);
-    }
-
-    await this.table.update(jobId, (current) => ({
-      ...current,
-      result,
-      error: undefined,
-      stack: undefined,
-    }), {
-      keys: {
-        state: "completed",
-        lockToken: null,
-        lockExpiresAt: null,
-        updatedAt: now,
-      },
+    await this.table.updateRecord(jobId, (current) => {
+      if (!current) {
+        found = false;
+        throw new Error("__KVDB_JOB_NOT_FOUND__");
+      }
+      if (current.columns.lockToken !== lockToken) {
+        throw new KvdbQueueError(`Cannot ack job "${jobId}": lock token mismatch or lease expired`);
+      }
+      shouldDelete = Boolean(current.value.removeOnComplete);
+      return {
+        value: {
+          ...current.value,
+          result,
+          error: undefined,
+          stack: undefined,
+        },
+        columns: {
+          state: "completed",
+          lockToken: null,
+          lockExpiresAt: null,
+          updatedAt: now,
+        },
+      };
+    }).catch((err: any) => {
+      if (err?.message === "__KVDB_JOB_NOT_FOUND__") {
+        found = false;
+        return;
+      }
+      throw err;
     });
 
+    if (!found) return false;
+
     await this.triggerNextSchedule(jobId);
+    if (shouldDelete) {
+      return this.table.delete(jobId);
+    }
     return true;
   }
 
@@ -300,56 +341,70 @@ export class Queue<Payload = unknown, Result = unknown> {
    */
   async nack(jobId: string, lockToken: string, error?: Error | string): Promise<boolean> {
     const now = Date.now();
-    const record = await this.table.getRecord(jobId);
-    if (!record) return false;
-
-    if (record.columns.lockToken !== lockToken) {
-      throw new KvdbQueueError(`Cannot nack job "${jobId}": lock token mismatch or lease expired`);
-    }
-
-    const attempts = record.columns.attempts ?? 1;
-    const maxAttempts = record.columns.maxAttempts ?? this.defaultMaxAttempts;
     const errMessage = error instanceof Error ? error.message : (error ?? "Job execution failed");
     const errStack = error instanceof Error ? error.stack : undefined;
+    let found = true;
+    let willRetry = false;
 
-    if (attempts >= maxAttempts) {
-      // Dead letter queue
-      await this.table.update(jobId, (current) => ({
-        ...current,
-        error: errMessage,
-        stack: errStack,
-      }), {
-        keys: {
-          state: "failed",
+    await this.table.updateRecord(jobId, (current) => {
+      if (!current) {
+        found = false;
+        throw new Error("__KVDB_JOB_NOT_FOUND__");
+      }
+      if (current.columns.lockToken !== lockToken) {
+        throw new KvdbQueueError(`Cannot nack job "${jobId}": lock token mismatch or lease expired`);
+      }
+
+      const attempts = current.columns.attempts ?? 1;
+      const maxAttempts = current.columns.maxAttempts ?? this.defaultMaxAttempts;
+
+      if (attempts >= maxAttempts) {
+        willRetry = false;
+        return {
+          value: {
+            ...current.value,
+            error: errMessage,
+            stack: errStack,
+          },
+          columns: {
+            state: "failed",
+            lockToken: null,
+            lockExpiresAt: null,
+            updatedAt: now,
+          },
+        };
+      }
+
+      willRetry = true;
+      const backoff = current.value.backoff ?? this.defaultBackoff;
+      const delay = calculateBackoff(backoff, attempts);
+      return {
+        value: {
+          ...current.value,
+          error: errMessage,
+          stack: errStack,
+        },
+        columns: {
+          state: "delayed",
+          runAt: now + delay,
           lockToken: null,
           lockExpiresAt: null,
           updatedAt: now,
         },
-      });
-      await this.triggerNextSchedule(jobId);
-      return false;
-    }
-
-    // Schedule retry with backoff
-    const backoff = record.value.backoff ?? this.defaultBackoff;
-    const delay = calculateBackoff(backoff, attempts);
-    const nextRunAt = now + delay;
-
-    await this.table.update(jobId, (current) => ({
-      ...current,
-      error: errMessage,
-      stack: errStack,
-    }), {
-      keys: {
-        state: "delayed",
-        runAt: nextRunAt,
-        lockToken: null,
-        lockExpiresAt: null,
-        updatedAt: now,
-      },
+      };
+    }).catch((err: any) => {
+      if (err?.message === "__KVDB_JOB_NOT_FOUND__") {
+        found = false;
+        return;
+      }
+      throw err;
     });
 
-    return true;
+    if (!found) return false;
+    if (!willRetry) {
+      await this.triggerNextSchedule(jobId);
+    }
+    return willRetry;
   }
 
   /**
@@ -357,22 +412,27 @@ export class Queue<Payload = unknown, Result = unknown> {
    */
   async heartbeat(jobId: string, lockToken: string, extendMs?: number): Promise<boolean> {
     const now = Date.now();
-    const record = await this.table.getRecord(jobId);
-    if (!record) return false;
-
-    if (record.columns.lockToken !== lockToken) {
-      return false;
-    }
-
     const duration = extendMs ?? this.defaultVisibilityTimeoutMs;
-    await this.table.update(jobId, (current) => current, {
-      keys: {
-        lockExpiresAt: now + duration,
-        updatedAt: now,
-      },
-    });
-
-    return true;
+    try {
+      await this.table.updateRecord(jobId, (current) => {
+        if (!current || current.columns.lockToken !== lockToken) {
+          throw new Error("__KVDB_HEARTBEAT_INVALID__");
+        }
+        return {
+          value: current.value,
+          columns: {
+            lockExpiresAt: now + duration,
+            updatedAt: now,
+          },
+        };
+      });
+      return true;
+    } catch (err: any) {
+      if (err?.message === "__KVDB_HEARTBEAT_INVALID__") {
+        return false;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -523,7 +583,11 @@ export class Queue<Payload = unknown, Result = unknown> {
       createdAt: now,
     };
 
-    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", { autoBatch: false });
+    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", {
+      autoBatch: false,
+      cache: false,
+      internal: true,
+    });
     await scheduleTable.set(`${this.name}:${name}`, scheduledJob);
 
     // Enqueue the delayed job with deterministic jobId to prevent duplicates
@@ -541,7 +605,11 @@ export class Queue<Payload = unknown, Result = unknown> {
    * Remove a recurring schedule.
    */
   async unschedule(name: string): Promise<boolean> {
-    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", { autoBatch: false });
+    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", {
+      autoBatch: false,
+      cache: false,
+      internal: true,
+    });
     return scheduleTable.delete(`${this.name}:${name}`);
   }
 
@@ -549,21 +617,30 @@ export class Queue<Payload = unknown, Result = unknown> {
    * List all registered schedules for this queue.
    */
   async listScheduled(): Promise<ScheduledJob<Payload>[]> {
-    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", { autoBatch: false });
-    const records = await scheduleTable.find();
+    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", {
+      autoBatch: false,
+      cache: false,
+      internal: true,
+    });
+    const records = await scheduleTable.getByPrefix(`${this.name}:`);
     return records
       .filter((r) => r.value && r.value.queue === this.name)
       .map((r) => r.value);
   }
 
   private async triggerNextSchedule(jobId: string): Promise<void> {
-    if (!jobId.startsWith(`sched:${this.name}:`)) return;
-    const parts = jobId.split(":");
-    const scheduleName = parts[2];
+    const prefix = `sched:${this.name}:`;
+    if (!jobId.startsWith(prefix)) return;
+    const lastColon = jobId.lastIndexOf(":");
+    const scheduleName = lastColon > prefix.length ? jobId.slice(prefix.length, lastColon) : "";
     if (!scheduleName) return;
 
     try {
-      const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", { autoBatch: false });
+      const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", {
+        autoBatch: false,
+        cache: false,
+        internal: true,
+      });
       const sched = await scheduleTable.get(`${this.name}:${scheduleName}`);
       if (!sched) return;
 

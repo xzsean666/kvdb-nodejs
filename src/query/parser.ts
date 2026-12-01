@@ -36,11 +36,21 @@ const COMPARE_OPS: ReadonlySet<string> = new Set([
 ]);
 
 const VALID_PATH_SEGMENT = /^[A-Za-z0-9_$-]+$/;
+const COLUMN_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_QUERY_DEPTH = 64;
+const MAX_IN_OPERANDS = 10_000;
 const DANGEROUS_PATH_SEGMENTS: ReadonlySet<string> = new Set([
   "__proto__",
   "constructor",
   "prototype",
 ]);
+
+function assertSafePlainObject(label: string, value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new KvdbQueryError(`${label} expects a plain object`);
+  }
+  return value as Record<string, unknown>;
+}
 
 /** Parse a dotted path string into a FieldPath. */
 export function parsePath(source: string): FieldPath {
@@ -66,16 +76,24 @@ export function parsePath(source: string): FieldPath {
 }
 
 /** Parse a `where` document into a QueryNode. */
-export function parseWhere(where: Record<string, unknown> | undefined): QueryNode {
-  if (where === undefined || Object.keys(where).length === 0) {
+export function parseWhere(where: Record<string, unknown> | undefined, depth = 0): QueryNode {
+  if (depth > MAX_QUERY_DEPTH) {
+    throw new KvdbQueryError(`Maximum query nesting depth of ${MAX_QUERY_DEPTH} exceeded`);
+  }
+  if (where === undefined) {
     return { kind: "true" };
   }
-  for (const key of Object.keys(where)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+  const obj = assertSafePlainObject("where", where);
+  const keys = Object.keys(obj);
+  if (keys.length === 0) {
+    return { kind: "true" };
+  }
+  for (const key of keys) {
+    if (DANGEROUS_PATH_SEGMENTS.has(key)) {
       throw new KvdbQueryError(`Invalid query key "${key}": prototype pollution prevention`);
     }
   }
-  const children = Object.entries(where).map(([key, value]) => parseEntry(key, value));
+  const children = Object.entries(obj).map(([key, value]) => parseEntry(key, value, depth));
   return children.length === 1 ? children[0]! : { kind: "and", children };
 }
 
@@ -99,45 +117,49 @@ export function parseSchemaWhere(
   where: Record<string, unknown> | undefined,
   knownSchema?: TableSchema | MultiKeySchema | Set<string>,
 ): QueryNode {
-  if (!where || Object.keys(where).length === 0) return { kind: "true" };
+  if (where === undefined) return { kind: "true" };
+  const obj = assertSafePlainObject("where", where);
+  if (Object.keys(obj).length === 0) return { kind: "true" };
   const knownCols = extractKnownColumns(knownSchema);
-  return parseSchemaWhereNode(where, knownCols);
+  return parseSchemaWhereNode(obj, knownCols, 0);
 }
 
-function parseSchemaWhereNode(where: Record<string, unknown>, knownCols: Set<string>): QueryNode {
+function parseSchemaWhereNode(
+  where: Record<string, unknown>,
+  knownCols: Set<string>,
+  depth: number,
+): QueryNode {
+  if (depth > MAX_QUERY_DEPTH) {
+    throw new KvdbQueryError(`Maximum query nesting depth of ${MAX_QUERY_DEPTH} exceeded`);
+  }
   const parts: QueryNode[] = [];
   for (const [key, value] of Object.entries(where)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+    if (DANGEROUS_PATH_SEGMENTS.has(key)) {
       throw new KvdbQueryError(`Invalid query key "${key}": prototype pollution prevention`);
     }
     switch (key) {
-
       case "$and":
-        parts.push({ kind: "and", children: parseSchemaBranchList(key, value, knownCols) });
+        parts.push({ kind: "and", children: parseSchemaBranchList(key, value, knownCols, depth + 1) });
         break;
       case "$or":
-        parts.push({ kind: "or", children: parseSchemaBranchList(key, value, knownCols) });
+        parts.push({ kind: "or", children: parseSchemaBranchList(key, value, knownCols, depth + 1) });
         break;
       case "$nor":
-        parts.push({ kind: "nor", children: parseSchemaBranchList(key, value, knownCols) });
+        parts.push({ kind: "nor", children: parseSchemaBranchList(key, value, knownCols, depth + 1) });
         break;
       case "$not":
-        parts.push({ kind: "not", child: parseSchemaWhereNode(asObject(key, value), knownCols) });
+        parts.push({ kind: "not", child: parseSchemaWhereNode(asObject(key, value), knownCols, depth + 1) });
         break;
       case "columns": {
-        if (typeof value !== "object" || value === null || Array.isArray(value)) {
-          throw new KvdbQueryError("columns where expects an object");
-        }
-        const colNodes = Object.entries(value).map(([colKey, colVal]) => parseColumnField(colKey, colVal));
+        const colObj = assertSafePlainObject("columns where", value);
+        const colNodes = Object.entries(colObj).map(([colKey, colVal]) => parseColumnField(colKey, colVal, depth));
         if (colNodes.length) parts.push(colNodes.length === 1 ? colNodes[0]! : { kind: "and", children: colNodes });
         break;
       }
       case "value": {
-        if (typeof value !== "object" || value === null || Array.isArray(value)) {
-          throw new KvdbQueryError("value where expects an object");
-        }
-        const valNodes = Object.entries(value).map(([valKey, valVal]) =>
-          parseField({ ...parsePath(valKey), sourceKind: "value" }, valVal)
+        const valObj = assertSafePlainObject("value where", value);
+        const valNodes = Object.entries(valObj).map(([valKey, valVal]) =>
+          parseField({ ...parsePath(valKey), sourceKind: "value" }, valVal, depth)
         );
         if (valNodes.length) parts.push(valNodes.length === 1 ? valNodes[0]! : { kind: "and", children: valNodes });
         break;
@@ -148,9 +170,9 @@ function parseSchemaWhereNode(where: Record<string, unknown>, knownCols: Set<str
         }
         const root = key.split(".")[0]!;
         if (knownCols.has(root)) {
-          parts.push(parseColumnField(key, value));
+          parts.push(parseColumnField(key, value, depth));
         } else {
-          parts.push(parseField({ ...parsePath(key), sourceKind: "value" }, value));
+          parts.push(parseField({ ...parsePath(key), sourceKind: "value" }, value, depth));
         }
         break;
       }
@@ -159,18 +181,35 @@ function parseSchemaWhereNode(where: Record<string, unknown>, knownCols: Set<str
   return parts.length === 0 ? { kind: "true" } : parts.length === 1 ? parts[0]! : { kind: "and", children: parts };
 }
 
-function parseSchemaBranchList(op: string, value: unknown, knownCols: Set<string>): QueryNode[] {
+function parseSchemaBranchList(
+  op: string,
+  value: unknown,
+  knownCols: Set<string>,
+  depth: number,
+): QueryNode[] {
   if (!Array.isArray(value)) throw new KvdbQueryError(`${op} expects an array`);
-  return value.map((branch) => parseSchemaWhereNode(asObject(op, branch), knownCols));
+  return value.map((branch) => parseSchemaWhereNode(asObject(op, branch), knownCols, depth));
 }
 
-export function parseColumnField(key: string, value: unknown): QueryNode {
+export function parseColumnField(key: string, value: unknown, depth = 0): QueryNode {
+  if (key.length === 0) {
+    throw new KvdbQueryError("Empty column field path");
+  }
   const parts = key.split(".");
   const colName = parts[0]!;
-  if (!VALID_PATH_SEGMENT.test(colName)) {
+  if (DANGEROUS_PATH_SEGMENTS.has(colName)) {
+    throw new KvdbQueryError(`Invalid column name "${colName}": prototype pollution prevention`);
+  }
+  if (!COLUMN_IDENTIFIER.test(colName)) {
     throw new KvdbQueryError(`Invalid column name in field path "${key}"`);
   }
   const subSegments: PathSegment[] = parts.slice(1).map((part) => {
+    if (part.length === 0) {
+      throw new KvdbQueryError(`Empty segment in path "${key}"`);
+    }
+    if (DANGEROUS_PATH_SEGMENTS.has(part)) {
+      throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
+    }
     if (/^\d+$/.test(part)) {
       return { index: Number(part) };
     }
@@ -184,29 +223,31 @@ export function parseColumnField(key: string, value: unknown): QueryNode {
     sourceKind: "column",
     segments: subSegments,
   };
-  return parseField(path, value);
+  return parseField(path, value, depth);
 }
 
-
-function parseEntry(key: string, value: unknown): QueryNode {
+function parseEntry(key: string, value: unknown, depth: number): QueryNode {
   switch (key) {
     case "$and":
-      return { kind: "and", children: parseBranchList(key, value) };
+      return { kind: "and", children: parseBranchList(key, value, depth + 1) };
     case "$or":
-      return { kind: "or", children: parseBranchList(key, value) };
+      return { kind: "or", children: parseBranchList(key, value, depth + 1) };
     case "$nor":
-      return { kind: "nor", children: parseBranchList(key, value) };
+      return { kind: "nor", children: parseBranchList(key, value, depth + 1) };
     case "$not":
-      return { kind: "not", child: parseWhere(asObject(key, value)) };
+      return { kind: "not", child: parseWhere(asObject(key, value), depth + 1) };
     default:
       if (key.startsWith("$")) {
         throw new KvdbQueryError(`Unknown top-level operator "${key}"`);
       }
-      return parseField(parsePath(key), value);
+      return parseField(parsePath(key), value, depth);
   }
 }
 
-function parseField(path: FieldPath, value: unknown): QueryNode {
+function parseField(path: FieldPath, value: unknown, depth = 0): QueryNode {
+  if (depth > MAX_QUERY_DEPTH) {
+    throw new KvdbQueryError(`Maximum query nesting depth of ${MAX_QUERY_DEPTH} exceeded`);
+  }
   // A plain value (not an operator object) is an equality match.
   if (!isOperatorObject(value)) {
     return { kind: "cmp", op: "$eq", path, value: value as JsonValue };
@@ -215,6 +256,14 @@ function parseField(path: FieldPath, value: unknown): QueryNode {
   const conditions: QueryNode[] = [];
   for (const [op, operand] of Object.entries(value as Record<string, unknown>)) {
     if (COMPARE_OPS.has(op)) {
+      if (op === "$in" || op === "$nin") {
+        if (!Array.isArray(operand)) {
+          throw new KvdbQueryError(`${op} expects an array at "${path.source}"`);
+        }
+        if (operand.length > MAX_IN_OPERANDS) {
+          throw new KvdbQueryError(`${op} exceeds maximum of ${MAX_IN_OPERANDS} elements at "${path.source}"`);
+        }
+      }
       conditions.push({ kind: "cmp", op: op as CompareOp, path, value: operand as JsonValue });
     } else if (op === "$exists") {
       if (typeof operand !== "boolean") {
@@ -225,7 +274,7 @@ function parseField(path: FieldPath, value: unknown): QueryNode {
       conditions.push({
         kind: "elemMatch",
         path,
-        child: parseWhere(asObject(op, operand)),
+        child: parseWhere(asObject(op, operand), depth + 1),
       });
     } else {
       throw new KvdbQueryError(`Unknown operator "${op}" at "${path.source}"`);
@@ -241,11 +290,11 @@ function isOperatorObject(value: unknown): boolean {
   return keys.length > 0 && keys.every((k) => k.startsWith("$"));
 }
 
-function parseBranchList(op: string, value: unknown): QueryNode[] {
+function parseBranchList(op: string, value: unknown, depth: number): QueryNode[] {
   if (!Array.isArray(value)) {
     throw new KvdbQueryError(`${op} expects an array`);
   }
-  return value.map((branch) => parseWhere(asObject(op, branch)));
+  return value.map((branch) => parseWhere(asObject(op, branch), depth));
 }
 
 function asObject(op: string, value: unknown): Record<string, unknown> {
@@ -263,17 +312,26 @@ export function parseSort(
   if (sort === undefined) return undefined;
   const knownCols = extractKnownColumns(knownSchema);
   return sort.map((spec) => {
+    if (spec.direction !== undefined && spec.direction !== "asc" && spec.direction !== "desc") {
+      throw new KvdbQueryError(`Invalid sort direction: ${JSON.stringify(spec.direction)}`);
+    }
     const root = spec.path.split(".")[0]!;
     let path: FieldPath;
     if (knownCols.has(root)) {
       const parts = spec.path.split(".");
-      if (!VALID_PATH_SEGMENT.test(root)) {
+      if (DANGEROUS_PATH_SEGMENTS.has(root) || !COLUMN_IDENTIFIER.test(root)) {
         throw new KvdbQueryError(`Invalid column name in sort path "${spec.path}"`);
       }
       path = {
         source: parts[0]!,
         sourceKind: "column",
         segments: parts.slice(1).map((part) => {
+          if (part.length === 0) {
+            throw new KvdbQueryError(`Empty segment in sort path "${spec.path}"`);
+          }
+          if (DANGEROUS_PATH_SEGMENTS.has(part)) {
+            throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
+          }
           if (/^\d+$/.test(part)) {
             return { index: Number(part) };
           }

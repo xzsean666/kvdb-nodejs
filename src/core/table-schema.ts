@@ -295,8 +295,13 @@ export function evolveSchemaAddKey(
   if (!IDENTIFIER.test(name)) {
     throw new KvdbSchemaError(`Invalid key name: ${name}`);
   }
-  if (isReserved(name)) {
+  if (isReserved(name, norm.timestamps)) {
     throw new KvdbSchemaError(`Key name cannot use reserved word: ${name}`);
+  }
+  if (typeof definition.index === "object" && definition.index !== null) {
+    if (definition.index.name !== undefined && !IDENTIFIER.test(definition.index.name)) {
+      throw new KvdbSchemaError(`Invalid index name for "${name}": ${definition.index.name}`);
+    }
   }
   if (name === norm.primaryKey.name) {
     throw new KvdbSchemaError(`Key "${name}" conflicts with primary key name`);
@@ -400,11 +405,15 @@ export function evolveSchemaAddIndex(
 }
 
 function matchesType(value: unknown, type: KeyType): boolean {
-
   if (type === "string") return typeof value === "string";
   if (type === "integer") return typeof value === "number" && Number.isSafeInteger(value);
   if (type === "number") return typeof value === "number" && Number.isFinite(value);
   if (type === "boolean") return typeof value === "boolean";
-  return value !== undefined;
+  if (value === undefined) return false;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "function" || typeof value === "symbol" || typeof value === "bigint") {
+    return false;
+  }
+  return true;
 }
 

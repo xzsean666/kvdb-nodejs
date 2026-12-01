@@ -17,6 +17,15 @@ interface ParsedCron {
   daysOfMonth: Set<number>;
   months: Set<number>;
   daysOfWeek: Set<number>;
+  domWildcard: boolean;
+  dowWildcard: boolean;
+}
+
+const STRICT_INT = /^\d+$/;
+
+function parseStrictInt(raw: string): number {
+  if (!STRICT_INT.test(raw)) return Number.NaN;
+  return Number.parseInt(raw, 10);
 }
 
 function parseField(field: string, min: number, max: number): Set<number> {
@@ -27,36 +36,52 @@ function parseField(field: string, min: number, max: number): Set<number> {
     if (part === "*") {
       for (let i = min; i <= max; i++) result.add(i);
     } else if (part.startsWith("*/")) {
-      const step = Number.parseInt(part.slice(2), 10);
+      const step = parseStrictInt(part.slice(2));
       if (Number.isNaN(step) || step <= 0) {
         throw new KvdbConfigError(`Invalid cron step: "${part}"`);
       }
       for (let i = min; i <= max; i += step) result.add(i);
     } else if (part.includes("-")) {
-      const slashIdx = part.indexOf("/");
-      const rangePart = slashIdx >= 0 ? part.slice(0, slashIdx) : part;
-      const stepPart = slashIdx >= 0 ? part.slice(slashIdx + 1) : undefined;
-      const dashIdx = rangePart.indexOf("-");
-      const startStr = rangePart.slice(0, dashIdx);
-      const endStr = rangePart.slice(dashIdx + 1);
-
-      const start = Number.parseInt(startStr, 10);
-      const end = Number.parseInt(endStr, 10);
-      const step = stepPart ? Number.parseInt(stepPart, 10) : 1;
-
-      if (Number.isNaN(start) || Number.isNaN(end) || Number.isNaN(step) || step <= 0 || start > end) {
+      const slashParts = part.split("/");
+      if (slashParts.length > 2) {
         throw new KvdbConfigError(`Invalid cron range: "${part}"`);
       }
-      for (let i = Math.max(min, start); i <= Math.min(max, end); i += step) {
+      const rangePart = slashParts[0]!;
+      const stepPart = slashParts[1];
+      const rangeBounds = rangePart.split("-");
+      if (rangeBounds.length !== 2) {
+        throw new KvdbConfigError(`Invalid cron range: "${part}"`);
+      }
+
+      const start = parseStrictInt(rangeBounds[0]!);
+      const end = parseStrictInt(rangeBounds[1]!);
+      const step = stepPart !== undefined ? parseStrictInt(stepPart) : 1;
+
+      if (
+        Number.isNaN(start) ||
+        Number.isNaN(end) ||
+        Number.isNaN(step) ||
+        step <= 0 ||
+        start > end ||
+        start < min ||
+        end > max
+      ) {
+        throw new KvdbConfigError(`Invalid cron range: "${part}"`);
+      }
+      for (let i = start; i <= end; i += step) {
         result.add(i);
       }
     } else {
-      const num = Number.parseInt(part, 10);
+      const num = parseStrictInt(part);
       if (Number.isNaN(num) || num < min || num > max) {
         throw new KvdbConfigError(`Invalid cron value: "${part}" (must be ${min}-${max})`);
       }
       result.add(num);
     }
+  }
+
+  if (result.size === 0) {
+    throw new KvdbConfigError(`Cron field matched no values: "${field}"`);
   }
 
   return result;
@@ -88,7 +113,15 @@ export function parseCronExpression(expression: string): ParsedCron {
     daysOfWeek.add(d === 7 ? 0 : d);
   }
 
-  return { minutes, hours, daysOfMonth, months, daysOfWeek };
+  return {
+    minutes,
+    hours,
+    daysOfMonth,
+    months,
+    daysOfWeek,
+    domWildcard: fields[2] === "*",
+    dowWildcard: fields[4] === "*",
+  };
 }
 
 /**
@@ -103,14 +136,19 @@ export function getNextCronTime(expression: string, fromTimestamp: number = Date
   date.setSeconds(0, 0);
   date.setMinutes(date.getMinutes() + 1);
 
-  // Maximum search horizon: 5 years into the future
-  const maxIterations = 5 * 366 * 24 * 60;
+  // Real 5-year timestamp horizon (prevents millions of iterations on impossible dates like Feb 30)
+  const maxTimestamp = fromTimestamp + 5 * 366 * 86_400_000;
+  const maxIterations = 500_000;
   let iterations = 0;
 
   while (iterations++ < maxIterations) {
+    const ts = date.getTime();
+    if (Number.isNaN(ts) || ts > maxTimestamp) {
+      break;
+    }
+
     const month = date.getMonth() + 1; // 1-12
     if (!parsed.months.has(month)) {
-      // Advance to start of next month
       date.setMonth(date.getMonth() + 1, 1);
       date.setHours(0, 0, 0, 0);
       continue;
@@ -118,8 +156,13 @@ export function getNextCronTime(expression: string, fromTimestamp: number = Date
 
     const dayOfMonth = date.getDate(); // 1-31
     const dayOfWeek = date.getDay(); // 0-6
-    if (!parsed.daysOfMonth.has(dayOfMonth) || !parsed.daysOfWeek.has(dayOfWeek)) {
-      // Advance to start of next day
+    const domMatch = parsed.daysOfMonth.has(dayOfMonth);
+    const dowMatch = parsed.daysOfWeek.has(dayOfWeek);
+    // Standard Vixie cron: if both DOM and DOW are restricted, match either (OR); otherwise match both (AND)
+    const dayMatches =
+      !parsed.domWildcard && !parsed.dowWildcard ? domMatch || dowMatch : domMatch && dowMatch;
+
+    if (!dayMatches) {
       date.setDate(date.getDate() + 1);
       date.setHours(0, 0, 0, 0);
       continue;
@@ -127,7 +170,6 @@ export function getNextCronTime(expression: string, fromTimestamp: number = Date
 
     const hour = date.getHours(); // 0-23
     if (!parsed.hours.has(hour)) {
-      // Advance to start of next hour
       date.setHours(date.getHours() + 1, 0, 0, 0);
       continue;
     }
@@ -138,7 +180,7 @@ export function getNextCronTime(expression: string, fromTimestamp: number = Date
       continue;
     }
 
-    return date.getTime();
+    return ts;
   }
 
   throw new KvdbConfigError(`Could not find a matching execution time for cron "${expression}" within 5 years`);

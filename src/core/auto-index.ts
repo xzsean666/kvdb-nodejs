@@ -49,4 +49,12 @@ export class AutoIndexManager {
 
     return toIndex;
   }
+
+  /**
+   * Release an index marker (e.g. if ensureIndex failed transiently) so future queries can retry.
+   */
+  release(path: string): void {
+    this.indexed.delete(path);
+    this.counts.set(path, Math.max(0, this.threshold - 1));
+  }
 }

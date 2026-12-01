@@ -1,6 +1,7 @@
 // High-performance Sliding Window Rate Limiter (docs/SPEC.md §20)
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
+import { KvdbRateLimitError } from "../core/errors.js";
 import type { RateLimiterOptions, RateLimitResult } from "./types.js";
 
 const DEFAULT_LIMITER_TABLE = "_kvdb_rate_limits";
@@ -10,15 +11,17 @@ export class RateLimiter {
   readonly options: Readonly<RateLimiterOptions>;
 
   constructor(db: KVDB, options: RateLimiterOptions) {
-    if (options.windowMs <= 0) {
+    if (!Number.isFinite(options.windowMs) || options.windowMs <= 0) {
       throw new Error("RateLimiter windowMs must be greater than 0");
     }
-    if (options.limit <= 0) {
+    if (!Number.isFinite(options.limit) || options.limit <= 0) {
       throw new Error("RateLimiter limit must be greater than 0");
     }
     this.options = { ...options };
     this.table = db.table<number>(options.tableName ?? DEFAULT_LIMITER_TABLE, {
       autoBatch: false,
+      cache: false,
+      internal: true,
     });
   }
 
@@ -26,6 +29,9 @@ export class RateLimiter {
    * Consume tokens from the rate limit bucket.
    */
   async consume(key: string, tokens: number = 1): Promise<RateLimitResult> {
+    if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) {
+      throw new KvdbRateLimitError("RateLimiter tokens must be a positive finite number");
+    }
     const now = Date.now();
     const windowMs = this.options.windowMs;
     const curWindow = Math.floor(now / windowMs) * windowMs;
@@ -41,21 +47,7 @@ export class RateLimiter {
       ttlMs: windowMs * 2,
     });
 
-    const elapsed = now - curWindow;
-    const weight = Math.max(0, 1 - elapsed / windowMs);
-    const estimated = Math.floor(prevVal * weight + curVal);
-
-    const allowed = estimated <= this.options.limit;
-    const remaining = Math.max(0, this.options.limit - estimated);
-    const resetMs = windowMs - elapsed;
-
-    return {
-      allowed,
-      limit: this.options.limit,
-      remaining,
-      resetMs,
-      current: estimated,
-    };
+    return this.buildResult(now, curWindow, prevVal, curVal);
   }
 
   /**
@@ -74,13 +66,19 @@ export class RateLimiter {
       this.table.get(curKey),
     ]);
 
-    const prevVal = prevValRaw ?? 0;
-    const curVal = curValRaw ?? 0;
+    return this.buildResult(now, curWindow, prevValRaw ?? 0, curValRaw ?? 0);
+  }
 
+  private buildResult(
+    now: number,
+    curWindow: number,
+    prevVal: number,
+    curVal: number,
+  ): RateLimitResult {
+    const windowMs = this.options.windowMs;
     const elapsed = now - curWindow;
     const weight = Math.max(0, 1 - elapsed / windowMs);
     const estimated = Math.floor(prevVal * weight + curVal);
-
     const allowed = estimated <= this.options.limit;
     const remaining = Math.max(0, this.options.limit - estimated);
     const resetMs = windowMs - elapsed;

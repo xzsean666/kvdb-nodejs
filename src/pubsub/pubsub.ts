@@ -20,7 +20,9 @@ export class PubSubManager {
   private readonly channelSubscribers = new Map<string, Set<MessageHandler<any>>>();
   private readonly instanceId = randomUUID();
   private pollTimer?: NodeJS.Timeout;
+  private isPolling = false;
   private lastProcessedTimestamp = Date.now();
+  private readonly seenIdsAtLastTs = new Set<string>();
   private readonly pollIntervalMs: number;
   private isClosed = false;
   private indexEnsured = false;
@@ -28,9 +30,10 @@ export class PubSubManager {
   constructor(db: KVDB, options: PubSubOptions = {}) {
     this.eventTable = db.table<PubSubMessage>(
       options.tableName ?? DEFAULT_PUBSUB_TABLE,
-      { autoBatch: false, internal: true },
+      { autoBatch: false, cache: false, internal: true },
     );
-    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const interval = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.pollIntervalMs = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_POLL_INTERVAL_MS;
     this.localBus.setMaxListeners(100);
   }
 
@@ -142,39 +145,53 @@ export class PubSubManager {
   }
 
   private async pollEvents(): Promise<void> {
-    if (this.isClosed || this.channelSubscribers.size === 0) return;
+    if (this.isClosed || this.isPolling || this.channelSubscribers.size === 0) return;
+    this.isPolling = true;
 
     try {
       const records = await this.eventTable.find({
         where: {
-          timestamp: { $gt: this.lastProcessedTimestamp },
+          timestamp: { $gte: this.lastProcessedTimestamp },
         },
         limit: 100,
         sort: [{ path: "timestamp", direction: "asc" }],
       });
 
+      if (this.isClosed || this.channelSubscribers.size === 0) return;
       if (!records || records.length === 0) return;
 
       for (const rec of records) {
         const msg = rec.value as (PubSubMessage<any> & { _sender?: string }) | undefined;
         if (!msg) continue;
-        if (msg.timestamp > this.lastProcessedTimestamp) {
+
+        if (msg.timestamp < this.lastProcessedTimestamp) {
+          continue;
+        }
+        if (msg.timestamp === this.lastProcessedTimestamp) {
+          if (this.seenIdsAtLastTs.has(msg.id)) continue;
+          this.seenIdsAtLastTs.add(msg.id);
+        } else {
           this.lastProcessedTimestamp = msg.timestamp;
-          if (msg._sender === this.instanceId) {
-            continue; // Skip messages published by this instance
-          }
-          const handlers = this.channelSubscribers.get(msg.channel);
-          if (handlers && handlers.size > 0) {
-            for (const h of handlers) {
-              try {
-                void h(msg.payload, msg);
-              } catch {}
-            }
+          this.seenIdsAtLastTs.clear();
+          this.seenIdsAtLastTs.add(msg.id);
+        }
+
+        if (msg._sender === this.instanceId) {
+          continue; // Skip messages published by this instance
+        }
+        const handlers = this.channelSubscribers.get(msg.channel);
+        if (handlers && handlers.size > 0) {
+          for (const h of [...handlers]) {
+            Promise.resolve()
+              .then(() => h(msg.payload, msg))
+              .catch(() => {});
           }
         }
       }
     } catch {
       // Best-effort polling
+    } finally {
+      this.isPolling = false;
     }
   }
 }

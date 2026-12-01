@@ -1,7 +1,8 @@
 // Idempotency execution guard (docs/SPEC.md §21)
+import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
-import { KvdbIdempotencyError } from "../core/errors.js";
+import { KvdbConnectionError, KvdbIdempotencyError } from "../core/errors.js";
 import type { IdempotentOptions, IdempotencyRecord } from "./types.js";
 
 const DEFAULT_IDEMPOTENCY_TABLE = "_kvdb_idempotency";
@@ -13,7 +14,11 @@ export class IdempotencyManager {
   private readonly table: Table<IdempotencyRecord>;
 
   constructor(db: KVDB, tableName: string = DEFAULT_IDEMPOTENCY_TABLE) {
-    this.table = db.table<IdempotencyRecord>(tableName, { autoBatch: false });
+    this.table = db.table<IdempotencyRecord>(tableName, {
+      autoBatch: false,
+      cache: false,
+      internal: true,
+    });
   }
 
   /**
@@ -38,8 +43,9 @@ export class IdempotencyManager {
         return cached.result as T;
       }
 
-      // 2. Try to claim execution as the primary worker
-      let isClaimer = false;
+      // 2. Try to claim execution atomically with a unique claimToken
+      const claimToken = randomUUID();
+      let claimed = false;
       let existingRecord: IdempotencyRecord | undefined;
 
       try {
@@ -48,48 +54,68 @@ export class IdempotencyManager {
           (curr) => {
             const now = Date.now();
             if (!curr || curr.status === "rejected") {
-              isClaimer = true;
-              return { status: "pending", createdAt: now };
+              return { status: "pending", createdAt: now, claimToken };
             }
             // If another execution has been pending for longer than timeoutMs, assume abandoned/crashed
             if (curr.status === "pending" && now - curr.createdAt > timeoutMs) {
-              isClaimer = true;
-              return { status: "pending", createdAt: now };
+              return { status: "pending", createdAt: now, claimToken };
             }
             existingRecord = curr;
-            return curr;
+            throw new Error("__KVDB_IDEMPOTENT_BUSY__");
           },
           { upsert: true, ttlMs },
         );
-      } catch {
-        // Retry loop on write contention
+        claimed = true;
+      } catch (err: any) {
+        if (err?.message !== "__KVDB_IDEMPOTENT_BUSY__") {
+          const isContention =
+            err instanceof KvdbConnectionError && err.message.includes("write contention");
+          if (!isContention) {
+            throw err;
+          }
+        }
       }
 
-      if (isClaimer) {
+      if (claimed) {
         try {
           const result = await fn();
-          await this.table.update(
-            key,
-            () => ({
-              status: "resolved",
-              result,
-              createdAt: Date.now(),
-            }),
-            { ttlMs },
-          );
-          return result;
-        } catch (err: any) {
-          const errMsg = err?.message ?? String(err);
-          // Mark as rejected so concurrent callers can detect the failure or retry
           await this.table
             .update(
               key,
-              () => ({
-                status: "rejected",
-                error: errMsg,
-                createdAt: Date.now(),
-              }),
-              { ttlMs: 10_000 },
+              (curr) => {
+                if (curr && curr.claimToken !== undefined && curr.claimToken !== claimToken) {
+                  throw new Error("__KVDB_CLAIM_LOST__");
+                }
+                return {
+                  status: "resolved",
+                  result,
+                  createdAt: Date.now(),
+                };
+              },
+              { ttlMs },
+            )
+            .catch((err: any) => {
+              if (err?.message !== "__KVDB_CLAIM_LOST__") throw err;
+            });
+          return result;
+        } catch (err: any) {
+          const errMsg = err?.message ?? String(err);
+          const rejectedTtl = Math.min(ttlMs, 10_000);
+          // Mark as rejected only if we still own the claim
+          await this.table
+            .update(
+              key,
+              (curr) => {
+                if (curr && curr.claimToken !== undefined && curr.claimToken !== claimToken) {
+                  throw new Error("__KVDB_CLAIM_LOST__");
+                }
+                return {
+                  status: "rejected",
+                  error: errMsg,
+                  createdAt: Date.now(),
+                };
+              },
+              { ttlMs: rejectedTtl },
             )
             .catch(() => {});
           throw err;

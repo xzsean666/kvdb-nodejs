@@ -8,7 +8,9 @@ import type { RawEntry } from "../cache/types.js";
 
 /** Convert a relative TTL (ms) into an absolute expiry timestamp, if provided. */
 export function expiresAtFromTtl(ttlMs: number | undefined, nowMs: number): number | undefined {
-  return ttlMs === undefined ? undefined : nowMs + ttlMs;
+  if (ttlMs === undefined || ttlMs === Infinity) return undefined;
+  if (Number.isNaN(ttlMs)) return nowMs;
+  return nowMs + ttlMs;
 }
 
 /** True if the entry has expired as of `nowMs`. */

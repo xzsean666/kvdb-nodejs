@@ -25,7 +25,7 @@ description: "面向 Node.js 的高性能、多驱动、可扩展 KV 数据库 S
   }
   ```
 - **核心能力矩阵**：
-  - **多后端统一抽象**：原生支持 `sqlite` (better-sqlite3，包括 `:memory:` 纯内存秒级模式与文件持久化)、`postgresql` (pg)、`mongodb` (mongodb)、`redis` (ioredis)、`mysql` (mysql2)，应用层代码 100% 无缝切换，无任何单一数据库硬编码绑定。
+  - **多后端统一抽象**：原生支持 `sqlite`（基于 Node.js v22.13+/v24+/v26+ 内置原生 `node:sqlite` `DatabaseSync`，零外部依赖与零 C++ 编译，支持 `:memory:` 与 WAL 文件持久化）、`postgresql` (pg，已验证 PostgreSQL 18)、`mongodb` (mongodb，已验证 MongoDB 8)、`redis` (ioredis，已验证 Redis 8)、`mysql` (mysql2，自动适配 MySQL 8.4/9.x 行别名 UPSERT 并兼容 MariaDB)，应用层代码 100% 无缝切换。
   - **动态多键（Multi-Key）物理索引**：突破传统 KV 仅支持主键点查的限制，将高频检索字段直接映射为物理列或顶层字段，挂载底层 B-Tree 物理索引，实现 O(1) 极速点查与高性能范围过滤。
   - **分布式互斥锁与限流器**：内置基于行锁/CAS/Redis的跨实例分布式锁（`db.withLock` / `db.acquireLock`）与滑动窗口限流器（`db.rateLimiter`），支持长任务心跳自动续期。
   - **接口幂等守护与分布式 Cron**：提供 `db.idempotent()` 状态机防止支付与 Webhook 重复处理；扩展 `queue.schedule()` 支持标准 5 段 Cron 跨集群多节点 Exactly-Once 执行。
@@ -62,8 +62,9 @@ import {
   parseCronExpression,  // 标准 5 段 Cron 表达式解析器
   getNextCronTime,      // 下次 Cron 触发时间计算器
   PubSubManager,        // 跨进程/跨实例 Pub/Sub 事件管理器
-  BlobStorage,          // 大对象分块存取管理器 (256KB Chunks)
+  BlobStorage,          // 大对象分块存取管理器 (256KB 版本化 Chunks)
   MetricsCollector,     // 运行时链路指标与延迟分析器
+  serializeFast,        // 高速写入序列化快路径（跳过递归键排序）
   KvdbError,            // 核心错误类基类
   KvdbLockError,        // 分布式锁异常
   KvdbRateLimitError,   // 限流阻断异常
@@ -128,9 +129,11 @@ interface Table<Value = any, Columns extends Record<string, unknown> = Record<st
   deleteByPrefix(prefix: string): Promise<number>;
   clear(): Promise<void>;
 
-  // --- 条件检索与事件监听 ---
+  // --- 条件检索、流式游标与事件监听 ---
   find(query?: FindQuery): Promise<Array<{ key: string; value: Value }>>;
+  findCursor(query?: FindQuery): AsyncGenerator<{ key: string; value: Value }>; // O(1) 堆内存流式游标
   findRecords(query?: FindQuery): Promise<Array<PhysicalRecord<Columns, Value>>>;
+  findRecordsCursor(query?: FindQuery): AsyncGenerator<PhysicalRecord<Columns, Value>>; // 物理表流式游标
   watch(key: string, handler: (event: TableWatchEvent<Value>) => void): Promise<Subscription>;
 
   // --- 大对象分块存取 (Chunked Blobs) ---
@@ -666,18 +669,18 @@ await subAlerts.unsubscribe();
 ```
 
 ### 7.9 大对象分块流式存取 (Chunked Blob Storage)
-MongoDB 单文档限制 16MB、MySQL 单包大小受制于 `max_allowed_packet`、SQLite 大字段影响 B-Tree 叶子节点性能。通过 `putBlob` / `getBlob` 将超大文件、高分辨率图片或超大 JSON 自动切片存储：
+MongoDB 单文档限制 16MB、MySQL 单包大小受制于 `max_allowed_packet`、SQLite 大字段影响 B-Tree 叶子节点性能。通过 `putBlob` / `getBlob` 将超大文件、高分辨率图片或超大 JSON 自动按版本化分片（`_blob:<key>:v:<version>:chunk:<i>`）并限制上传并发写入，覆盖写入后自动清理旧版本分片且写入失败会回滚已写分片。注意：`BlobStorage` **不可**与 `softDelete: true` 表混用（将抛出 `CONFIG` 异常）。
 ```typescript
 const assets = db.table("assets");
 
-// 1. 自动分块写入 (默认 256KB/Chunk，可自定义)
+// 1. 自动分块写入 (默认 256KB/Chunk，可自定义 chunkSize 与 maxBlobSize)
 const largeBuffer = fs.readFileSync("./report.pdf");
 const meta = await assets.putBlob("reports/2026-q1.pdf", largeBuffer, {
   chunkSize: 256 * 1024,                  // 256KB
   contentType: "application/pdf",
   ttlMs: 7 * 86400_000,                  // 支持为大对象设置过期 TTL
 });
-// meta: { key: "reports/2026-q1.pdf", size: 1048576, chunkSize: 262144, totalChunks: 4, createdAt: ... }
+// meta: { key: "reports/2026-q1.pdf", size: 1048576, chunkSize: 262144, totalChunks: 4, version: "...", createdAt: ... }
 
 // 2. 极速元数据读取 (无需加载整包二进制)
 const blobMeta = await assets.getBlobMeta("reports/2026-q1.pdf");
@@ -754,7 +757,7 @@ db.resetMetrics();
 如在业务项目中接入 `kvdb-sdk` 并发现需要修复 Bug 或扩展新能力：
 1. 进入 SDK 源码目录：`cd /ssd0/git/kvdb-nodejs`
 2. 确保切换至正确 GitHub 账号：`gh auth switch --user xzsean666`
-3. 执行修改并运行单元测试与构建：`pnpm test && pnpm build`
+3. 执行修改并运行严格类型检查、单元测试与构建：`pnpm typecheck && pnpm test && pnpm build`
 4. 提交并推送到远端：
    ```bash
    git add .

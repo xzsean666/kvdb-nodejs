@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
-import { KvdbLockError } from "../core/errors.js";
+import { KvdbConnectionError, KvdbLockError } from "../core/errors.js";
 import type { LockHandle, LockOptions, LockRecord } from "./types.js";
 
 const DEFAULT_LOCK_TABLE = "_kvdb_locks";
@@ -12,9 +12,11 @@ const DEFAULT_RETRY_INTERVAL_MS = 100;
 
 export class LockManager {
   private readonly lockTable: Table<LockRecord>;
+  private readonly metrics: KVDB["metrics"];
 
   constructor(db: KVDB, tableName: string = DEFAULT_LOCK_TABLE) {
-    this.lockTable = db.table<LockRecord>(tableName, { autoBatch: false });
+    this.lockTable = db.table<LockRecord>(tableName, { autoBatch: false, cache: false, internal: true });
+    this.metrics = db.metrics;
   }
 
   /**
@@ -29,6 +31,7 @@ export class LockManager {
 
     const token = randomUUID();
     const startTime = Date.now();
+    let contended = false;
 
     while (true) {
       const now = Date.now();
@@ -56,11 +59,16 @@ export class LockManager {
         acquired = true;
       } catch (err: any) {
         if (err?.message !== "__KVDB_LOCKED__") {
-          // In case of write contention or concurrency, we continue looping until timeout
+          const isContention =
+            err instanceof KvdbConnectionError && err.message.includes("write contention");
+          if (!isContention) {
+            throw err;
+          }
         }
       }
 
       if (acquired) {
+        this.metrics.recordLock(true, contended);
         let active = true;
         let heartbeatTimer: NodeJS.Timeout | undefined;
 
@@ -76,7 +84,7 @@ export class LockManager {
                 if (curr && curr.token === token) {
                   return { ...curr, expiresAt: 0 };
                 }
-                return curr;
+                throw new Error("__KVDB_LOCK_NOT_OWNER__");
               },
               { ttlMs: 1 },
             );
@@ -133,8 +141,10 @@ export class LockManager {
         return handle;
       }
 
+      contended = true;
       const elapsed = Date.now() - startTime;
       if (elapsed >= waitTimeoutMs) {
+        this.metrics.recordLock(false, contended);
         return null;
       }
 

@@ -17,7 +17,9 @@ export class MetricsCollector {
   private cacheMisses = 0;
   private locksAcquired = 0;
   private locksContended = 0;
-  private readonly latencySamples: number[] = [];
+  private readonly latencySamples = new Float64Array(MAX_LATENCY_SAMPLES);
+  private latencyCount = 0;
+  private latencyCursor = 0;
   private readonly hooks = new Set<MetricHook>();
 
   recordRead(durationMs: number, success = true, key?: string): void {
@@ -94,28 +96,31 @@ export class MetricsCollector {
     this.cacheMisses = 0;
     this.locksAcquired = 0;
     this.locksContended = 0;
-    this.latencySamples.length = 0;
+    this.latencyCount = 0;
+    this.latencyCursor = 0;
   }
 
   private addSample(durationMs: number): void {
-    if (durationMs < 0) return;
-    if (this.latencySamples.length >= MAX_LATENCY_SAMPLES) {
-      this.latencySamples.shift();
+    if (!Number.isFinite(durationMs) || durationMs < 0) return;
+    this.latencySamples[this.latencyCursor] = durationMs;
+    this.latencyCursor = (this.latencyCursor + 1) % MAX_LATENCY_SAMPLES;
+    if (this.latencyCount < MAX_LATENCY_SAMPLES) {
+      this.latencyCount++;
     }
-    this.latencySamples.push(durationMs);
   }
 
   private calculateLatency(): LatencyPercentiles {
-    if (this.latencySamples.length === 0) {
+    if (this.latencyCount === 0) {
       return { avgMs: 0, p95Ms: 0, p99Ms: 0, maxMs: 0 };
     }
 
-    const sorted = [...this.latencySamples].sort((a, b) => a - b);
+    const active = Array.from(this.latencySamples.subarray(0, this.latencyCount));
+    const sorted = active.sort((a, b) => a - b);
     const sum = sorted.reduce((acc, v) => acc + v, 0);
     const avgMs = Number((sum / sorted.length).toFixed(3));
 
-    const p95Index = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
-    const p99Index = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99));
+    const p95Index = Math.max(0, Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1));
+    const p99Index = Math.max(0, Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.99) - 1));
 
     const p95Ms = Number((sorted[p95Index] ?? 0).toFixed(3));
     const p99Ms = Number((sorted[p99Index] ?? 0).toFixed(3));

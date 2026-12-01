@@ -37,8 +37,21 @@ import type {
   KeyDefinition,
   TableIndexDefinition,
   MultiKeyIndexDefinition,
-  NormalizedSchema,
 } from "../../core/table-schema.js";
+import {
+  SQLITE_IDENTIFIER,
+  closeStatement,
+  configureSqliteDatabase,
+  quoteSqliteIdent as quoteIdent,
+  runSqliteTransaction as runTransaction,
+} from "./sqlite-utils.js";
+import {
+  escapeSqlLike as escapeLike,
+  formatSqlDefault,
+  safeIndexName,
+  schemaTableName,
+  validateQueryColumns,
+} from "../shared/schema-helpers.js";
 
 
 import type { SchemaTableDriver } from "../types.js";
@@ -88,53 +101,6 @@ export class SqliteDriverFactory implements DriverFactory {
   }
 }
 
-let savepointId = 0;
-
-function runTransaction<T>(
-  database: DatabaseSync,
-  action: () => T,
-  mode: "IMMEDIATE" | "DEFERRED" | "EXCLUSIVE" = "IMMEDIATE",
-): T {
-  if (database.isTransaction) {
-    const sp = `kvdb_sp_${++savepointId}`;
-    database.exec(`SAVEPOINT ${sp}`);
-    try {
-      const result = action();
-      database.exec(`RELEASE ${sp}`);
-      return result;
-    } catch (err) {
-      try {
-        database.exec(`ROLLBACK TO ${sp}`);
-      } catch {
-        // Ignore rollback failure if transaction was auto-aborted
-      }
-      throw err;
-    }
-  }
-
-  database.exec(`BEGIN ${mode}`);
-  try {
-    const result = action();
-    database.exec("COMMIT");
-    return result;
-  } catch (err) {
-    try {
-      database.exec("ROLLBACK");
-    } catch {
-      // Ignore rollback failure if connection was closed or in invalid state
-    }
-    throw err;
-  }
-}
-
-function closeStatement(stmt: unknown): void {
-  try {
-    (stmt as { close?: () => void })?.close?.();
-  } catch {
-    // Ignore close errors
-  }
-}
-
 function getCachedStatement(
   cache: Map<string, StatementSync>,
   database: DatabaseSync,
@@ -162,8 +128,6 @@ function clearStatementCache(cache: Map<string, StatementSync>): void {
   cache.clear();
 }
 
-const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 class SqliteDriver implements Driver {
   readonly provider = PROVIDER;
   readonly capabilities = CAPABILITIES;
@@ -183,20 +147,12 @@ class SqliteDriver implements Driver {
     file: string,
     private readonly table: string,
   ) {
-    if (!IDENTIFIER.test(table)) {
+    if (!SQLITE_IDENTIFIER.test(table)) {
       throw new KvdbConfigError(`Invalid SQLite table name: ${JSON.stringify(table)}`);
     }
     this.dialect = new SqliteDialect("value");
 
-    this.database.exec("PRAGMA case_sensitive_like = ON;");
-    this.database.exec("PRAGMA busy_timeout = 5000;");
-    if (file !== ":memory:") {
-      this.database.exec("PRAGMA journal_mode = WAL;");
-      this.database.exec("PRAGMA synchronous = NORMAL;");
-      this.database.exec("PRAGMA mmap_size = 268435456;");
-      this.database.exec("PRAGMA cache_size = -64000;");
-    }
-    this.database.exec("PRAGMA temp_store = MEMORY;");
+    configureSqliteDatabase(this.database, file);
 
     this.database.exec(`
       CREATE TABLE IF NOT EXISTS ${quoteIdent(table)} (
@@ -307,12 +263,16 @@ class SqliteDriver implements Driver {
     const statement = this.database.prepare(
       `SELECT "key", "value", "expires_at" FROM ${quoteIdent(this.table)} WHERE ${where}`,
     );
-    for (const row of statement.iterate(...params) as Iterable<{
-      key: string;
-      value: string;
-      expires_at: number | null;
-    }>) {
-      yield [row.key, { value: row.value, expiresAt: row.expires_at ?? undefined }];
+    try {
+      for (const row of statement.iterate(...params) as Iterable<{
+        key: string;
+        value: string;
+        expires_at: number | null;
+      }>) {
+        yield [row.key, { value: row.value, expiresAt: row.expires_at ?? undefined }];
+      }
+    } finally {
+      closeStatement(statement);
     }
   }
 
@@ -328,7 +288,11 @@ class SqliteDriver implements Driver {
     return Number(this.statements.deleteByPrefix.run(`${escapeLike(prefix)}%`).changes);
   }
 
-  find(where: QueryNode, options: FindOptions = {}, keyPrefix?: string): KVEntry[] {
+  private buildFindSql(
+    where: QueryNode,
+    options: FindOptions = {},
+    keyPrefix?: string,
+  ): { sql: string; params: unknown[] } {
     const compiled = compileWhere(where, this.dialect);
     const clauses = [`("expires_at" IS NULL OR "expires_at" > ?)`, `(${compiled.sql})`];
     const params: unknown[] = [Date.now(), ...compiled.params];
@@ -349,7 +313,11 @@ class SqliteDriver implements Driver {
       sql += options.limit === undefined ? ` LIMIT -1 OFFSET ?` : ` OFFSET ?`;
       params.push(options.offset);
     }
+    return { sql, params };
+  }
 
+  find(where: QueryNode, options: FindOptions = {}, keyPrefix?: string): KVEntry[] {
+    const { sql, params } = this.buildFindSql(where, options, keyPrefix);
     const stmt = getCachedStatement(this.queryStatements, this.database, sql);
     const rows = stmt.all(...(params as any[])) as { key: string; value: string }[];
     return rows.map((row) => ({ key: row.key, value: row.value }));
@@ -360,30 +328,14 @@ class SqliteDriver implements Driver {
     options: FindOptions = {},
     keyPrefix?: string,
   ): AsyncIterable<KVEntry> {
-    const compiled = compileWhere(where, this.dialect);
-    const clauses = [`("expires_at" IS NULL OR "expires_at" > ?)`, `(${compiled.sql})`];
-    const params: unknown[] = [Date.now(), ...compiled.params];
-    if (keyPrefix) {
-      clauses.push(`"key" LIKE ? ESCAPE '\\'`);
-      params.push(`${escapeLike(keyPrefix)}%`);
-    }
-
-    let sql = `SELECT "key", "value" FROM ${quoteIdent(this.table)} WHERE ${clauses.join(" AND ")}`;
-    if (options.sort && options.sort.length > 0) {
-      sql += ` ORDER BY ${compileOrderBy(options.sort, this.dialect)}`;
-    }
-    if (options.limit !== undefined) {
-      sql += ` LIMIT ?`;
-      params.push(options.limit);
-    }
-    if (options.offset !== undefined) {
-      sql += options.limit === undefined ? ` LIMIT -1 OFFSET ?` : ` OFFSET ?`;
-      params.push(options.offset);
-    }
-
-    const stmt = getCachedStatement(this.queryStatements, this.database, sql);
-    for (const row of stmt.iterate(...(params as any[])) as Iterable<{ key: string; value: string }>) {
-      yield { key: row.key, value: row.value };
+    const { sql, params } = this.buildFindSql(where, options, keyPrefix);
+    const stmt = this.database.prepare(sql);
+    try {
+      for (const row of stmt.iterate(...(params as any[])) as Iterable<{ key: string; value: string }>) {
+        yield { key: row.key, value: row.value };
+      }
+    } finally {
+      closeStatement(stmt);
     }
   }
 
@@ -407,7 +359,7 @@ class SqliteDriver implements Driver {
     const path = parsePath(jsonPath);
     const expression = this.dialect.scalarAt(path);
     const safe = jsonPath.replace(/[^A-Za-z0-9]/g, "_");
-    const indexName = `${this.table}_json_${safe}`;
+    const indexName = safeIndexName(`${this.table}_json_${safe}`);
     this.database.exec(
       `CREATE INDEX IF NOT EXISTS ${quoteIdent(indexName)} ON ${quoteIdent(this.table)} (${expression})`,
     );
@@ -741,7 +693,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     if (keyName === pk) {
       return this.getRecord(keyValue as string | number);
     }
-    const def = this.secondaryKeys[keyName];
+    const def = Object.hasOwn(this.secondaryKeys, keyName) ? this.secondaryKeys[keyName] : undefined;
     if (!def) {
       throw new KvdbConfigError(`Unknown key: ${keyName}`);
     }
@@ -847,10 +799,10 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     this.database.exec(`DELETE FROM ${quoteIdent(this.table)}`);
   }
 
-  find(
+  private buildFindSql(
     where: QueryNode,
     options: FindOptions = {},
-  ): Array<{ key: string | number; value: string; columns: Record<string, unknown> }> {
+  ): { sql: string; params: unknown[] } {
     validateQueryColumns(where, this.schema);
     const dialect = new SqliteDialect("value");
     const compiled = compileWhere(where, dialect);
@@ -867,28 +819,47 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       sql += options.limit === undefined ? " LIMIT -1 OFFSET ?" : " OFFSET ?";
       params.push(options.offset);
     }
+    return { sql, params };
+  }
 
+  private mapSchemaRow(row: Record<string, unknown>): {
+    key: string | number;
+    value: string;
+    columns: Record<string, unknown>;
+    expiresAt?: number;
+  } {
+    const pk = this.pkName;
+    const columns: Record<string, unknown> = {};
+    for (const [name, definition] of Object.entries(this.secondaryKeys)) {
+      const raw = row[name];
+      columns[name] =
+        raw === null
+          ? null
+          : definition.type === "json" && typeof raw === "string"
+          ? JSON.parse(raw)
+          : definition.type === "boolean"
+          ? Boolean(raw)
+          : raw;
+    }
+    const expiry = row.expires_at as number | null | undefined;
+    return {
+      key: row[pk] as string | number,
+      value: row.value as string,
+      columns,
+      expiresAt: expiry ?? undefined,
+    };
+  }
+
+  find(
+    where: QueryNode,
+    options: FindOptions = {},
+  ): Array<{ key: string | number; value: string; columns: Record<string, unknown> }> {
+    const { sql, params } = this.buildFindSql(where, options);
     const stmt = getCachedStatement(this.queryStatements, this.database, sql);
     const rows = stmt.all(...(params as any[])) as Record<string, unknown>[];
-    const pk = this.pkName;
     return rows.map((row) => {
-      const columns: Record<string, unknown> = {};
-      for (const [name, definition] of Object.entries(this.secondaryKeys)) {
-        const raw = row[name];
-        columns[name] =
-          raw === null
-            ? null
-            : definition.type === "json" && typeof raw === "string"
-            ? JSON.parse(raw)
-            : definition.type === "boolean"
-            ? Boolean(raw)
-            : raw;
-      }
-      return {
-        key: row[pk] as string | number,
-        value: row.value as string,
-        columns,
-      };
+      const mapped = this.mapSchemaRow(row);
+      return { key: mapped.key, value: mapped.value, columns: mapped.columns };
     });
   }
 
@@ -896,43 +867,15 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     where: QueryNode,
     options: FindOptions = {},
   ): AsyncIterable<{ key: string | number; value: string; columns: Record<string, unknown> }> {
-    validateQueryColumns(where, this.schema);
-    const dialect = new SqliteDialect("value");
-    const compiled = compileWhere(where, dialect);
-    const params: unknown[] = [Date.now(), ...compiled.params];
-    let sql = `SELECT * FROM ${quoteIdent(
-      this.table,
-    )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) AND (${compiled.sql})`;
-    if (options.sort?.length) sql += ` ORDER BY ${compileOrderBy(options.sort, dialect)}`;
-    if (options.limit !== undefined) {
-      sql += " LIMIT ?";
-      params.push(options.limit);
-    }
-    if (options.offset !== undefined) {
-      sql += options.limit === undefined ? " LIMIT -1 OFFSET ?" : " OFFSET ?";
-      params.push(options.offset);
-    }
-
-    const stmt = getCachedStatement(this.queryStatements, this.database, sql);
-    const pk = this.pkName;
-    for (const row of stmt.iterate(...(params as any[])) as Iterable<Record<string, unknown>>) {
-      const columns: Record<string, unknown> = {};
-      for (const [name, definition] of Object.entries(this.secondaryKeys)) {
-        const raw = row[name];
-        columns[name] =
-          raw === null
-            ? null
-            : definition.type === "json" && typeof raw === "string"
-            ? JSON.parse(raw)
-            : definition.type === "boolean"
-            ? Boolean(raw)
-            : raw;
+    const { sql, params } = this.buildFindSql(where, options);
+    const stmt = this.database.prepare(sql);
+    try {
+      for (const row of stmt.iterate(...(params as any[])) as Iterable<Record<string, unknown>>) {
+        const mapped = this.mapSchemaRow(row);
+        yield { key: mapped.key, value: mapped.value, columns: mapped.columns };
       }
-      yield {
-        key: row[pk] as string | number,
-        value: row.value as string,
-        columns,
-      };
+    } finally {
+      closeStatement(stmt);
     }
   }
 
@@ -974,7 +917,20 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     this.database
       .prepare("UPDATE kvdb_schema_registry SET schema_json = ? WHERE logical_name = ?")
       .run(JSON.stringify(this.schema), this.logicalName);
+    this.closeOwnStatements();
     this.buildStatements();
+  }
+
+  private closeOwnStatements(): void {
+    if (this.statements?.getBy) {
+      for (const stmt of this.statements.getBy.values()) {
+        closeStatement(stmt);
+      }
+      this.statements.getBy.clear();
+    }
+    closeStatement(this.statements?.get);
+    closeStatement(this.statements?.delete);
+    closeStatement(this.statements?.upsert);
   }
 
   addIndex(definition: TableIndexDefinition | MultiKeyIndexDefinition): void {
@@ -998,51 +954,9 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
 
 }
 
-function validateQueryColumns(node: QueryNode, schema: TableSchema): void {
-  const norm = normalizeTableSchema(schema);
-  validateQueryColumnsInner(node, norm);
+function sqliteType(type: string): string {
+  return type === "number" ? "REAL" : type === "integer" || type === "boolean" ? "INTEGER" : "TEXT";
 }
-
-function validateQueryColumnsInner(node: QueryNode, schema: NormalizedSchema): void {
-  if (node.kind === "cmp" || node.kind === "exists" || node.kind === "elemMatch") {
-    if (node.path.sourceKind === "column") {
-      const col = node.path.source;
-      if (col !== schema.primaryKey.name && !(col in schema.keys)) {
-        throw new KvdbConfigError(`Unknown schema column: ${col}`);
-      }
-    }
-    if (node.kind === "elemMatch") validateQueryColumnsInner(node.child, schema);
-    return;
-  }
-  if (node.kind === "and" || node.kind === "or" || node.kind === "nor") {
-    for (const child of node.children) validateQueryColumnsInner(child, schema);
-  }
-  if (node.kind === "not") validateQueryColumnsInner(node.child, schema);
-}
-
-
-function schemaTableName(name: string): string {
-  const safe = name.replace(/[^A-Za-z0-9_]/g, "_");
-  return `kvdb_schema_${safe}_${simpleHash(name)}`;
-}
-function simpleHash(value: string): string { let hash = 0; for (const char of value) hash = (hash * 31 + char.charCodeAt(0)) >>> 0; return hash.toString(36); }
-function sqliteType(type: string): string { return type === "number" ? "REAL" : type === "integer" || type === "boolean" ? "INTEGER" : "TEXT"; }
 function sqlDefault(value: unknown): string {
-  if (typeof value === "string") return `'${value.replace(/'/g, "''")}'`;
-  if (typeof value === "boolean") return value ? "1" : "0";
-  if (value === null) return "NULL";
-  if (typeof value === "object") return `'${JSON.stringify(value).replace(/'/g, "''")}'`;
-  return String(value);
-}
-
-/** Escape LIKE wildcards so a user prefix is matched literally (ESCAPE '\'). */
-function escapeLike(prefix: string): string {
-  return prefix.replace(/[\\%_]/g, (char) => `\\${char}`);
-}
-
-function quoteIdent(value: string): string {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) {
-    throw new KvdbConfigError(`Invalid SQL identifier: ${JSON.stringify(value)}`);
-  }
-  return `"${value}"`;
+  return formatSqlDefault(value);
 }

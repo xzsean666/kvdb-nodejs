@@ -20,6 +20,19 @@ import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 
 const MAX_UPDATE_ATTEMPTS = 50;
 
+const GET_WITH_PTTL_LUA = `
+local val = redis.call('GET', KEYS[1])
+if val == false then
+  return { false, -2 }
+end
+local pttl = redis.call('PTTL', KEYS[1])
+return { val, pttl }
+`;
+
+function escapeRedisGlob(value: string): string {
+  return value.replace(/[\\*?\[\]]/g, "\\$&");
+}
+
 const CAS_UPDATE_LUA = `
 local current = redis.call('GET', KEYS[1])
 local expected = ARGV[1]
@@ -146,21 +159,24 @@ export class RedisDriver implements Driver {
 
   async get(key: string): Promise<RawEntry | undefined> {
     const p = this.fullKey(key);
-    const [raw, pttl] = await Promise.all([this.client.get(p), this.client.pttl(p)]);
-    if (raw === null) return undefined;
+    const [raw, pttl] = (await this.client.eval(GET_WITH_PTTL_LUA, 1, p)) as [string | null | false, number];
+    if (raw === null || raw === false) return undefined;
+    const ttlNum = Number(pttl);
     return {
       value: raw,
-      expiresAt: pttl > 0 ? Date.now() + pttl : undefined,
+      expiresAt: ttlNum > 0 ? Date.now() + ttlNum : undefined,
     };
   }
 
   async set(key: string, value: string, ttlMs?: number): Promise<void> {
     const p = this.fullKey(key);
-    if (typeof ttlMs === "number" && !Number.isNaN(ttlMs)) {
-      if (ttlMs <= 0) {
+    if (typeof ttlMs === "number") {
+      if (Number.isNaN(ttlMs) || ttlMs <= 0) {
         await this.client.del(p);
+      } else if (Number.isFinite(ttlMs)) {
+        await this.client.set(p, value, "PX", Math.max(1, Math.floor(ttlMs)));
       } else {
-        await this.client.set(p, value, "PX", Math.floor(ttlMs));
+        await this.client.set(p, value);
       }
     } else {
       await this.client.set(p, value);
@@ -187,38 +203,66 @@ export class RedisDriver implements Driver {
     }
   }
 
+  private async readKeysWithTtl(physicalKeys: string[]): Promise<(RawEntry | undefined)[]> {
+    if (physicalKeys.length === 0) return [];
+    const CHUNK_SIZE = 500;
+    const out: (RawEntry | undefined)[] = [];
+    const now = Date.now();
+    for (let i = 0; i < physicalKeys.length; i += CHUNK_SIZE) {
+      const chunk = physicalKeys.slice(i, i + CHUNK_SIZE);
+      const values = await this.client.mget(chunk);
+      const pttlPipe = this.client.pipeline();
+      for (const k of chunk) {
+        pttlPipe.pttl(k);
+      }
+      const pttlResults = await pttlPipe.exec();
+      for (let j = 0; j < chunk.length; j++) {
+        const val = values[j];
+        if (val === null || val === undefined) {
+          out.push(undefined);
+          continue;
+        }
+        const pttlEntry = pttlResults?.[j];
+        const pttl = pttlEntry && !pttlEntry[0] ? Number(pttlEntry[1]) : -1;
+        out.push({
+          value: val,
+          expiresAt: pttl > 0 ? now + pttl : undefined,
+        });
+      }
+    }
+    return out;
+  }
+
   async getMany(keys: string[]): Promise<(RawEntry | undefined)[]> {
     if (keys.length === 0) return [];
-    const fullKeys = keys.map((k) => this.fullKey(k));
-    const CHUNK_SIZE = 500;
-    const values: (string | null)[] = [];
-    for (let i = 0; i < fullKeys.length; i += CHUNK_SIZE) {
-      const chunk = fullKeys.slice(i, i + CHUNK_SIZE);
-      const batchValues = await this.client.mget(chunk);
-      values.push(...batchValues);
-    }
-    return values.map((val: string | null) => (val !== null ? { value: val } : undefined));
+    return this.readKeysWithTtl(keys.map((k) => this.fullKey(k)));
   }
 
   async setMany(entries: KVEntry[]): Promise<void> {
     if (entries.length === 0) return;
-    const pipeline = this.client.pipeline();
-    for (const entry of entries) {
-      const p = this.fullKey(entry.key);
-      if (typeof entry.ttlMs === "number" && !Number.isNaN(entry.ttlMs)) {
-        if (entry.ttlMs <= 0) {
-          pipeline.del(p);
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
+      const chunk = entries.slice(i, i + CHUNK_SIZE);
+      const pipeline = this.client.pipeline();
+      for (const entry of chunk) {
+        const p = this.fullKey(entry.key);
+        if (typeof entry.ttlMs === "number") {
+          if (Number.isNaN(entry.ttlMs) || entry.ttlMs <= 0) {
+            pipeline.del(p);
+          } else if (Number.isFinite(entry.ttlMs)) {
+            pipeline.set(p, entry.value, "PX", Math.max(1, Math.floor(entry.ttlMs)));
+          } else {
+            pipeline.set(p, entry.value);
+          }
         } else {
-          pipeline.set(p, entry.value, "PX", Math.floor(entry.ttlMs));
+          pipeline.set(p, entry.value);
         }
-      } else {
-        pipeline.set(p, entry.value);
       }
-    }
-    const results = await pipeline.exec();
-    if (results) {
-      for (const [err] of results) {
-        if (err) throw err;
+      const results = await pipeline.exec();
+      if (results) {
+        for (const [err] of results) {
+          if (err) throw err;
+        }
       }
     }
   }
@@ -235,36 +279,40 @@ export class RedisDriver implements Driver {
     return deleted;
   }
 
-  async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
-    const pattern = prefix !== undefined ? `${this.fullKey(prefix)}*` : `${this.prefix}*`;
+  private async *scanKeyBatches(pattern: string): AsyncGenerator<string[]> {
     let cursor = "0";
     do {
       const [nextCursor, batch] = await this.client.scan(cursor, "MATCH", pattern, "COUNT", 250);
       cursor = nextCursor;
       if (batch.length > 0) {
-        const values = await this.client.mget(batch);
-        for (let i = 0; i < batch.length; i++) {
-          const k = batch[i];
-          const v = values[i];
-          if (k !== undefined && v !== null && v !== undefined) {
-            yield [this.stripKey(k), { value: v }];
-          }
-        }
+        yield batch;
       }
     } while (cursor !== "0");
   }
 
+  async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
+    const pattern = prefix !== undefined
+      ? `${escapeRedisGlob(this.fullKey(prefix))}*`
+      : `${escapeRedisGlob(this.prefix)}*`;
+    for await (const batch of this.scanKeyBatches(pattern)) {
+      const entries = await this.readKeysWithTtl(batch);
+      for (let i = 0; i < batch.length; i++) {
+        const k = batch[i];
+        const entry = entries[i];
+        if (k !== undefined && entry !== undefined) {
+          yield [this.stripKey(k), entry];
+        }
+      }
+    }
+  }
+
   async getByPrefix(prefix: string): Promise<KVEntry[]> {
-    const pattern = `${this.fullKey(prefix)}*`;
-    const keys = await this.scanKeys(pattern);
-    if (keys.length === 0) return [];
-    const CHUNK_SIZE = 500;
+    const pattern = `${escapeRedisGlob(this.fullKey(prefix))}*`;
     const result: KVEntry[] = [];
-    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-      const chunk = keys.slice(i, i + CHUNK_SIZE);
-      const values = await this.client.mget(chunk);
-      for (let j = 0; j < chunk.length; j++) {
-        const k = chunk[j];
+    for await (const batch of this.scanKeyBatches(pattern)) {
+      const values = await this.client.mget(batch);
+      for (let j = 0; j < batch.length; j++) {
+        const k = batch[j];
         const v = values[j];
         if (k !== undefined && v !== null && v !== undefined) {
           result.push({
@@ -278,16 +326,81 @@ export class RedisDriver implements Driver {
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
-    const pattern = `${this.fullKey(prefix)}*`;
-    const keys = await this.scanKeys(pattern);
-    if (keys.length === 0) return 0;
-    const CHUNK_SIZE = 500;
+    const pattern = `${escapeRedisGlob(this.fullKey(prefix))}*`;
     let deleted = 0;
-    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-      const chunk = keys.slice(i, i + CHUNK_SIZE);
-      deleted += await this.client.del(...chunk);
+    for await (const batch of this.scanKeyBatches(pattern)) {
+      deleted += await this.client.del(...batch);
     }
     return deleted;
+  }
+
+  async *findCursor(
+    where: QueryNode,
+    options: FindOptions = {},
+    keyPrefix?: string,
+  ): AsyncGenerator<KVEntry> {
+    const pattern = keyPrefix
+      ? `${escapeRedisGlob(this.fullKey(keyPrefix))}*`
+      : `${escapeRedisGlob(this.prefix)}*`;
+
+    // When sort is absent, stream directly per SCAN batch and stop as soon as limit is reached
+    if (!options.sort || options.sort.length === 0) {
+      let skipped = 0;
+      let yielded = 0;
+      const offset = options.offset ?? 0;
+      const limit = options.limit ?? Infinity;
+
+      for await (const batch of this.scanKeyBatches(pattern)) {
+        const values = await this.client.mget(batch);
+        for (let j = 0; j < batch.length; j++) {
+          const k = batch[j];
+          const v = values[j];
+          if (k === undefined || v === null || v === undefined) continue;
+          try {
+            const doc = deserialize(v);
+            if (!evaluateQuery(where, doc)) continue;
+            if (skipped < offset) {
+              skipped++;
+              continue;
+            }
+            yield { key: this.stripKey(k), value: v };
+            yielded++;
+            if (yielded >= limit) return;
+          } catch {
+            // Skip non-JSON values
+          }
+        }
+      }
+      return;
+    }
+
+    const candidates: Array<{ key: string; value: string; doc: unknown }> = [];
+    for await (const batch of this.scanKeyBatches(pattern)) {
+      const values = await this.client.mget(batch);
+      for (let j = 0; j < batch.length; j++) {
+        const k = batch[j];
+        const v = values[j];
+        if (k === undefined || v === null || v === undefined) continue;
+        try {
+          const doc = deserialize(v);
+          if (evaluateQuery(where, doc)) {
+            candidates.push({ key: this.stripKey(k), value: v, doc });
+          }
+        } catch {
+          // Skip non-JSON values
+        }
+      }
+    }
+
+    const sorted = sortDocuments(
+      candidates.map((item) => ({ key: item.key, raw: item.value, value: item.doc })),
+      options.sort,
+    );
+    const start = options.offset ?? 0;
+    const end = options.limit !== undefined ? start + options.limit : sorted.length;
+    for (const item of sorted.slice(start, end)) {
+      yield { key: item.key, value: item.raw };
+    }
   }
 
   async find(
@@ -295,60 +408,31 @@ export class RedisDriver implements Driver {
     options: FindOptions = {},
     keyPrefix?: string,
   ): Promise<KVEntry[]> {
-    const pattern = keyPrefix ? `${this.fullKey(keyPrefix)}*` : `${this.prefix}*`;
-    const keys = await this.scanKeys(pattern);
-    if (keys.length === 0) return [];
-    const CHUNK_SIZE = 500;
-    const candidates: Array<{ key: string; value: string; doc: unknown }> = [];
-    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-      const chunk = keys.slice(i, i + CHUNK_SIZE);
-      const values = await this.client.mget(chunk);
-      for (let j = 0; j < chunk.length; j++) {
-        const k = chunk[j];
-        const v = values[j];
-        if (k !== undefined && v !== null && v !== undefined) {
-          try {
-            const doc = deserialize(v);
-            candidates.push({
-              key: this.stripKey(k),
-              value: v,
-              doc,
-            });
-          } catch {
-            // If non-JSON value, skip
-          }
-        }
-      }
+    const out: KVEntry[] = [];
+    for await (const entry of this.findCursor(where, options, keyPrefix)) {
+      out.push(entry);
     }
-
-    const filtered = candidates.filter((item) => evaluateQuery(where, item.doc));
-    const sorted = sortDocuments(
-      filtered.map((item) => ({ ...item, value: item.doc })),
-      options.sort,
-    );
-
-    let result = sorted;
-    if (options.offset !== undefined) {
-      result = result.slice(options.offset);
-    }
-    if (options.limit !== undefined) {
-      result = result.slice(0, options.limit);
-    }
-
-    const valueMap = new Map<string, string>();
-    for (const item of filtered) {
-      valueMap.set(item.key, item.value);
-    }
-
-    return result.map((item) => ({
-      key: item.key,
-      value: valueMap.get(item.key)!,
-    }));
+    return out;
   }
 
   async count(where: QueryNode, keyPrefix?: string): Promise<number> {
-    const results = await this.find(where, {}, keyPrefix);
-    return results.length;
+    const pattern = keyPrefix
+      ? `${escapeRedisGlob(this.fullKey(keyPrefix))}*`
+      : `${escapeRedisGlob(this.prefix)}*`;
+    let total = 0;
+    for await (const batch of this.scanKeyBatches(pattern)) {
+      const values = await this.client.mget(batch);
+      for (let j = 0; j < batch.length; j++) {
+        const v = values[j];
+        if (v === null || v === undefined) continue;
+        try {
+          if (evaluateQuery(where, deserialize(v))) total++;
+        } catch {
+          // Skip non-JSON
+        }
+      }
+    }
+    return total;
   }
 
   async update(key: string, mutate: UpdateMutator): Promise<void> {
@@ -356,10 +440,10 @@ export class RedisDriver implements Driver {
     let expectedRaw: string | null = null;
     let expectedTtl: number = -1;
 
-    // Initial read
-    const [initVal, initPttl] = await Promise.all([this.client.get(p), this.client.pttl(p)]);
-    expectedRaw = initVal;
-    expectedTtl = initPttl;
+    // Initial atomic read of value + remaining TTL
+    const [initVal, initPttl] = (await this.client.eval(GET_WITH_PTTL_LUA, 1, p)) as [string | null | false, number];
+    expectedRaw = initVal === false ? null : initVal;
+    expectedTtl = Number(initPttl);
 
     for (let attempt = 0; attempt < MAX_UPDATE_ATTEMPTS; attempt++) {
       let current: RawEntry | undefined;
@@ -374,7 +458,14 @@ export class RedisDriver implements Driver {
       const next = mutate(current);
 
       const expectedArg = expectedRaw === null ? "__KVDB_NIL__" : expectedRaw;
-      const ttlArg = next.ttlMs !== undefined ? Math.max(0, Math.floor(next.ttlMs)) : -1;
+      let ttlArg = -1;
+      if (typeof next.ttlMs === "number") {
+        if (Number.isNaN(next.ttlMs) || next.ttlMs <= 0) {
+          ttlArg = 0;
+        } else if (Number.isFinite(next.ttlMs)) {
+          ttlArg = Math.max(1, Math.floor(next.ttlMs));
+        }
+      }
 
       const [success, actualVal, actualPttl] = (await this.client.eval(
         CAS_UPDATE_LUA,
@@ -418,17 +509,5 @@ export class RedisDriver implements Driver {
         this.client.disconnect();
       });
     }
-  }
-
-  private async scanKeys(pattern: string, maxLimit = 10_000): Promise<string[]> {
-    let cursor = "0";
-    const keys: string[] = [];
-    do {
-      const [nextCursor, batch] = await this.client.scan(cursor, "MATCH", pattern, "COUNT", 250);
-      cursor = nextCursor;
-      keys.push(...batch);
-      if (keys.length >= maxLimit) break;
-    } while (cursor !== "0");
-    return keys;
   }
 }

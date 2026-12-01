@@ -21,7 +21,7 @@ import { HookRuntime } from "../plugins/runtime.js";
 import type { Plugin } from "../plugins/types.js";
 import { AutoIndexManager } from "./auto-index.js";
 import type { JsonValue } from "../types/json.js";
-import { KvdbConfigError } from "./errors.js";
+import { KvdbConfigError, KvdbConnectionError } from "./errors.js";
 import type {
   TableSchema,
   MultiKeySchema,
@@ -95,8 +95,8 @@ export interface KVDBOptions {
 }
 
 export interface TableOptions<Columns extends Record<string, unknown> = Record<string, unknown>> {
-  /** Per-table cache; overrides the instance cache for this namespace. */
-  cache?: CacheOptions | Cache;
+  /** Per-table cache; overrides the instance cache for this namespace, or `false` to disable. */
+  cache?: CacheOptions | Cache | false;
   schema?: TableSchema<Columns> | MultiKeySchema<Columns> | TableSchema<any> | MultiKeySchema<any>;
   /** Per-table micro-batch write & coalescing configuration (overrides global). */
   autoBatch?: boolean | AutoBatchOptions;
@@ -131,11 +131,19 @@ export class KVDB {
   private driverPromise: Promise<Driver> | undefined;
   private cleanupTimer: ReturnType<typeof setInterval> | undefined;
   private exitHookRegistered = false;
+  private closed = false;
+  private closePromise: Promise<void> | undefined;
   private readonly boundShutdown = () => {
     void this.close();
   };
 
   constructor(options: KVDBOptions) {
+    if (
+      options.ttlCleanupIntervalMs !== undefined &&
+      (!Number.isFinite(options.ttlCleanupIntervalMs) || options.ttlCleanupIntervalMs <= 0)
+    ) {
+      throw new KvdbConfigError("ttlCleanupIntervalMs must be a positive finite number");
+    }
     this.factory = createDriverFactory(options);
     this.tablePrefix = options.tablePrefix ?? "";
     this.cache = options.cache ? toCache(options.cache) : undefined;
@@ -182,10 +190,15 @@ export class KVDB {
           throw new KvdbConfigError(`Schema conflict for table "${namespace}".`);
         }
       }
+      if (options.softDelete !== undefined && Boolean(options.softDelete) !== cached.softDeleteEnabled) {
+        throw new KvdbConfigError(
+          `Soft-delete configuration conflict for table "${namespace}" (already opened with softDelete=${cached.softDeleteEnabled}).`,
+        );
+      }
       return cached as Table<Value, Columns>;
     }
 
-    const cache = options.cache ? toCache(options.cache) : this.cache;
+    const cache = options.cache === false ? undefined : (options.cache ? toCache(options.cache) : this.cache);
     const autoBatch = resolveAutoBatchOptions(options.autoBatch, this.autoBatch);
     const effectiveSchemaName = this.tablePrefix ? `${this.tablePrefix}${namespace}` : namespace;
     const isInternal = Boolean(options.internal) || namespace.startsWith("_kvdb_") || namespace.startsWith("__kvdb_");
@@ -324,13 +337,20 @@ export class KVDB {
   /** Delete a physical schema table and its registry metadata. */
   async dropTable(name: string): Promise<boolean> {
     const table = this.tableCache.get(name);
+    const effectiveName = this.tablePrefix ? `${this.tablePrefix}${name}` : name;
     if (table) {
       await table.flush().catch(() => {});
+      if (table.cache && table.cache !== this.cache) {
+        await table.cache.close().catch(() => {});
+      }
       this.tableCache.delete(name);
+    }
+    if (this.cache) {
+      await this.cache.deleteByPrefix(`schema:${this.tablePrefix}${effectiveName}:`).catch(() => {});
+      await this.cache.deleteByPrefix(`_qc:${this.tablePrefix}${name}:`).catch(() => {});
     }
     const driver = await this.getDriver();
     if (driver.dropSchemaTable) {
-      const effectiveName = this.tablePrefix ? `${this.tablePrefix}${name}` : name;
       await driver.dropSchemaTable(effectiveName);
       return true;
     }
@@ -362,54 +382,61 @@ export class KVDB {
   }
 
   async close(): Promise<void> {
-    this.unregisterShutdownHooks();
-    if (this.cleanupTimer !== undefined) {
-      clearInterval(this.cleanupTimer);
-      this.cleanupTimer = undefined;
+    if (this.closePromise) {
+      return this.closePromise;
     }
-    // Stop all active queue workers
-    if (this.activeWorkers.size > 0) {
-      await Promise.allSettled(
-        Array.from(this.activeWorkers).map((w) => w.close()),
+    this.closePromise = (async () => {
+      this.unregisterShutdownHooks();
+      if (this.cleanupTimer !== undefined) {
+        clearInterval(this.cleanupTimer);
+        this.cleanupTimer = undefined;
+      }
+      // Stop all active queue workers
+      if (this.activeWorkers.size > 0) {
+        await Promise.allSettled(
+          Array.from(this.activeWorkers).map((w) => w.close()),
+        );
+        this.activeWorkers.clear();
+      }
+      this.queueCache.clear();
+
+      // Flush all active tables while the driver is still open
+      await Promise.all(
+        Array.from(this.tableCache.values()).map((t) => t.flush().catch(() => {})),
       );
-      this.activeWorkers.clear();
-    }
-    this.queueCache.clear();
+      this.closed = true;
 
-    // Flush all active tables before closing driver
-    await Promise.all(
-      Array.from(this.tableCache.values()).map((t) => t.flush().catch(() => {})),
-    );
-
-    // Close any table-level caches
-    for (const table of this.tableCache.values()) {
-      if (table.cache && table.cache !== this.cache) {
-        await table.cache.close().catch(() => {});
+      // Close any table-level caches
+      for (const table of this.tableCache.values()) {
+        if (table.cache && table.cache !== this.cache) {
+          await table.cache.close().catch(() => {});
+        }
       }
-    }
-    this.tableCache.clear();
+      this.tableCache.clear();
 
-    // Close instance-level shared cache
-    if (this.cache) {
-      await this.cache.close().catch(() => {});
-    }
-
-    // Close PubSub manager if active
-    if (this.pubsubManager) {
-      await this.pubsubManager.close().catch(() => {});
-      this.pubsubManager = undefined;
-    }
-
-    if (this.driverPromise !== undefined) {
-      const p = this.driverPromise;
-      this.driverPromise = undefined;
-      try {
-        const driver = await p;
-        await driver.close();
-      } catch {
-        // Driver connection may have rejected; ignore close on unestablished driver
+      // Close instance-level shared cache
+      if (this.cache) {
+        await this.cache.close().catch(() => {});
       }
-    }
+
+      // Close PubSub manager if active
+      if (this.pubsubManager) {
+        await this.pubsubManager.close().catch(() => {});
+        this.pubsubManager = undefined;
+      }
+
+      if (this.driverPromise !== undefined) {
+        const p = this.driverPromise;
+        this.driverPromise = undefined;
+        try {
+          const driver = await p;
+          await driver.close();
+        } catch {
+          // Driver connection may have rejected; ignore close on unestablished driver
+        }
+      }
+    })();
+    return this.closePromise;
   }
 
   /**
@@ -427,17 +454,25 @@ export class KVDB {
         latencyMs: Date.now() - start,
       };
     } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const safeMessage = rawMessage.replace(
+        /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s/]+@/g,
+        "$1***@",
+      );
       return {
         ok: false,
         provider: this.factory.provider,
         latencyMs: Date.now() - start,
-        error: err instanceof Error ? err.message : String(err),
+        error: safeMessage,
       };
     }
   }
 
   /** Lazily connect once; subsequent callers await the same connection. */
   private getDriver(): Promise<Driver> {
+    if (this.closed) {
+      return Promise.reject(new KvdbConnectionError("KVDB instance is closed"));
+    }
     if (this.driverPromise === undefined) {
       this.driverPromise = this.factory.connect().catch((err) => {
         this.driverPromise = undefined;

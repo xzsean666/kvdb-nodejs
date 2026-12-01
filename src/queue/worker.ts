@@ -30,6 +30,7 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
   private activeJobs = new Map<string, { job: Job<Payload, Result>; heartbeatTimer?: NodeJS.Timeout }>();
   private activePromises = new Set<Promise<void>>();
   private dispatchPromise?: Promise<void>;
+  private closePromise?: Promise<void>;
   private pollTimeout?: NodeJS.Timeout;
   private pollResolve?: () => void;
 
@@ -91,33 +92,42 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
    * Graceful shutdown: stop polling, clear timers, and await all active in-flight jobs.
    */
   async close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
     if (!this.isRunning) return;
     this.isRunning = false;
     this.isPaused = false;
 
-    // Wake up any sleeping poll loop
-    this.wakeUp();
+    this.closePromise = (async () => {
+      // Wake up any sleeping poll loop
+      this.wakeUp();
 
-    // Await dispatch loop to exit
-    if (this.dispatchPromise) {
-      await this.dispatchPromise.catch(() => {});
-      this.dispatchPromise = undefined;
-    }
-
-    // Await all in-flight jobs
-    if (this.activePromises.size > 0) {
-      await Promise.allSettled(Array.from(this.activePromises));
-    }
-
-    // Clean up any remaining heartbeat timers
-    for (const entry of this.activeJobs.values()) {
-      if (entry.heartbeatTimer) {
-        clearInterval(entry.heartbeatTimer);
+      // Await dispatch loop to exit
+      if (this.dispatchPromise) {
+        await this.dispatchPromise.catch(() => {});
+        this.dispatchPromise = undefined;
       }
-    }
-    this.activeJobs.clear();
 
-    this.emit("closed");
+      // Await all in-flight jobs
+      if (this.activePromises.size > 0) {
+        await Promise.allSettled(Array.from(this.activePromises));
+      }
+
+      // Clean up any remaining heartbeat timers
+      for (const entry of this.activeJobs.values()) {
+        if (entry.heartbeatTimer) {
+          clearInterval(entry.heartbeatTimer);
+        }
+      }
+      this.activeJobs.clear();
+
+      this.emit("closed");
+    })().finally(() => {
+      this.closePromise = undefined;
+    });
+
+    return this.closePromise;
   }
 
   private wakeUp(): void {
@@ -160,6 +170,7 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
       }
 
       let poppedAny = false;
+      let popErrored = false;
 
       // Fill available slots
       for (let i = 0; i < availableSlots; i++) {
@@ -169,6 +180,7 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
         try {
           job = await this.queue.pop({ visibilityTimeoutMs: this.visibilityTimeoutMs });
         } catch (err) {
+          popErrored = true;
           if (this.isRunning && this.listenerCount("error") > 0) {
             this.emit("error", err instanceof Error ? err : new Error(String(err)));
           }
@@ -180,11 +192,18 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
           break;
         }
 
+        if (!this.isRunning) {
+          if (job.lockToken) {
+            void this.queue.nack(job.id, job.lockToken, "Worker closed before processing").catch(() => {});
+          }
+          break;
+        }
+
         poppedAny = true;
         this.spawnJob(job);
       }
 
-      if (!poppedAny && this.activeJobs.size === 0) {
+      if (!poppedAny && !popErrored && this.activeJobs.size === 0) {
         this.emit("drained");
       }
 
@@ -196,17 +215,26 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
   }
 
   private spawnJob(job: Job<Payload, Result>): void {
+    const execKey = `${job.id}:${job.lockToken ?? ""}`;
     const jobEntry: { job: Job<Payload, Result>; heartbeatTimer?: NodeJS.Timeout } = { job };
 
     if (this.autoHeartbeat && job.lockToken) {
       const interval = Math.max(500, Math.floor(this.visibilityTimeoutMs / 2));
       jobEntry.heartbeatTimer = setInterval(() => {
-        void this.queue.heartbeat(job.id, job.lockToken!, this.visibilityTimeoutMs).catch(() => {});
+        void this.queue
+          .heartbeat(job.id, job.lockToken!, this.visibilityTimeoutMs)
+          .then((ok) => {
+            if (!ok && jobEntry.heartbeatTimer) {
+              clearInterval(jobEntry.heartbeatTimer);
+              jobEntry.heartbeatTimer = undefined;
+            }
+          })
+          .catch(() => {});
       }, interval);
       jobEntry.heartbeatTimer.unref?.();
     }
 
-    this.activeJobs.set(job.id, jobEntry);
+    this.activeJobs.set(execKey, jobEntry);
 
     let promise!: Promise<void>;
     promise = (async () => {
@@ -239,7 +267,7 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
         }
         this.emit("failed", job, errorObj);
       } finally {
-        this.activeJobs.delete(job.id);
+        this.activeJobs.delete(execKey);
         this.activePromises.delete(promise);
         // Wake up dispatch loop to immediately pull next job for the freed slot
         this.wakeUp();

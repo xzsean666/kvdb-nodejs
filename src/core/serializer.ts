@@ -85,6 +85,9 @@ function canonicalize(
   if (pathStack.length > MAX_SERIALIZE_DEPTH) {
     throw new KvdbSerializationError(`Maximum JSON depth of ${MAX_SERIALIZE_DEPTH} exceeded at ${formatPath(pathStack)}`);
   }
+  if (value === undefined) {
+    throw new KvdbSerializationError(`undefined is not JSON-serializable at ${formatPath(pathStack)}`);
+  }
   if (value === null) return "null";
 
   const valueType = typeof value;
@@ -134,7 +137,12 @@ function canonicalize(
     // Respect a custom toJSON (Date, etc.) before treating as a plain object.
     const maybeToJson = (object as { toJSON?: () => unknown }).toJSON;
     if (typeof maybeToJson === "function") {
-      return canonicalize(maybeToJson.call(object), seen, pathStack, canonical);
+      pathStack.push("toJSON()");
+      try {
+        return canonicalize(maybeToJson.call(object), seen, pathStack, canonical);
+      } finally {
+        pathStack.pop();
+      }
     }
 
     const keys = Object.keys(object as Record<string, unknown>);

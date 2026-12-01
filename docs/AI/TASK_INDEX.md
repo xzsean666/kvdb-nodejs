@@ -51,12 +51,17 @@
 | **TASK-039-MIGRATE-TO-NODE-SQLITE** | 彻底迁移至 Node.js 内置原生 node:sqlite 并移除 better-sqlite3 | M3+ | **DONE** | TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP | `src/drivers/sqlite/*`, `src/cache/*`, `package.json`, `test/*` |
 | **TASK-040-SECURITY-PERFORMANCE-AUDIT** | 全栈安全防原型污染与原生 Statement 生命周期审计加固 | M3+ | **DONE** | TASK-039-MIGRATE-TO-NODE-SQLITE | `src/drivers/sqlite/*`, `src/cache/*`, `src/query/*`, `test/*` |
 | **TASK-041-DEEP-PERFORMANCE-AND-STREAMING-OPTIMIZATIONS** | 引擎级性能极限调优、大数据流式游标与基准看板建设 | M3+ | **DONE** | TASK-040-SECURITY-PERFORMANCE-AUDIT | `src/drivers/*`, `src/core/*`, `bench/*`, `package.json`, `test/*` |
+| **TASK-042** | 安全漏洞与高并发原子性 P0 加固 | M4 | **DONE** | TASK-041 | `src/drivers/*`, `src/query/*`, `src/lock/*`, `src/idempotency/*`, `src/limiter/*`, `src/queue/*`, `src/decorators/*`, `src/core/*` |
+| **TASK-043** | 代码冗余消除与核心模块重构 | M4 | **DONE** | TASK-042 | `src/drivers/sqlite/*`, `src/drivers/shared/*`, `src/core/*` |
+| **TASK-044** | 核心语义一致性与可靠性修复 | M4 | **DONE** | TASK-043 | `src/core/*`, `src/cache/*`, `src/query/*`, `src/schedule/*`, `src/plugins/*`, `src/adapters/*` |
+| **TASK-045** | 最新数据库版本适配与全驱动真流式性能升级 | M4 | **DONE** | TASK-044 | `src/drivers/*`, `src/metrics/*`, `src/cache/stores/*` |
+| **TASK-046** | 低性价比功能精简加固与全驱动 Docker 真实合规验证 | M4 | **DONE** | TASK-045 | `src/pubsub/*`, `src/blob/*`, `src/core/auto-index.ts`, `test/compliance/*`, `docs/*` |
 
 ---
 
 ## 2. 状态流转总览
 
-- **已完成 (DONE)**: TASK-001 ~ TASK-041 全部任务 (共 41 项任务已全部交付)
+- **已完成 (DONE)**: TASK-001 ~ TASK-046 (共 46 项)
 - **进行中 (IN_PROGRESS)**: 0 项
 - **后续规划 (TODO)**: 0 项
 - **待审查/验证中 (REVIEW)**: 0 项

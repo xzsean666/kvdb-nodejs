@@ -97,16 +97,32 @@ function evaluateCompare(
       if (!exists) return target === null || target === undefined;
       return isEqual(actual, target);
     case "$ne":
-      if (!exists) return target !== undefined;
+      if (!exists) return target !== null && target !== undefined;
       return !isEqual(actual, target);
     case "$gt":
-      return exists && typeof actual === "number" && typeof target === "number" && actual > target;
+      return (
+        exists &&
+        ((typeof actual === "number" && typeof target === "number" && actual > target) ||
+          (typeof actual === "string" && typeof target === "string" && actual > target))
+      );
     case "$gte":
-      return exists && typeof actual === "number" && typeof target === "number" && actual >= target;
+      return (
+        exists &&
+        ((typeof actual === "number" && typeof target === "number" && actual >= target) ||
+          (typeof actual === "string" && typeof target === "string" && actual >= target))
+      );
     case "$lt":
-      return exists && typeof actual === "number" && typeof target === "number" && actual < target;
+      return (
+        exists &&
+        ((typeof actual === "number" && typeof target === "number" && actual < target) ||
+          (typeof actual === "string" && typeof target === "string" && actual < target))
+      );
     case "$lte":
-      return exists && typeof actual === "number" && typeof target === "number" && actual <= target;
+      return (
+        exists &&
+        ((typeof actual === "number" && typeof target === "number" && actual <= target) ||
+          (typeof actual === "string" && typeof target === "string" && actual <= target))
+      );
     case "$in":
       if (!Array.isArray(target)) return false;
       if (!exists) return target.includes(null) || target.includes(undefined as any);
@@ -150,7 +166,9 @@ function compareValues(a: unknown, b: unknown): number {
   if (a === undefined || a === null) return -1;
   if (b === undefined || b === null) return 1;
   if (typeof a === "number" && typeof b === "number") return a - b;
-  if (typeof a === "string" && typeof b === "string") return a.localeCompare(b);
+  if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
   if (typeof a === "boolean" && typeof b === "boolean") return a === b ? 0 : a ? 1 : -1;
-  return String(a).localeCompare(String(b));
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
 }

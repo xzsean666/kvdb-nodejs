@@ -100,14 +100,32 @@ function compileCompare(
       // $in [] matches nothing; $nin [] matches everything.
       return op === "$in" ? "1=0" : "1=1";
     }
-    const left = dialect.scalarAt(path, value[0]);
-    const placeholders = value.map((item) => bind(dialect, params, item)).join(", ");
-    return op === "$in" ? `${left} IN (${placeholders})` : `${left} NOT IN (${placeholders})`;
+    const hasNull = value.some((item) => item === null);
+    const nonNull = value.filter((item) => item !== null);
+    const hint = nonNull[0];
+    const left = dialect.scalarAt(path, hint);
+    if (nonNull.length === 0) {
+      // Only null in list
+      return op === "$in" ? `${left} IS NULL` : `${left} IS NOT NULL`;
+    }
+    const placeholders = nonNull.map((item) => bind(dialect, params, item)).join(", ");
+    if (op === "$in") {
+      return hasNull
+        ? `(${left} IS NULL OR ${left} IN (${placeholders}))`
+        : `${left} IN (${placeholders})`;
+    }
+    // Mongo $nin matches absent/null fields unless null itself is in the excluded list
+    return hasNull
+      ? `(${left} IS NOT NULL AND ${left} NOT IN (${placeholders}))`
+      : `(${left} IS NULL OR ${left} NOT IN (${placeholders}))`;
   }
 
   const left = dialect.scalarAt(path, value);
 
   if (op === "$ne") {
+    if (value === null) {
+      return `${left} IS NOT NULL`;
+    }
     // Mongo $ne also matches when the field is absent/null.
     return `(${left} IS NULL OR ${left} <> ${bind(dialect, params, value)})`;
   }

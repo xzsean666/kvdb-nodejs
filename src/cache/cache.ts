@@ -76,6 +76,8 @@ export class Cache {
   private readonly defaultTtlMs: number | undefined;
   private readonly refreshing = new Set<string>();
   private readonly inFlightMisses = new Map<string, Promise<unknown>>();
+  private readonly keyVersions = new Map<string, number>();
+  private globalVersion = 0;
 
   constructor(options: CacheOptions = {}) {
     const specs =
@@ -87,12 +89,27 @@ export class Cache {
     this.defaultTtlMs = options.defaultTtlMs;
   }
 
+  private bumpKeyVersion(key: string): void {
+    const next = (this.keyVersions.get(key) ?? 0) + 1;
+    if (this.keyVersions.size > 10_000) {
+      this.keyVersions.clear();
+      this.globalVersion++;
+    }
+    this.keyVersions.set(key, next);
+  }
+
+  private currentVersion(key: string): string {
+    return `${this.globalVersion}:${this.keyVersions.get(key) ?? 0}`;
+  }
+
   async get<V>(key: string): Promise<V | undefined> {
     const hit = await this.readRaw(key);
     return hit === undefined ? undefined : deserialize<V>(hit.value);
   }
 
   async set<V>(key: string, value: V, ttlOrOpts?: number | { ttlMs?: number }): Promise<void> {
+    this.bumpKeyVersion(key);
+    this.inFlightMisses.delete(key);
     if (value === undefined) {
       await this.delete(key);
       return;
@@ -104,11 +121,16 @@ export class Cache {
   }
 
   async delete(key: string): Promise<boolean> {
+    this.bumpKeyVersion(key);
+    this.inFlightMisses.delete(key);
     const results = await Promise.all(this.stores.map((store) => store.delete(key)));
     return results.some(Boolean);
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
+    this.globalVersion++;
+    this.keyVersions.clear();
+    this.inFlightMisses.clear();
     const results = await Promise.all(
       this.stores.map(async (store) => {
         if (store.deleteByPrefix) {
@@ -136,6 +158,9 @@ export class Cache {
   }
 
   async clear(): Promise<void> {
+    this.globalVersion++;
+    this.keyVersions.clear();
+    this.inFlightMisses.clear();
     await Promise.all(this.stores.map((store) => store.clear()));
   }
 
@@ -145,7 +170,9 @@ export class Cache {
       return inFlight as Promise<V>;
     }
 
-    const runner = (async () => {
+    const startVersion = this.currentVersion(key);
+    let runner!: Promise<V>;
+    runner = (async () => {
       try {
         const hit = await this.readRaw(key);
         if (hit !== undefined) {
@@ -158,10 +185,14 @@ export class Cache {
         }
 
         const value = await fn();
-        await this.set(key, value, options.ttlMs);
+        if (this.currentVersion(key) === startVersion) {
+          await this.set(key, value, options.ttlMs);
+        }
         return value;
       } finally {
-        this.inFlightMisses.delete(key);
+        if (this.inFlightMisses.get(key) === runner) {
+          this.inFlightMisses.delete(key);
+        }
       }
     })();
 
@@ -184,6 +215,7 @@ export class Cache {
   /** Populate tiers above the one that produced the hit, preserving remaining TTL. */
   private async backfill(key: string, entry: RawEntry, foundTier: number): Promise<void> {
     const remaining = remainingTtl(entry, Date.now());
+    if (Number.isNaN(remaining) || remaining <= 0) return;
     const ttlMs = remaining === Infinity ? undefined : Math.max(1, Math.floor(remaining));
     for (let tier = 0; tier < foundTier; tier++) {
       await this.stores[tier]!.set(key, entry.value, ttlMs);
@@ -197,10 +229,13 @@ export class Cache {
   ): void {
     if (this.refreshing.has(key)) return;
     this.refreshing.add(key);
+    const startVersion = this.currentVersion(key);
     void (async () => {
       try {
         const value = await fn();
-        await this.set(key, value, ttlMs);
+        if (this.currentVersion(key) === startVersion) {
+          await this.set(key, value, ttlMs);
+        }
       } catch {
         // Stale value was already returned to the caller; a failed background
         // refresh leaves the existing entry in place. Intentionally swallowed.

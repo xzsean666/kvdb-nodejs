@@ -25,27 +25,18 @@ export class PostgresDialect implements SqlDialect {
   }
 
   scalarAt(path: FieldPath, valueHint?: JsonValue): string {
-    if (path.sourceKind === "column") {
-      const col = quoteIdentifier(path.source);
-      if (path.segments.length === 0) return col;
-      const json = `'{${pathArray(path)}}'`;
-      const text = `((${col})::jsonb #>> ${json})`;
-      switch (typeof valueHint) {
-        case "number":
-          return this.typedCastColumn(col, json, text, "number", "numeric");
-        case "boolean":
-          return this.typedCastColumn(col, json, text, "boolean", "boolean");
-        default:
-          return text;
-      }
+    const sourceCol =
+      path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column;
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return sourceCol;
     }
     const json = `'{${pathArray(path)}}'`;
-    const text = `((${this.column})::jsonb #>> ${json})`;
+    const text = `((${sourceCol})::jsonb #>> ${json})`;
     switch (typeof valueHint) {
       case "number":
-        return this.typedCast(json, text, "number", "numeric");
+        return this.typedCast(sourceCol, json, text, "number", "numeric");
       case "boolean":
-        return this.typedCast(json, text, "boolean", "boolean");
+        return this.typedCast(sourceCol, json, text, "boolean", "boolean");
       default:
         return text;
     }
@@ -55,13 +46,14 @@ export class PostgresDialect implements SqlDialect {
    * `CASE WHEN jsonb_typeof(path) = '<jsonType>' THEN (text)::<sqlType> END` —
    * a NULL-on-mismatch cast that never throws on heterogeneous JSON.
    */
-  private typedCast(json: string, text: string, jsonType: string, sqlType: string): string {
-    const typeof_ = `jsonb_typeof((${this.column})::jsonb #> ${json})`;
-    return `(CASE WHEN ${typeof_} = '${jsonType}' THEN (${text})::${sqlType} END)`;
-  }
-
-  private typedCastColumn(col: string, json: string, text: string, jsonType: string, sqlType: string): string {
-    const typeof_ = `jsonb_typeof((${col})::jsonb #> ${json})`;
+  private typedCast(
+    sourceCol: string,
+    json: string,
+    text: string,
+    jsonType: string,
+    sqlType: string,
+  ): string {
+    const typeof_ = `jsonb_typeof((${sourceCol})::jsonb #> ${json})`;
     return `(CASE WHEN ${typeof_} = '${jsonType}' THEN (${text})::${sqlType} END)`;
   }
 

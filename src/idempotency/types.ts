@@ -32,4 +32,5 @@ export interface IdempotencyRecord<T = unknown> {
   result?: T;
   error?: string;
   createdAt: number;
+  claimToken?: string;
 }

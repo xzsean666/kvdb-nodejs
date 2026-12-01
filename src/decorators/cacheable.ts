@@ -42,13 +42,26 @@ export interface CacheableOptions {
   cacheKey?: string | CacheKeyBuilder;
 }
 
+const symbolIds = new WeakMap<symbol, number>();
+let nextSymbolId = 0;
+
+function formatMethodName(name: string | symbol): string {
+  if (typeof name === "string") return name;
+  let id = symbolIds.get(name);
+  if (id === undefined) {
+    id = ++nextSymbolId;
+    symbolIds.set(name, id);
+  }
+  return `${String(name)}#${id}`;
+}
+
 /** Cache the result of an (async) method, keyed by class+method+arguments. */
 export function Cacheable(options: CacheableOptions = {}) {
   return function <This, Args extends unknown[], Return>(
     target: (this: This, ...args: Args) => Return,
     context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
   ): (this: This, ...args: Args) => Promise<Awaited<Return>> {
-    const methodName = String(context.name);
+    const methodName = formatMethodName(context.name);
     return async function (this: This, ...args: Args): Promise<Awaited<Return>> {
       const cache = requireCache(options.cache);
       const key = resolveKey(options.cacheKey, this, methodName, args);
@@ -77,10 +90,10 @@ export function CacheClear(options: CacheClearOptions) {
     target: (this: This, ...args: Args) => Return,
     context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
   ): (this: This, ...args: Args) => Promise<Awaited<Return>> {
-    const methodName = String(context.name);
+    const methodName = formatMethodName(context.name);
     return async function (this: This, ...args: Args): Promise<Awaited<Return>> {
-      const result = (await target.apply(this, args)) as Awaited<Return>;
       const cache = requireCache(options.cache);
+      const result = (await target.apply(this, args)) as Awaited<Return>;
       await cache.delete(resolveKey(options.cacheKey, this, methodName, args));
       return result;
     };

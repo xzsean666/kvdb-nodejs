@@ -31,6 +31,10 @@ export class MemoryStore implements KVStore {
   }
 
   set(key: string, value: string, ttlMs?: number): void {
+    if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
+      this.entries.delete(key);
+      return;
+    }
     this.entries.set(key, { value, expiresAt: expiresAtFromTtl(ttlMs, Date.now()) });
   }
 
@@ -47,10 +51,13 @@ export class MemoryStore implements KVStore {
   }
 
   deleteByPrefix(prefix: string): number {
+    const now = Date.now();
     let count = 0;
     for (const key of Array.from(this.entries.keys())) {
       if (key.startsWith(prefix)) {
-        if (this.entries.delete(key)) count++;
+        const entry = this.entries.get(key);
+        const live = entry !== undefined && !isExpired(entry, now);
+        if (this.entries.delete(key) && live) count++;
       }
     }
     return count;

@@ -7,13 +7,35 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: 引擎级性能极限调优、大数据流式游标与基准看板建设 (TASK-041-DEEP-PERFORMANCE-AND-STREAMING-OPTIMIZATIONS)
-- **当前 Task**: SQLite WAL + Synchronous NORMAL 调优、内存映射 mmap 与内存临时表、Table.findCursor 恒定 O(1) 游标遍历、微批配置穿透修复、serializeFast 快路径与 `pnpm bench` 看板建设
-- **当前状态**: **DONE** (323 个自动化测试全绿、26 个实战示例全绿、pnpm bench 高精度基准全量运行通过、单点写入提升至 60k+ ops/s、读提升至 77k+ ops/s)
+- **当前 Goal**: Milestone 4 全仓审计、安全并发加固、代码去重、语义一致性、最新数据库适配与真实 Docker 合规验证 (`TASK-042` ~ `TASK-046`)
+- **当前 Task**: `TASK-042` ~ `TASK-046` 全部完成
+- **当前状态**: **DONE** (严格 TS 类型检查 0 错误；42 个测试套件共 518 项测试 0 跳过全量通过——含 `postgres:18-alpine`、`mysql:8.4`、`mongo:8`、`redis:8-alpine`、`node:sqlite` 五大驱动合规及 Live E2E；`pnpm build`、`pnpm examples`（26/26）与 `pnpm bench` 全绿通过)
 
 ---
 
-## 2. 本次任务交付清单 (TASK-041-DEEP-PERFORMANCE-AND-STREAMING-OPTIMIZATIONS)
+## 2. 本次阶段交付清单 (`TASK-042` ~ `TASK-046`)
+
+1. **P0 安全与高并发原子性加固 (`TASK-042`)**:
+   - 内部协调表（Lock/Idempotency/RateLimiter/Queue/PubSub）统一强制关闭 `cache` 与 `autoBatch` 并隔离外部用户钩子。
+   - MongoDB 补齐 `_v + expiresAt` CAS、primitive key 校验及查询操作符包装；Redis 使用原子 `GET_WITH_PTTL_LUA` 与 `escapeRedisGlob`；MySQL/PostgreSQL/SQLite 次级键、表名、索引名全量校验。
+   - 查询解析与序列化补齐深度/规模上限与原型污染阻断；`healthCheck()` 对连接串凭据脱敏；`@Cacheable`/`@CacheClear` 修复静态方法 Key 与 `requireCache` 预检。
+   - 新增 [task042-p0-hardening.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task042-p0-hardening.test.ts)。
+2. **代码去重与模块重构 (`TASK-043`)**:
+   - 新增 [sqlite-utils.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-utils.ts)、[schema-helpers.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/shared/schema-helpers.ts) 与 [soft-delete.ts](file:///ssd0/git/kvdb-nodejs/src/core/soft-delete.ts)，统一 SQLite 事务/Pragmas、SQL 标识符与默认字面量、Schema 表名与软删除包装逻辑，并对 `Table` 拆出独立私有辅助函数。
+3. **核心语义一致性与生命周期修复 (`TASK-044`)**:
+   - 修复 `softDelete` 对 `deleteMany`/`update`/`restore`（含数组与 TTL）/分页与 `count()` 的全覆盖；为 `Cache.wrap` 加入版本围栏防止并发写被过期回填覆盖；修复 `WriteBatcher` 保持等待 Promise 刷盘定时器不被 `.unref()` 中断、`KVDB.close()` 优雅排空后再标关闭、Cron Vixie OR 与 `$ne: null` 对齐。
+   - 新增 [task044-semantics.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task044-semantics.test.ts)。
+4. **最新数据库兼容、全驱动真流式与可观测性优化 (`TASK-045`)**:
+   - MySQL 8.4/9.x 自动切换行别名 `AS new_row` UPSERT（保留 MariaDB 回退）及类型安全 JSON 标量表达式；PostgreSQL 18 `openSchemaTable` 增加 `pg_advisory_xact_lock` 并修复 JSONB 字符串标量二次反序列化；MongoDB 8 为主表添加 `expiresAt` 索引；MySQL/PostgreSQL/MongoDB/Redis 全量实现 `findCursor` 流式遍历；Redis 去除 10k `scanKeys` 截断并支持批量 `PTTL` 与亚毫秒 TTL；`MetricsCollector` 重构为 O(1) 环形缓冲并接入 `LockManager` 统计；`SqliteCacheStore` 补齐 `purgeExpired()`。
+   - 新增 [task045-drivers-metrics.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task045-drivers-metrics.test.ts)。
+5. **低性价比模块精简加固与五大最新驱动 Docker 合规验证 (`TASK-046`)**:
+   - `PubSubManager` 增加并发轮询保护、`cache: false`、关闭后二次校验及同毫秒事件游标去重；`BlobStorage` 启用版本化分片 Key、有界并发 4、失败分片清理与 `softDelete` 互斥检查；`AutoIndexManager` 与 `collectFieldPaths` 支持查询路径去重、失败路径 `release()` 重试及跳过非 JSON 引擎。
+   - 新增 [task046-low-roi-hardening.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task046-low-roi-hardening.test.ts)。
+   - 在 `postgres:18-alpine`、`mysql:8.4`、`mongo:8`、`redis:8-alpine` 与 Node.js v24 原生 `node:sqlite` 下跑通全套合规与实时端到端测试（518 passed / 0 skipped）。
+
+---
+
+## 3. 前次任务归档 (TASK-041-DEEP-PERFORMANCE-AND-STREAMING-OPTIMIZATIONS)
 
 1. **SQLite 引擎底层参数极限调优 (`SqliteDriver` & `SqliteCacheStore`)**:
    - 在 WAL 模式下配置 `PRAGMA synchronous = NORMAL;`，消除每次写入强制 fsync，单点写性能在物理磁盘上提升至 30,000+ ops/s（内存直写达到 60,000+ ops/s）。

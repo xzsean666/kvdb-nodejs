@@ -39,8 +39,15 @@ import type {
   KeyDefinition,
   TableIndexDefinition,
   MultiKeyIndexDefinition,
-  NormalizedSchema,
 } from "../../core/table-schema.js";
+import {
+  SQL_IDENTIFIER as IDENTIFIER,
+  escapeSqlLike as escapeLike,
+  formatSqlDefault,
+  safeIndexName,
+  schemaTableName,
+  validateQueryColumns,
+} from "../shared/schema-helpers.js";
 
 
 const PROVIDER: ProviderName = "postgres";
@@ -67,8 +74,6 @@ export interface PostgresDriverOptions {
   /** Optional node-postgres Pool configuration options (max, idleTimeoutMillis, ssl, etc.). */
   poolOptions?: Record<string, unknown>;
 }
-
-const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export class PostgresDriverFactory implements DriverFactory {
   readonly provider = PROVIDER;
@@ -131,7 +136,11 @@ export class PostgresDriver implements Driver {
   constructor(
     private readonly pool: Pool,
     private readonly table: string,
-  ) {}
+  ) {
+    if (!IDENTIFIER.test(table)) {
+      throw new KvdbConfigError(`Invalid PostgreSQL table name: ${JSON.stringify(table)}`);
+    }
+  }
 
   async get(key: string): Promise<RawEntry | undefined> {
     const result = await this.pool.query<{ value: string; expires_at: string | null }>(
@@ -353,6 +362,45 @@ export class PostgresDriver implements Driver {
     return result.rows.map((row) => ({ key: row.key, value: row.value }));
   }
 
+  async *findCursor(
+    where: QueryNode,
+    options: FindOptions = {},
+    keyPrefix?: string,
+  ): AsyncGenerator<KVEntry> {
+    const compiled = compileWhere(where, this.dialect);
+    const baseParams: unknown[] = [...compiled.params];
+    const nowIndex = baseParams.push(Date.now());
+    let baseSql = `SELECT "key", "value" FROM "${this.table}"
+       WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIndex}) AND (${compiled.sql})`;
+    if (keyPrefix) {
+      baseSql += ` AND "key" LIKE $${baseParams.push(`${escapeLike(keyPrefix)}%`)}`;
+    }
+    const orderBy =
+      options.sort && options.sort.length > 0
+        ? compileOrderBy(options.sort, this.dialect)
+        : '"key" ASC';
+
+    const batchSize = 500;
+    const startOffset = options.offset ?? 0;
+    const maxTotal = options.limit ?? Infinity;
+    let yielded = 0;
+    let offset = startOffset;
+
+    while (yielded < maxTotal) {
+      const fetchSize = Math.min(batchSize, maxTotal - yielded);
+      const params = [...baseParams, fetchSize, offset];
+      const sql = `${baseSql} ORDER BY ${orderBy} LIMIT $${baseParams.length + 1} OFFSET $${baseParams.length + 2}`;
+      const result = await this.pool.query<{ key: string; value: string }>(sql, params);
+      if (result.rows.length === 0) break;
+      for (const row of result.rows) {
+        yield { key: row.key, value: row.value };
+        yielded++;
+      }
+      if (result.rows.length < fetchSize) break;
+      offset += result.rows.length;
+    }
+  }
+
   async count(where: QueryNode, keyPrefix?: string): Promise<number> {
     const compiled = compileWhere(where, this.dialect);
     const params: unknown[] = [...compiled.params];
@@ -373,11 +421,13 @@ export class PostgresDriver implements Driver {
     const safe = jsonPath.replace(/[^A-Za-z0-9]/g, "_");
     const textExpr = this.dialect.scalarAt(path);
     const numericExpr = this.dialect.scalarAt(path, 0);
+    const textIdx = safeIndexName(`${this.table}_json_${safe}`);
+    const numIdx = safeIndexName(`${this.table}_json_${safe}_num`);
     await this.pool.query(
-      `CREATE INDEX IF NOT EXISTS "${this.table}_json_${safe}" ON "${this.table}" ((${textExpr}))`,
+      `CREATE INDEX IF NOT EXISTS "${textIdx}" ON "${this.table}" ((${textExpr}))`,
     );
     await this.pool.query(
-      `CREATE INDEX IF NOT EXISTS "${this.table}_json_${safe}_num" ON "${this.table}" ((${numericExpr}))`,
+      `CREATE INDEX IF NOT EXISTS "${numIdx}" ON "${this.table}" ((${numericExpr}))`,
     );
   }
 
@@ -423,61 +473,83 @@ export class PostgresDriver implements Driver {
     name: string,
     schema?: TableSchema<Columns> | MultiKeySchema<Columns>,
   ): Promise<SchemaTableDriver<unknown, Columns> | undefined> {
-    await this.pool.query(
-      "CREATE TABLE IF NOT EXISTS kvdb_schema_registry (logical_name TEXT PRIMARY KEY, schema_json TEXT NOT NULL)",
-    );
-    const existingResult = await this.pool.query<{ schema_json: string }>(
-      "SELECT schema_json FROM kvdb_schema_registry WHERE logical_name = $1",
-      [name],
-    );
-    const existing = existingResult.rows[0];
-    if (existing && schema && !schemasEqual(JSON.parse(existing.schema_json) as TableSchema, schema)) {
-      throw new KvdbConfigError(`Schema conflict for table ${name}`);
-    }
-    const resolved = (schema ?? (existing ? JSON.parse(existing.schema_json) : undefined)) as TableSchema<Columns> | undefined;
-    if (!resolved) return undefined;
-    validateTableSchema(resolved);
-    const norm = normalizeTableSchema(resolved);
-    const physical = schemaTableName(name);
+    const useLock = typeof (this.pool as { connect?: unknown }).connect === "function";
+    const client = useLock ? await this.pool.connect() : undefined;
+    const exec = client ?? this.pool;
+    try {
+      if (client) {
+        await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('kvdb_schema:' || $1))", [name]);
+      }
 
-    if (!existing) {
-      const pkSql = `"${norm.primaryKey.name}" ${norm.primaryKey.type === "integer" ? "BIGINT PRIMARY KEY" : "TEXT PRIMARY KEY"}`;
-      const definitions = Object.entries(norm.keys)
-        .map(([column, definition]) => `"${column}" ${pgType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined ? ` DEFAULT ${pgDefault(definition.default)}` : ""}`)
-        .join(",\n");
-      const tsDefs = norm.timestamps !== false ? ',\n          "created_at" BIGINT NOT NULL,\n          "updated_at" BIGINT NOT NULL' : '';
-      await this.pool.query(`
-        CREATE TABLE IF NOT EXISTS "${physical}" (
-          ${pkSql},
-          ${definitions}${definitions ? "," : ""}
-          "value" TEXT NOT NULL,
-          "expires_at" BIGINT${tsDefs}
-        )
-      `);
-      const expiresIdx = safeIndexName(`${physical}_expires_at`);
-      await this.pool.query(`CREATE INDEX IF NOT EXISTS "${expiresIdx}" ON "${physical}" ("expires_at")`);
-      await this.pool.query(
-        "INSERT INTO kvdb_schema_registry (logical_name, schema_json) VALUES ($1, $2) ON CONFLICT (logical_name) DO NOTHING",
-        [name, JSON.stringify(resolved)],
+      await exec.query(
+        "CREATE TABLE IF NOT EXISTS kvdb_schema_registry (logical_name TEXT PRIMARY KEY, schema_json TEXT NOT NULL)",
       );
-      for (const [column, definition] of Object.entries(norm.keys)) {
-        if (definition.index) {
-          const idxOpts = typeof definition.index === "object" ? definition.index : {};
-          const rawIdxName = idxOpts.name ?? `${physical}_${column}_idx`;
+      const existingResult = await exec.query<{ schema_json: string }>(
+        "SELECT schema_json FROM kvdb_schema_registry WHERE logical_name = $1",
+        [name],
+      );
+      const existing = existingResult.rows[0];
+      if (existing && schema && !schemasEqual(JSON.parse(existing.schema_json) as TableSchema, schema)) {
+        throw new KvdbConfigError(`Schema conflict for table ${name}`);
+      }
+      const resolved = (schema ?? (existing ? JSON.parse(existing.schema_json) : undefined)) as TableSchema<Columns> | undefined;
+      if (!resolved) {
+        if (client) await client.query("COMMIT");
+        return undefined;
+      }
+      validateTableSchema(resolved);
+      const norm = normalizeTableSchema(resolved);
+      const physical = schemaTableName(name);
+
+      if (!existing) {
+        const pkSql = `"${norm.primaryKey.name}" ${norm.primaryKey.type === "integer" ? "BIGINT PRIMARY KEY" : "TEXT PRIMARY KEY"}`;
+        const definitions = Object.entries(norm.keys)
+          .map(([column, definition]) => `"${column}" ${pgType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined ? ` DEFAULT ${pgDefault(definition.default)}` : ""}`)
+          .join(",\n");
+        const tsDefs = norm.timestamps !== false ? ',\n          "created_at" BIGINT NOT NULL,\n          "updated_at" BIGINT NOT NULL' : '';
+        await exec.query(`
+          CREATE TABLE IF NOT EXISTS "${physical}" (
+            ${pkSql},
+            ${definitions}${definitions ? "," : ""}
+            "value" TEXT NOT NULL,
+            "expires_at" BIGINT${tsDefs}
+          )
+        `);
+        const expiresIdx = safeIndexName(`${physical}_expires_at`);
+        await exec.query(`CREATE INDEX IF NOT EXISTS "${expiresIdx}" ON "${physical}" ("expires_at")`);
+        await exec.query(
+          "INSERT INTO kvdb_schema_registry (logical_name, schema_json) VALUES ($1, $2) ON CONFLICT (logical_name) DO NOTHING",
+          [name, JSON.stringify(resolved)],
+        );
+        for (const [column, definition] of Object.entries(norm.keys)) {
+          if (definition.index) {
+            const idxOpts = typeof definition.index === "object" ? definition.index : {};
+            const rawIdxName = idxOpts.name ?? `${physical}_${column}_idx`;
+            const idxName = safeIndexName(rawIdxName);
+            await exec.query(`CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${idxName}" ON "${physical}" ("${column}")`);
+          }
+        }
+        for (const index of norm.indexes) {
+          const rawIdxName = index.name ?? `${physical}_${index.keys.join("_")}_idx`;
           const idxName = safeIndexName(rawIdxName);
-          await this.pool.query(`CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${idxName}" ON "${physical}" ("${column}")`);
+          await exec.query(
+            `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${idxName}" ON "${physical}" (${index.keys.map((c) => `"${c}"`).join(", ")})`,
+          );
         }
       }
-      for (const index of norm.indexes) {
-        const rawIdxName = index.name ?? `${physical}_${index.keys.join("_")}_idx`;
-        const idxName = safeIndexName(rawIdxName);
-        await this.pool.query(
-          `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${idxName}" ON "${physical}" (${index.keys.map((c) => `"${c}"`).join(", ")})`,
-        );
+      if (client) {
+        await client.query("COMMIT");
       }
-
+      return new PostgresSchemaTable(this.pool, physical, name, resolved);
+    } catch (err) {
+      if (client) {
+        await client.query("ROLLBACK").catch(() => {});
+      }
+      throw err;
+    } finally {
+      client?.release();
     }
-    return new PostgresSchemaTable(this.pool, physical, name, resolved);
   }
 
   raw(): Pool {
@@ -671,7 +743,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     if (keyName === pk) {
       return this.getRecord(keyValue as string | number);
     }
-    const def = this.secondaryKeys[keyName];
+    const def = Object.hasOwn(this.secondaryKeys, keyName) ? this.secondaryKeys[keyName] : undefined;
     if (!def) {
       throw new KvdbConfigError(`Unknown key: ${keyName}`);
     }
@@ -823,6 +895,47 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     }));
   }
 
+  async *findCursor(
+    where: QueryNode,
+    options: FindOptions = {},
+  ): AsyncGenerator<{ key: string | number; value: string; columns: Record<string, unknown> }> {
+    validateQueryColumns(where, this.schema);
+    const dialect = new PostgresDialect("value");
+    const compiled = compileWhere(where, dialect);
+    const pk = this.pkName;
+    const baseParams: unknown[] = [...compiled.params];
+    const nowIdx = baseParams.push(Date.now());
+    const baseSql = `SELECT * FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
+    const orderBy =
+      options.sort && options.sort.length > 0
+        ? compileOrderBy(options.sort, dialect)
+        : `"${pk}" ASC`;
+
+    const batchSize = 500;
+    const startOffset = options.offset ?? 0;
+    const maxTotal = options.limit ?? Infinity;
+    let yielded = 0;
+    let offset = startOffset;
+
+    while (yielded < maxTotal) {
+      const fetchSize = Math.min(batchSize, maxTotal - yielded);
+      const params = [...baseParams, fetchSize, offset];
+      const sql = `${baseSql} ORDER BY ${orderBy} LIMIT $${baseParams.length + 1} OFFSET $${baseParams.length + 2}`;
+      const result = await this.pool.query<Record<string, unknown>>(sql, params);
+      if (result.rows.length === 0) break;
+      for (const row of result.rows) {
+        yield {
+          key: this.parsePk(row[pk]),
+          value: row.value as string,
+          columns: this.parseColumns(row),
+        };
+        yielded++;
+      }
+      if (result.rows.length < fetchSize) break;
+      offset += result.rows.length;
+    }
+  }
+
   async count(where: QueryNode): Promise<number> {
     validateQueryColumns(where, this.schema);
     const dialect = new PostgresDialect("value");
@@ -844,7 +957,11 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
 
     if (definition.index) {
       const idxOpts = typeof definition.index === "object" ? definition.index : {};
-      const idxName = idxOpts.name ?? `${this.table}_${name}_idx`;
+      const rawIdxName = idxOpts.name ?? `${this.table}_${name}_idx`;
+      if (!IDENTIFIER.test(rawIdxName)) {
+        throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
+      }
+      const idxName = safeIndexName(rawIdxName);
       await this.pool.query(`CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${idxName}" ON "${this.table}" ("${name}")`);
     }
 
@@ -860,7 +977,11 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     if (schemasEqual(this.schema, evolved)) return;
 
     const cols = definition.keys ?? definition.columns ?? [];
-    const idxName = definition.name ?? `${this.table}_${cols.join("_")}_idx`;
+    const rawIdxName = definition.name ?? `${this.table}_${cols.join("_")}_idx`;
+    if (!IDENTIFIER.test(rawIdxName)) {
+      throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
+    }
+    const idxName = safeIndexName(rawIdxName);
     await this.pool.query(
       `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${idxName}" ON "${this.table}" (${cols.map((c) => `"${c}"`).join(", ")})`,
     );
@@ -891,9 +1012,13 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
       } else if (definition.type === "boolean") {
         columns[name] = Boolean(raw);
       } else if (definition.type === "json" && typeof raw === "string") {
-        try {
-          columns[name] = JSON.parse(raw);
-        } catch {
+        if (raw.startsWith("{") || raw.startsWith("[")) {
+          try {
+            columns[name] = JSON.parse(raw);
+          } catch {
+            columns[name] = raw;
+          }
+        } else {
           columns[name] = raw;
         }
       } else {
@@ -902,24 +1027,6 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     }
     return columns;
   }
-}
-
-function schemaTableName(name: string): string {
-  const hash = simpleHash(name);
-  const safe = name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 40);
-  return `kvdb_schema_${safe}_${hash}`;
-}
-
-function safeIndexName(raw: string): string {
-  if (raw.length <= 63) return raw;
-  const hash = simpleHash(raw);
-  return `idx_${hash}_${raw.slice(0, 48)}`;
-}
-
-function simpleHash(value: string): string {
-  let hash = 0;
-  for (const char of value) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  return hash.toString(36);
 }
 
 function pgType(type: string): string {
@@ -935,36 +1042,10 @@ function pgType(type: string): string {
 }
 
 function pgDefault(value: unknown): string {
-  if (typeof value === "string") return `'${value.replace(/'/g, "''")}'`;
-  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
-  if (value === null) return "NULL";
-  if (typeof value === "object") return `'${JSON.stringify(value).replace(/'/g, "''")}'::jsonb`;
-  return String(value);
-}
-
-function validateQueryColumns(node: QueryNode, schema: TableSchema): void {
-  const norm = normalizeTableSchema(schema);
-  validateQueryColumnsInner(node, norm);
-}
-
-function validateQueryColumnsInner(node: QueryNode, schema: NormalizedSchema): void {
-  if (node.kind === "cmp" || node.kind === "exists" || node.kind === "elemMatch") {
-    if (node.path.sourceKind === "column") {
-      const col = node.path.source;
-      if (col !== schema.primaryKey.name && !(col in schema.keys)) {
-        throw new KvdbConfigError(`Unknown schema column: ${col}`);
-      }
-    }
-    if (node.kind === "elemMatch") validateQueryColumnsInner(node.child, schema);
-    return;
-  }
-  if (node.kind === "and" || node.kind === "or" || node.kind === "nor") {
-    for (const child of node.children) validateQueryColumnsInner(child, schema);
-  }
-  if (node.kind === "not") validateQueryColumnsInner(node.child, schema);
-}
-
-function escapeLike(prefix: string): string {
-  return prefix.replace(/[\\%_]/g, (char) => `\\${char}`);
+  return formatSqlDefault(value, {
+    trueLiteral: "TRUE",
+    falseLiteral: "FALSE",
+    jsonCast: "::jsonb",
+  });
 }
 

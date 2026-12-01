@@ -214,3 +214,29 @@
 
 
 
+
+---
+
+### KD-21. 全栈安全纵深防御与内部表隔离策略 (`TASK-042`)
+- **背景与理由**：
+  全面审计发现：锁、幂等键、速率限制器、任务队列、Pub/Sub 等内部协调表默认继承点查缓存或直接暴露于用户层语义下，且 MongoDB CAS、Redis glob `SCAN`、SQLite/MySQL/Postgres 次级键列名及 `@Cacheable` 静态方法缓存键存在并发竞态或注入隐患。
+- **决策内容**：
+  1. **内部协调表强制隔离**：`LockManager`、`IdempotencyManager`、`RateLimiter`、`Queue`、`PubSubManager` 创建内部表时强制指定 `{ autoBatch: false, cache: false, internal: true }`，绝不读入陈旧点查缓存。
+  2. **原子性原语加固**：MongoDB 引入 `_v` + `expiresAt` CAS；Redis 使用 `GET_WITH_PTTL_LUA` 与 `escapeRedisGlob`；Lock/Idempotency 凭 `token` / `claimToken` 校验归属后再写入或释放。
+  3. **输入与解析边界防线**：`parseWhere`、`parseColumnField`、`parseSort` 增加最大递归深度 (64)、`$in/$nin` 上限 (10,000)、纯对象断言及 `__proto__`/`constructor`/`prototype` 拦截；`KVDB.healthCheck()` 对错误 URL 中的凭据自动脱敏。
+
+### KD-22. WriteBatcher 活跃计时器保持 ref 与实时语义一致性 (`TASK-044`)
+- **背景与理由**：
+  对 `WriteBatcher.timer` 使用 `.unref()` 会导致使用顶层 `await` 或短生命周期 CLI 脚本在等待 `await table.set(...)` 落盘期间，因事件循环中无其他活跃句柄而触发 Node.js 退出码 `13 (Detected unsettled top-level await)`，引发数据静默丢失。
+- **决策内容**：
+  1. 区分“守护轮询定时器”（如 `ttlCleanupIntervalMs`、`PubSub` poll，应 `.unref?.()`）与“用户 Promise 等待的刷盘定时器”（`WriteBatcher.timer` 必须保持 ref，直到批处理提交完成才清除）。
+  2. `KVDB.close()` 先并发刷盘清空所有活跃 `Table`，再置 `closed = true` 并关闭缓存与驱动。
+  3. 修复 `softDelete`、`Cache.wrap` 版本围栏、`Cron` Vixie OR 日期解析与 `$ne: null` 跨引擎 SQL/内存评估一致性。
+
+### KD-23. 最新数据库版本适配（MySQL 8.4/9.x, PG 18, Mongo 8, Redis 8）与全驱动真流式 (`TASK-045` & `TASK-046`)
+- **背景与理由**：
+  MySQL 8.4/9.x 已弃用 `INSERT ... ON DUPLICATE KEY UPDATE col = VALUES(col)`（产生 Warning 1287），且早先版本 `findCursor`、`PostgresDriver` JSONB 字符串二次解析、Redis 10,000 Key `scanKeys` 截断与低 ROI 扩展模块（PubSub/Blob/AutoIndex）存在真实环境隐患。
+- **决策内容**：
+  1. **MySQL 8.4/9.x 兼容**：`MysqlDriverFactory.connect()` 探测版本并对 MySQL >= 8.0.20（非 MariaDB）启用行别名语法 `AS new_row ON DUPLICATE KEY UPDATE col = new_row.col`，`MysqlDialect` 使用 `JSON_TYPE` 护栏类型转换；`MysqlDriver` 与 `MysqlSchemaTable` 均实现分块流式 `findCursor`。
+  2. **Postgres / Mongo / Redis 流式与稳定性升级**：Postgres `openSchemaTable` 在事务内使用 `pg_advisory_xact_lock` 并修复 JSONB 字符串标量反序列化；Mongo 为主表补充 `{ expiresAt: 1 }` 索引；所有 5 大驱动全量实现真流式 `findCursor`；Redis 取消 `scanKeys` 10k 截断并流式处理 `SCAN` 批次及保留 `PTTL`。
+  3. **低性价比模块收敛与加固**：`PubSubManager` 增加重入轮询锁与同毫秒去重游标；`BlobStorage` 启用版本化分片 Key、有界并发 (4)、失败回滚清理并禁止与 `softDelete` 混用；`AutoIndexManager` 支持查询去重、非 JSON 后端跳过与失败路径重入。

@@ -40,6 +40,8 @@ export function resolveKey(
   if (typeof override === "string") return override;
   if (typeof override === "function") return override(args, thisArg);
   const className =
-    (thisArg as { constructor?: { name?: string } } | null)?.constructor?.name ?? "fn";
+    typeof thisArg === "function"
+      ? (thisArg.name || "Static")
+      : ((thisArg as { constructor?: { name?: string } } | null)?.constructor?.name ?? "fn");
   return defaultKey(className, methodName, args);
 }

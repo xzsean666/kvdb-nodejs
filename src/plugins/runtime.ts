@@ -40,8 +40,11 @@ export class HookRuntime implements PluginContext {
     const fns = this.hooks.get(hook);
     if (fns === undefined || fns.length === 0) return payload;
     let current: unknown = payload;
-    for (const fn of fns) {
-      current = await fn(current);
+    for (const fn of [...fns]) {
+      const next = await fn(current);
+      if (next !== undefined) {
+        current = next;
+      }
     }
     return current as HookPayloads[N];
   }

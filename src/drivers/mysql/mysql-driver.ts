@@ -34,6 +34,14 @@ import {
 } from "../../core/table-schema.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
+import {
+  SQL_IDENTIFIER as IDENTIFIER,
+  escapeSqlLike as escapeLike,
+  formatSqlDefault,
+  safeIndexName as sharedSafeIndexName,
+  schemaTableName as sharedSchemaTableName,
+  validateQueryColumns,
+} from "../shared/schema-helpers.js";
 
 export interface MysqlPoolOptions {
   connectionLimit?: number;
@@ -69,8 +77,6 @@ async function loadMysql(): Promise<any> {
   }
   return mysqlModule;
 }
-
-const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export class MysqlDriverFactory implements DriverFactory {
   readonly provider: ProviderName = "mysql";
@@ -112,6 +118,15 @@ export class MysqlDriverFactory implements DriverFactory {
 
     try {
       const activePool: Pool = pool;
+      let useRowAlias = false;
+      try {
+        const [verRows] = await activePool.query<RowDataPacket[]>("SELECT VERSION() AS v");
+        const verStr = String((verRows[0] as Record<string, unknown> | undefined)?.v ?? "");
+        useRowAlias = supportsMysqlRowAlias(verStr);
+      } catch {
+        useRowAlias = false;
+      }
+
       await activePool.query(`
         CREATE TABLE IF NOT EXISTS \`${table}\` (
           \`key\` VARCHAR(512) PRIMARY KEY,
@@ -123,7 +138,11 @@ export class MysqlDriverFactory implements DriverFactory {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
       `);
 
-      return new MysqlDriver(activePool, table, ownsPool);
+      const driver = new MysqlDriver(activePool, table, ownsPool, useRowAlias);
+      for (const path of this.options.indexes ?? []) {
+        await driver.ensureIndex(path);
+      }
+      return driver;
     } catch (err) {
       if (ownsPool && pool) {
         await pool.end().catch(() => {});
@@ -148,7 +167,12 @@ export class MysqlDriver implements Driver {
     private readonly pool: Pool,
     readonly table: string,
     private readonly ownsPool: boolean = false,
-  ) {}
+    private readonly useRowAlias: boolean = false,
+  ) {
+    if (!IDENTIFIER.test(table)) {
+      throw new KvdbConfigError(`Invalid MySQL table name: ${JSON.stringify(table)}`);
+    }
+  }
 
   async get(key: string): Promise<RawEntry | undefined> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
@@ -170,18 +194,19 @@ export class MysqlDriver implements Driver {
   async set(key: string, value: string, ttlMs?: number): Promise<void> {
     const now = Date.now();
     const expiresAt = expiresAtFromTtl(ttlMs, now);
-    if (ttlMs !== undefined && ttlMs <= 0) {
+    if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
       await this.delete(key);
       return;
     }
 
+    const { aliasClause, updateClause } = buildUpsertUpdate(
+      ["value", "expires_at", "updated_at"],
+      this.useRowAlias,
+    );
     await this.pool.query(
       `INSERT INTO \`${this.table}\` (\`key\`, \`value\`, \`expires_at\`, \`created_at\`, \`updated_at\`)
-       VALUES (?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         \`value\` = VALUES(\`value\`),
-         \`expires_at\` = VALUES(\`expires_at\`),
-         \`updated_at\` = VALUES(\`updated_at\`)`,
+       VALUES (?, ?, ?, ?, ?) ${aliasClause}
+       ON DUPLICATE KEY UPDATE ${updateClause}`,
       [key, value, expiresAt ?? null, now, now],
     );
   }
@@ -221,22 +246,44 @@ export class MysqlDriver implements Driver {
   async setMany(entries: KVEntry[]): Promise<void> {
     if (entries.length === 0) return;
     const now = Date.now();
+    const expiredKeys: string[] = [];
+    const liveEntries: KVEntry[] = [];
+    for (const entry of entries) {
+      if (entry.ttlMs !== undefined && (Number.isNaN(entry.ttlMs) || entry.ttlMs <= 0)) {
+        expiredKeys.push(entry.key);
+      } else {
+        liveEntries.push(entry);
+      }
+    }
+    const sortedLive = liveEntries.length > 1
+      ? liveEntries.slice().sort((a, b) => compareKeysDeterministic(a.key, b.key))
+      : liveEntries;
+
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
-      for (const entry of entries) {
-        const expiresAt = expiresAtFromTtl(entry.ttlMs, now);
-        if (entry.ttlMs !== undefined && entry.ttlMs <= 0) {
-          await conn.query(`DELETE FROM \`${this.table}\` WHERE \`key\` = ?`, [entry.key]);
-        } else {
+      if (expiredKeys.length > 0) {
+        await conn.query(`DELETE FROM \`${this.table}\` WHERE \`key\` IN (?)`, [expiredKeys]);
+      }
+      if (sortedLive.length > 0) {
+        const { aliasClause, updateClause } = buildUpsertUpdate(
+          ["value", "expires_at", "updated_at"],
+          this.useRowAlias,
+        );
+        const CHUNK_SIZE = 200;
+        for (let i = 0; i < sortedLive.length; i += CHUNK_SIZE) {
+          const chunk = sortedLive.slice(i, i + CHUNK_SIZE);
+          const tuples = chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
+          const params: unknown[] = [];
+          for (const entry of chunk) {
+            const expiresAt = expiresAtFromTtl(entry.ttlMs, now);
+            params.push(entry.key, entry.value, expiresAt ?? null, now, now);
+          }
           await conn.query(
             `INSERT INTO \`${this.table}\` (\`key\`, \`value\`, \`expires_at\`, \`created_at\`, \`updated_at\`)
-             VALUES (?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE
-               \`value\` = VALUES(\`value\`),
-               \`expires_at\` = VALUES(\`expires_at\`),
-               \`updated_at\` = VALUES(\`updated_at\`)`,
-            [entry.key, entry.value, expiresAt ?? null, now, now],
+             VALUES ${tuples} ${aliasClause}
+             ON DUPLICATE KEY UPDATE ${updateClause}`,
+            params,
           );
         }
       }
@@ -259,18 +306,34 @@ export class MysqlDriver implements Driver {
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
-    let sql = `SELECT \`key\`, \`value\`, \`expires_at\` FROM \`${this.table}\``;
-    const params: unknown[] = [];
-    if (prefix !== undefined) {
-      sql += ` WHERE \`key\` LIKE ?`;
-      params.push(`${escapeLike(prefix)}%`);
-    }
-    const [rows] = await this.pool.query<RowDataPacket[]>(sql, params);
+    const CHUNK_SIZE = 500;
+    let lastKey: string | undefined = undefined;
     const now = Date.now();
-    for (const row of rows) {
-      const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-      if (expiresAt !== undefined && expiresAt <= now) continue;
-      yield [row.key, { value: row.value, expiresAt }];
+
+    while (true) {
+      const clauses: string[] = ["(`expires_at` IS NULL OR `expires_at` > ?)"];
+      const params: unknown[] = [now];
+      if (prefix !== undefined) {
+        clauses.push("`key` LIKE ?");
+        params.push(`${escapeLike(prefix)}%`);
+      }
+      if (lastKey !== undefined) {
+        clauses.push("`key` > ?");
+        params.push(lastKey);
+      }
+
+      const sql = `SELECT \`key\`, \`value\`, \`expires_at\` FROM \`${this.table}\`
+        WHERE ${clauses.join(" AND ")} ORDER BY \`key\` ASC LIMIT ${CHUNK_SIZE}`;
+      const [rows] = await this.pool.query<RowDataPacket[]>(sql, params);
+      if (rows.length === 0) break;
+
+      for (const row of rows) {
+        const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
+        yield [row.key, { value: row.value, expiresAt }];
+        lastKey = row.key;
+      }
+
+      if (rows.length < CHUNK_SIZE) break;
     }
   }
 
@@ -327,6 +390,47 @@ export class MysqlDriver implements Driver {
     return rows.map((r) => ({ key: r.key, value: r.value }));
   }
 
+  async *findCursor(
+    where: QueryNode,
+    options: FindOptions = {},
+    keyPrefix?: string,
+  ): AsyncGenerator<KVEntry> {
+    const compiled = compileWhere(where, this.dialect);
+    const baseClauses = [`(\`expires_at\` IS NULL OR \`expires_at\` > ?)`, `(${compiled.sql})`];
+    const baseParams: unknown[] = [Date.now(), ...compiled.params];
+    if (keyPrefix) {
+      baseClauses.push(`\`key\` LIKE ?`);
+      baseParams.push(`${escapeLike(keyPrefix)}%`);
+    }
+
+    const orderBy =
+      options.sort && options.sort.length > 0
+        ? compileOrderBy(options.sort, this.dialect)
+        : "`key` ASC";
+    const batchSize = 500;
+    const startOffset = options.offset ?? 0;
+    const maxTotal = options.limit ?? Infinity;
+    let yielded = 0;
+    let offset = startOffset;
+
+    while (yielded < maxTotal) {
+      const fetchSize = Math.min(batchSize, maxTotal - yielded);
+      const sql = `SELECT \`key\`, \`value\` FROM \`${this.table}\` WHERE ${baseClauses.join(" AND ")} ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
+      const [rows] = await this.pool.query<RowDataPacket[]>(sql, [
+        ...baseParams,
+        fetchSize,
+        offset,
+      ]);
+      if (rows.length === 0) break;
+      for (const r of rows) {
+        yield { key: r.key, value: r.value };
+        yielded++;
+      }
+      if (rows.length < fetchSize) break;
+      offset += rows.length;
+    }
+  }
+
   async count(where: QueryNode, keyPrefix?: string): Promise<number> {
     const compiled = compileWhere(where, this.dialect);
     const clauses = [`(\`expires_at\` IS NULL OR \`expires_at\` > ?)`, `(${compiled.sql})`];
@@ -363,14 +467,15 @@ export class MysqlDriver implements Driver {
 
       const next = mutate(current);
       const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now);
+      const { aliasClause, updateClause } = buildUpsertUpdate(
+        ["value", "expires_at", "updated_at"],
+        this.useRowAlias,
+      );
 
       await conn.query(
         `INSERT INTO \`${this.table}\` (\`key\`, \`value\`, \`expires_at\`, \`created_at\`, \`updated_at\`)
-         VALUES (?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           \`value\` = VALUES(\`value\`),
-           \`expires_at\` = VALUES(\`expires_at\`),
-           \`updated_at\` = VALUES(\`updated_at\`)`,
+         VALUES (?, ?, ?, ?, ?) ${aliasClause}
+         ON DUPLICATE KEY UPDATE ${updateClause}`,
         [key, next.value, nextExpiresAt ?? null, now, now],
       );
 
@@ -393,7 +498,31 @@ export class MysqlDriver implements Driver {
       `DELETE FROM \`${this.table}\` WHERE \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
       [now],
     );
-    return result.affectedRows;
+    let total = result.affectedRows;
+
+    try {
+      const [regRows] = await this.pool.query<RowDataPacket[]>(
+        `SELECT \`logical_name\` FROM \`kvdb_schema_registry\``,
+      );
+      for (const r of regRows) {
+        const logicalName = r.logical_name as string | undefined;
+        if (!logicalName) continue;
+        const phys = schemaTableName(logicalName);
+        try {
+          const [res] = await this.pool.query<ResultSetHeader>(
+            `DELETE FROM \`${phys}\` WHERE \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
+            [now],
+          );
+          total += res.affectedRows;
+        } catch {
+          // Ignore if table was dropped
+        }
+      }
+    } catch {
+      // Registry table may not exist yet
+    }
+
+    return total;
   }
 
   async openSchemaTable<Columns extends Record<string, unknown>>(
@@ -462,7 +591,7 @@ export class MysqlDriver implements Driver {
       }
     }
 
-    return new MysqlSchemaTable(this.pool, physical, name, resolved);
+    return new MysqlSchemaTable(this.pool, physical, name, resolved, this.useRowAlias);
   }
 
   async dropSchemaTable(name: string): Promise<void> {
@@ -515,6 +644,7 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
     private readonly table: string,
     private readonly logicalName: string,
     schema: TableSchema<Columns>,
+    private readonly useRowAlias: boolean = false,
   ) {
     this.schema = schema;
   }
@@ -554,18 +684,14 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
       values.push(now, now);
     }
 
-    const updatesList = [
-      ...cols.map((c) => `\`${c}\` = VALUES(\`${c}\`)`),
-      `\`value\` = VALUES(\`value\`)`,
-      `\`expires_at\` = VALUES(\`expires_at\`)`,
-    ];
-    if (this.hasTimestamps) updatesList.push(`\`updated_at\` = VALUES(\`updated_at\`)`);
-    const updates = updatesList.join(", ");
+    const updateCols = [...cols, "value", "expires_at"];
+    if (this.hasTimestamps) updateCols.push("updated_at");
+    const { aliasClause, updateClause } = buildUpsertUpdate(updateCols, this.useRowAlias);
 
     await this.pool.query(
       `INSERT INTO \`${this.table}\` (${colNames.map((c) => `\`${c}\``).join(", ")})
-       VALUES (${placeholders})
-       ON DUPLICATE KEY UPDATE ${updates}`,
+       VALUES (${placeholders}) ${aliasClause}
+       ON DUPLICATE KEY UPDATE ${updateClause}`,
       values,
     );
   }
@@ -591,13 +717,9 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
       const colNames = [pk, ...cols, "value", "expires_at"];
       if (this.hasTimestamps) colNames.push("created_at", "updated_at");
       const tuplePlaceholders = `(${colNames.map(() => "?").join(", ")})`;
-      const updatesList = [
-        ...cols.map((c) => `\`${c}\` = VALUES(\`${c}\`)`),
-        `\`value\` = VALUES(\`value\`)`,
-        `\`expires_at\` = VALUES(\`expires_at\`)`,
-      ];
-      if (this.hasTimestamps) updatesList.push(`\`updated_at\` = VALUES(\`updated_at\`)`);
-      const updates = updatesList.join(", ");
+      const updateCols = [...cols, "value", "expires_at"];
+      if (this.hasTimestamps) updateCols.push("updated_at");
+      const { aliasClause, updateClause } = buildUpsertUpdate(updateCols, this.useRowAlias);
 
       const CHUNK_SIZE = 200;
       for (let i = 0; i < sortedItems.length; i += CHUNK_SIZE) {
@@ -619,8 +741,8 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
         }
 
         const sql = `INSERT INTO \`${this.table}\` (${colNames.map((c) => `\`${c}\``).join(", ")})
-         VALUES ${tuples.join(", ")}
-         ON DUPLICATE KEY UPDATE ${updates}`;
+         VALUES ${tuples.join(", ")} ${aliasClause}
+         ON DUPLICATE KEY UPDATE ${updateClause}`;
 
         await conn.query(sql, allParams);
       }
@@ -675,14 +797,20 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
     | undefined
   > {
     const pk = this.pkName;
+    if (keyName === pk) {
+      return this.getRecord(keyValue as string | number);
+    }
+    if (!Object.hasOwn(this.secondaryKeys, keyName)) {
+      throw new KvdbConfigError(`Unknown key: ${keyName}`);
+    }
+    const param = this.serializeColumnValue(keyName, keyValue);
     const [rows] = await this.pool.query<RowDataPacket[]>(
-      `SELECT * FROM \`${this.table}\` WHERE \`${keyName}\` = ? LIMIT 1`,
-      [keyValue],
+      `SELECT * FROM \`${this.table}\` WHERE \`${keyName}\` = ? AND (\`expires_at\` IS NULL OR \`expires_at\` > ?) LIMIT 1`,
+      [param, Date.now()],
     );
     const row = rows[0];
     if (!row) return undefined;
     const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-    if (expiresAt !== undefined && expiresAt <= Date.now()) return undefined;
 
     return {
       key: this.parsePk(row[pk]),
@@ -725,6 +853,7 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
       columns: Record<string, unknown>;
     }>
   > {
+    validateQueryColumns(where, this.schema);
     const dialect = new MysqlDialect("value");
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [Date.now(), ...compiled.params];
@@ -755,7 +884,54 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
     }));
   }
 
+  async *findCursor(
+    where: QueryNode,
+    options: FindOptions = {},
+  ): AsyncGenerator<{
+    key: string | number;
+    value: string;
+    columns: Record<string, unknown>;
+  }> {
+    validateQueryColumns(where, this.schema);
+    const dialect = new MysqlDialect("value");
+    const compiled = compileWhere(where, dialect);
+    const pk = this.pkName;
+    const orderBy =
+      options.sort && options.sort.length > 0
+        ? compileOrderBy(options.sort, dialect)
+        : `\`${pk}\` ASC`;
+
+    const batchSize = 500;
+    const startOffset = options.offset ?? 0;
+    const maxTotal = options.limit ?? Infinity;
+    let yielded = 0;
+    let offset = startOffset;
+    const baseParams: unknown[] = [Date.now(), ...compiled.params];
+
+    while (yielded < maxTotal) {
+      const fetchSize = Math.min(batchSize, maxTotal - yielded);
+      const sql = `SELECT * FROM \`${this.table}\` WHERE (\`expires_at\` IS NULL OR \`expires_at\` > ?) AND (${compiled.sql}) ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
+      const [rows] = await this.pool.query<RowDataPacket[]>(sql, [
+        ...baseParams,
+        fetchSize,
+        offset,
+      ]);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        yield {
+          key: this.parsePk(row[pk]),
+          value: row.value as string,
+          columns: this.parseColumns(row as Record<string, unknown>),
+        };
+        yielded++;
+      }
+      if (rows.length < fetchSize) break;
+      offset += rows.length;
+    }
+  }
+
   async count(where: QueryNode): Promise<number> {
+    validateQueryColumns(where, this.schema);
     const dialect = new MysqlDialect("value");
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [Date.now(), ...compiled.params];
@@ -831,18 +1007,14 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
         values.push(now, now);
       }
 
-      const updatesList = [
-        ...keyCols.map((c) => `\`${c}\` = VALUES(\`${c}\`)`),
-        `\`value\` = VALUES(\`value\`)`,
-        `\`expires_at\` = VALUES(\`expires_at\`)`,
-      ];
-      if (this.hasTimestamps) updatesList.push(`\`updated_at\` = VALUES(\`updated_at\`)`);
-      const updates = updatesList.join(", ");
+      const updateCols = [...keyCols, "value", "expires_at"];
+      if (this.hasTimestamps) updateCols.push("updated_at");
+      const { aliasClause, updateClause } = buildUpsertUpdate(updateCols, this.useRowAlias);
 
       await conn.query(
         `INSERT INTO \`${this.table}\` (${colNames.map((c) => `\`${c}\``).join(", ")})
-         VALUES (${placeholders})
-         ON DUPLICATE KEY UPDATE ${updates}`,
+         VALUES (${placeholders}) ${aliasClause}
+         ON DUPLICATE KEY UPDATE ${updateClause}`,
         values,
       );
 
@@ -864,7 +1036,11 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
 
     if (definition.index) {
       const idxOpts = typeof definition.index === "object" ? definition.index : {};
-      const idxName = idxOpts.name ?? `${this.table}_${name}_idx`;
+      const rawIdxName = idxOpts.name ?? `${this.table}_${name}_idx`;
+      if (!IDENTIFIER.test(rawIdxName)) {
+        throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
+      }
+      const idxName = safeIndexName(rawIdxName);
       await this.pool.query(
         `CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (\`${name}\`)`,
       );
@@ -882,7 +1058,11 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
     if (schemasEqual(this.schema, evolved)) return;
 
     const cols = definition.keys ?? definition.columns ?? [];
-    const idxName = definition.name ?? `${this.table}_${cols.join("_")}_idx`;
+    const rawIdxName = definition.name ?? `${this.table}_${cols.join("_")}_idx`;
+    if (!IDENTIFIER.test(rawIdxName)) {
+      throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
+    }
+    const idxName = safeIndexName(rawIdxName);
     await this.pool.query(
       `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (${cols.map((c) => `\`${c}\``).join(", ")})`,
     );
@@ -942,21 +1122,11 @@ class MysqlSchemaTable<Columns extends Record<string, unknown>>
 }
 
 function schemaTableName(name: string): string {
-  const hash = simpleHash(name);
-  const safe = name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 36);
-  return `kvdb_schema_${safe}_${hash}`;
+  return sharedSchemaTableName(name, 36);
 }
 
 function safeIndexName(raw: string): string {
-  if (raw.length <= 64) return raw;
-  const hash = simpleHash(raw);
-  return `idx_${hash}_${raw.slice(0, 48)}`;
-}
-
-function simpleHash(value: string): string {
-  let hash = 0;
-  for (const char of value) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  return hash.toString(36);
+  return sharedSafeIndexName(raw, 64);
 }
 
 function mysqlType(type: string): string {
@@ -975,13 +1145,32 @@ function mysqlType(type: string): string {
 }
 
 function mysqlDefault(value: unknown): string {
-  if (typeof value === "string") return `'${value.replace(/'/g, "''")}'`;
-  if (typeof value === "boolean") return value ? "1" : "0";
-  if (value === null) return "NULL";
-  if (typeof value === "object") return `'${JSON.stringify(value).replace(/'/g, "''")}'`;
-  return String(value);
+  return formatSqlDefault(value, { escapeBackslash: true });
 }
 
-function escapeLike(prefix: string): string {
-  return prefix.replace(/[\\%_]/g, (char) => `\\${char}`);
+/** MySQL 8.0.20+ supports `AS new_row` row aliases (avoiding Warning 1287 on VALUES()); MariaDB does not. */
+function supportsMysqlRowAlias(versionStr: string): boolean {
+  if (!versionStr || versionStr.toLowerCase().includes("mariadb")) return false;
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(versionStr.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  return major > 8 || (major === 8 && (minor > 0 || patch >= 20));
+}
+
+function buildUpsertUpdate(
+  columns: readonly string[],
+  useRowAlias: boolean,
+): { aliasClause: string; updateClause: string } {
+  if (useRowAlias) {
+    return {
+      aliasClause: "AS `new_row`",
+      updateClause: columns.map((c) => `\`${c}\` = \`new_row\`.\`${c}\``).join(", "),
+    };
+  }
+  return {
+    aliasClause: "",
+    updateClause: columns.map((c) => `\`${c}\` = VALUES(\`${c}\`)`).join(", "),
+  };
 }

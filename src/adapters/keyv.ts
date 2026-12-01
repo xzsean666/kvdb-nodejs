@@ -52,8 +52,7 @@ export function createKeyvAdapter<Value = unknown>(
     },
 
     async *iterator(): AsyncIterable<[string, Value]> {
-      const records = await table.find();
-      for (const item of records) {
+      for await (const item of table.findCursor()) {
         yield [item.key, item.value];
       }
     },

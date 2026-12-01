@@ -7,6 +7,7 @@ export interface BlobMeta {
   readonly totalChunks: number;
   readonly contentType?: string;
   readonly createdAt: number;
+  readonly version?: string;
 }
 
 export interface BlobOptions {

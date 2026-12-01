@@ -199,20 +199,32 @@ export class WriteBatcher<V = unknown> {
         const strKey = String(cleanItem.key);
         const existing = this.pendingMap.get(strKey);
         if (existing) {
-          existing.type = "set";
-          // Incremental shallow merge for multi-key columns
-          const mergedKeys =
-            existing.item?.keys || cleanItem.keys
-              ? { ...(existing.item?.keys ?? {}), ...(cleanItem.keys ?? {}) }
-              : undefined;
-          existing.item = {
-            ...cleanItem,
-            keys: mergedKeys,
-            ttlMs: cleanItem.ttlMs !== undefined ? cleanItem.ttlMs : existing.item?.ttlMs,
-            enqueuedAt: cleanItem.enqueuedAt,
-          };
-          existing.resolves.push(resolve);
-          existing.rejects.push(reject);
+          if (existing.type === "delete") {
+            // Prior delete in the same window is superseded by this set; resolve pending deletes as false.
+            for (const prevResolve of existing.resolves) {
+              prevResolve(false);
+            }
+            existing.type = "set";
+            existing.hadPriorSetInSameWindow = false;
+            existing.item = cleanItem;
+            existing.resolves = [resolve];
+            existing.rejects = [reject];
+          } else {
+            existing.type = "set";
+            // Incremental shallow merge for multi-key columns
+            const mergedKeys =
+              existing.item?.keys || cleanItem.keys
+                ? { ...(existing.item?.keys ?? {}), ...(cleanItem.keys ?? {}) }
+                : undefined;
+            existing.item = {
+              ...cleanItem,
+              keys: mergedKeys,
+              ttlMs: cleanItem.ttlMs !== undefined ? cleanItem.ttlMs : existing.item?.ttlMs,
+              enqueuedAt: cleanItem.enqueuedAt,
+            };
+            existing.resolves.push(resolve);
+            existing.rejects.push(reject);
+          }
         } else {
           this.pendingMap.set(strKey, {
             key: cleanItem.key,
@@ -388,7 +400,10 @@ export class WriteBatcher<V = unknown> {
       try {
         await this.activeFlushPromise;
       } catch (err) {
-        throw err;
+        // Only reject if our targetSeq fell within the failed batch; newer enqueued items remain pending
+        if (this.completedSeq >= targetSeq) {
+          throw err;
+        }
       }
     }
   }

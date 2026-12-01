@@ -43,7 +43,7 @@ describe("Streaming Cursors & Performance Optimizations (TASK-041)", () => {
       }
 
       let count = 0;
-      for await (const row of table.findCursor()) {
+      for await (const _row of table.findCursor()) {
         count++;
         if (count === 5) break; // Early loop break
       }

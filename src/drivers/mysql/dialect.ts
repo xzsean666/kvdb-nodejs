@@ -30,10 +30,10 @@ export class MysqlDialect implements SqlDialect {
 
   private renderJsonScalar(sourceCol: string, jPath: string, valueHint?: JsonValue): string {
     if (typeof valueHint === "number") {
-      return `CAST(JSON_UNQUOTE(JSON_EXTRACT(${sourceCol}, '${jPath}')) AS DOUBLE)`;
+      return `(CASE WHEN JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) IN ('INTEGER', 'DOUBLE', 'DECIMAL') THEN CAST(JSON_EXTRACT(${sourceCol}, '${jPath}') AS DOUBLE) ELSE NULL END)`;
     }
     if (typeof valueHint === "boolean") {
-      return `(JSON_EXTRACT(${sourceCol}, '${jPath}') = true)`;
+      return `(JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) = 'BOOLEAN' AND JSON_EXTRACT(${sourceCol}, '${jPath}') = true)`;
     }
     return `JSON_UNQUOTE(JSON_EXTRACT(${sourceCol}, '${jPath}'))`;
   }
