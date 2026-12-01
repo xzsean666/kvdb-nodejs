@@ -26,6 +26,32 @@ function assertBlobSupported(table: Table<any>): void {
   }
 }
 
+function validateBlobOptions(options: BlobOptions): {
+  chunkSize: number;
+  maxBlobSize: number;
+  skipCache: boolean;
+} {
+  const maxBlobSize =
+    options.maxBlobSize !== undefined ? options.maxBlobSize : DEFAULT_MAX_BLOB_SIZE;
+  if (Number.isNaN(maxBlobSize) || maxBlobSize < 0) {
+    throw new KvdbError("CONFIG", `Invalid maxBlobSize: ${maxBlobSize}`);
+  }
+  const chunkSize = options.chunkSize !== undefined ? options.chunkSize : DEFAULT_CHUNK_SIZE;
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    throw new KvdbError("CONFIG", `chunkSize must be a positive safe integer, got ${chunkSize}`);
+  }
+  return {
+    chunkSize,
+    maxBlobSize,
+    skipCache: options.bypassCache ?? true,
+  };
+}
+
+function computeRemainingTtl(expiresAt: number | undefined): number | undefined {
+  if (expiresAt === undefined) return undefined;
+  return Math.max(1, expiresAt - Date.now());
+}
+
 export class BlobStorage {
   /**
    * Slice and write a large data payload into chunked storage with versioned chunks
@@ -45,21 +71,12 @@ export class BlobStorage {
         ? data
         : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 
-    const maxBlobSize =
-      options.maxBlobSize !== undefined ? options.maxBlobSize : DEFAULT_MAX_BLOB_SIZE;
-    if (Number.isNaN(maxBlobSize) || maxBlobSize < 0) {
-      throw new KvdbError("CONFIG", `Invalid maxBlobSize: ${maxBlobSize}`);
-    }
+    const { chunkSize, maxBlobSize, skipCache } = validateBlobOptions(options);
     if (maxBlobSize > 0 && Number.isFinite(maxBlobSize) && buffer.length > maxBlobSize) {
       throw new KvdbError(
         "CONFIG",
         `Blob size ${buffer.length} bytes exceeds maximum allowed limit of ${maxBlobSize} bytes`,
       );
-    }
-
-    const chunkSize = options.chunkSize !== undefined ? options.chunkSize : DEFAULT_CHUNK_SIZE;
-    if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
-      throw new KvdbError("CONFIG", `chunkSize must be a positive safe integer, got ${chunkSize}`);
     }
 
     const totalChunks = buffer.length === 0 ? 1 : Math.ceil(buffer.length / chunkSize);
@@ -73,6 +90,10 @@ export class BlobStorage {
     const previousMeta = await this.getBlobMeta(table, key);
     const version = randomUUID();
     const now = Date.now();
+    const expiresAt =
+      options.ttlMs !== undefined && Number.isFinite(options.ttlMs)
+        ? now + options.ttlMs
+        : undefined;
 
     const meta: BlobMeta = {
       key,
@@ -84,11 +105,9 @@ export class BlobStorage {
       version,
     };
 
-    const ttlMs = options.ttlMs;
     const writtenChunkKeys: string[] = [];
 
     try {
-      // Upload chunks with bounded concurrency to avoid flooding connections/memory
       let nextChunkIndex = 0;
       const workerCount = Math.min(MAX_UPLOAD_CONCURRENCY, totalChunks);
       const workers = Array.from({ length: workerCount }, async () => {
@@ -100,32 +119,137 @@ export class BlobStorage {
           const slice = buffer.subarray(start, end);
           const cKey = chunkKey(key, i, version);
           writtenChunkKeys.push(cKey);
-          await table.set(cKey, slice.toString("base64"), { ttlMs });
+          await table.set(cKey, slice.toString("base64"), {
+            ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
+            skipCache,
+          });
         }
       });
       await Promise.all(workers);
 
-      await table.set(`_blob:${key}:meta`, meta, { ttlMs });
+      await table.set(`_blob:${key}:meta`, meta, {
+        ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
+      });
     } catch (err) {
-      // Clean up newly written partial chunks on failure so orphans aren't leaked
       if (writtenChunkKeys.length > 0) {
         await table.deleteMany(writtenChunkKeys).catch(() => {});
       }
       throw err;
     }
 
-    // Best-effort cleanup of replaced version chunks after new manifest is live
-    if (
-      previousMeta &&
-      Number.isSafeInteger(previousMeta.totalChunks) &&
-      previousMeta.totalChunks > 0 &&
-      previousMeta.totalChunks <= MAX_CHUNKS_SAFETY_CAP
-    ) {
-      const oldKeys = buildChunkKeys(key, previousMeta.totalChunks, previousMeta.version);
-      await table.deleteMany(oldKeys).catch(() => {});
-    }
-
+    await this.cleanupReplacedVersion(table, key, previousMeta, version);
     return meta;
+  }
+
+  /**
+   * Stream a large payload into chunked storage without holding the entire Buffer in memory.
+   */
+  static async putBlobStream(
+    table: Table<any>,
+    key: string,
+    stream: AsyncIterable<Buffer | Uint8Array | string>,
+    options: BlobOptions = {},
+  ): Promise<BlobMeta> {
+    assertBlobSupported(table);
+    const { chunkSize, maxBlobSize, skipCache } = validateBlobOptions(options);
+    const previousMeta = await this.getBlobMeta(table, key);
+    const version = randomUUID();
+    const now = Date.now();
+    const expiresAt =
+      options.ttlMs !== undefined && Number.isFinite(options.ttlMs)
+        ? now + options.ttlMs
+        : undefined;
+
+    const writtenChunkKeys: string[] = [];
+    const inFlight = new Set<Promise<void>>();
+    let pendingBuffers: Buffer[] = [];
+    let pendingLen = 0;
+    let totalBytes = 0;
+    let chunkIdx = 0;
+
+    const scheduleSliceUpload = async (slice: Buffer): Promise<void> => {
+      if (chunkIdx >= MAX_CHUNKS_SAFETY_CAP) {
+        throw new KvdbError(
+          "CONFIG",
+          `Blob exceeded safety chunk limit ${MAX_CHUNKS_SAFETY_CAP}`,
+        );
+      }
+      const cKey = chunkKey(key, chunkIdx++, version);
+      writtenChunkKeys.push(cKey);
+      const task = table
+        .set(cKey, slice.toString("base64"), {
+          ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
+          skipCache,
+        })
+        .finally(() => {
+          inFlight.delete(task);
+        });
+      inFlight.add(task);
+      if (inFlight.size >= MAX_UPLOAD_CONCURRENCY) {
+        await Promise.race(inFlight);
+      }
+    };
+
+    try {
+      for await (const raw of stream) {
+        const piece = typeof raw === "string"
+          ? Buffer.from(raw, "utf8")
+          : Buffer.isBuffer(raw)
+            ? raw
+            : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+        if (piece.length === 0) continue;
+
+        totalBytes += piece.length;
+        if (maxBlobSize > 0 && Number.isFinite(maxBlobSize) && totalBytes > maxBlobSize) {
+          throw new KvdbError(
+            "CONFIG",
+            `Blob stream size ${totalBytes} bytes exceeds maximum allowed limit of ${maxBlobSize} bytes`,
+          );
+        }
+
+        pendingBuffers.push(piece);
+        pendingLen += piece.length;
+
+        while (pendingLen >= chunkSize) {
+          const combined = pendingBuffers.length === 1 ? pendingBuffers[0]! : Buffer.concat(pendingBuffers);
+          const slice = combined.subarray(0, chunkSize);
+          await scheduleSliceUpload(slice);
+          const rest = combined.subarray(chunkSize);
+          pendingBuffers = rest.length > 0 ? [rest] : [];
+          pendingLen = rest.length;
+        }
+      }
+
+      if (pendingLen > 0) {
+        const tail = pendingBuffers.length === 1 ? pendingBuffers[0]! : Buffer.concat(pendingBuffers);
+        await scheduleSliceUpload(tail);
+      } else if (chunkIdx === 0) {
+        await scheduleSliceUpload(Buffer.alloc(0));
+      }
+
+      await Promise.all(inFlight);
+
+      const meta: BlobMeta = {
+        key,
+        size: totalBytes,
+        chunkSize,
+        totalChunks: chunkIdx,
+        contentType: options.contentType,
+        createdAt: now,
+        version,
+      };
+      await table.set(`_blob:${key}:meta`, meta, {
+        ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
+      });
+      await this.cleanupReplacedVersion(table, key, previousMeta, version);
+      return meta;
+    } catch (err) {
+      await Promise.allSettled(inFlight);
+      if (writtenChunkKeys.length > 0) {
+        await table.deleteMany(writtenChunkKeys).catch(() => {});
+      }
+      throw err;
+    }
   }
 
   /**
@@ -152,13 +276,12 @@ export class BlobStorage {
     }
 
     const chunkKeys = buildChunkKeys(key, meta.totalChunks, meta.version);
-    const chunks = await table.getMany(chunkKeys);
+    const chunks = await table.getMany(chunkKeys, { skipCache: true });
     const buffers: Buffer[] = [];
 
     for (let i = 0; i < chunks.length; i++) {
       const chunkRaw = chunks[i];
       if (typeof chunkRaw !== "string") {
-        // Missing chunk: partial corruption or expired
         return undefined;
       }
       buffers.push(Buffer.from(chunkRaw, "base64"));
@@ -166,6 +289,65 @@ export class BlobStorage {
 
     const assembled = Buffer.concat(buffers);
     return assembled.length === meta.size ? assembled : undefined;
+  }
+
+  /**
+   * Stream chunks of a stored blob sequentially without buffering the entire payload in memory.
+   */
+  static async *getBlobStream(
+    table: Table<any>,
+    key: string,
+  ): AsyncGenerator<Buffer, void, unknown> {
+    assertBlobSupported(table);
+    const meta = await this.getBlobMeta(table, key);
+    if (!meta) return;
+
+    if (
+      !Number.isSafeInteger(meta.totalChunks) ||
+      meta.totalChunks < 0 ||
+      meta.totalChunks > MAX_CHUNKS_SAFETY_CAP
+    ) {
+      return;
+    }
+
+    if (meta.size === 0) {
+      return;
+    }
+
+    const BATCH = MAX_UPLOAD_CONCURRENCY;
+    const fetchBatch = (start: number): Promise<unknown[]> => {
+      const count = Math.min(BATCH, meta.totalChunks - start);
+      const keys = Array.from({ length: count }, (_, offset) =>
+        chunkKey(key, start + offset, meta.version),
+      );
+      return table.getMany(keys, { skipCache: true });
+    };
+
+    let totalRead = 0;
+    let currentPromise: Promise<unknown[]> | undefined = fetchBatch(0);
+    for (let start = 0; start < meta.totalChunks; start += BATCH) {
+      const nextStart = start + BATCH;
+      const nextPromise: Promise<unknown[]> | undefined =
+        nextStart < meta.totalChunks ? fetchBatch(nextStart) : undefined;
+
+      const chunks = await currentPromise!;
+      for (const raw of chunks) {
+        if (typeof raw !== "string") {
+          throw new KvdbError("QUERY", `Missing or expired blob chunk for key "${key}"`);
+        }
+        const buf = Buffer.from(raw, "base64");
+        totalRead += buf.length;
+        yield buf;
+      }
+      currentPromise = nextPromise;
+    }
+
+    if (totalRead !== meta.size) {
+      throw new KvdbError(
+        "QUERY",
+        `Corrupted blob "${key}": expected ${meta.size} bytes, got ${totalRead}`,
+      );
+    }
   }
 
   /**
@@ -203,5 +385,23 @@ export class BlobStorage {
     ]);
 
     return true;
+  }
+
+  private static async cleanupReplacedVersion(
+    table: Table<any>,
+    key: string,
+    previousMeta: BlobMeta | undefined,
+    currentVersion: string,
+  ): Promise<void> {
+    if (
+      previousMeta &&
+      previousMeta.version !== currentVersion &&
+      Number.isSafeInteger(previousMeta.totalChunks) &&
+      previousMeta.totalChunks > 0 &&
+      previousMeta.totalChunks <= MAX_CHUNKS_SAFETY_CAP
+    ) {
+      const oldKeys = buildChunkKeys(key, previousMeta.totalChunks, previousMeta.version);
+      await table.deleteMany(oldKeys).catch(() => {});
+    }
   }
 }

@@ -178,7 +178,7 @@ export function validateMultiKeySchema(schema: TableSchema | MultiKeySchema): vo
 
   const keys = schema.keys ?? schema.columns ?? {};
 
-  if (pkName in keys) {
+  if (Object.hasOwn(keys, pkName)) {
     throw new KvdbSchemaError(`Primary key "${pkName}" cannot also be declared in secondary keys`);
   }
 
@@ -217,7 +217,7 @@ export function validateMultiKeySchema(schema: TableSchema | MultiKeySchema): vo
       throw new KvdbSchemaError("Index must contain at least one key");
     }
     for (const key of cols) {
-      if (key !== pkName && !(key in keys)) {
+      if (key !== pkName && !Object.hasOwn(keys, key)) {
         throw new KvdbSchemaError(`Index references unknown key: ${key}`);
       }
     }
@@ -372,7 +372,7 @@ export function evolveSchemaAddIndex(
     throw new KvdbSchemaError("Index must contain at least one key");
   }
   for (const key of cols) {
-    if (key !== norm.primaryKey.name && !(key in norm.keys)) {
+    if (key !== norm.primaryKey.name && !Object.hasOwn(norm.keys, key)) {
       throw new KvdbSchemaError(`Index references unknown key: ${key}`);
     }
   }

@@ -7,13 +7,59 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: Milestone 4 全仓审计、安全并发加固、代码去重、语义一致性、最新数据库适配与真实 Docker 合规验证 (`TASK-042` ~ `TASK-046`)
-- **当前 Task**: `TASK-042` ~ `TASK-046` 全部完成
-- **当前状态**: **DONE** (严格 TS 类型检查 0 错误；42 个测试套件共 518 项测试 0 跳过全量通过——含 `postgres:18-alpine`、`mysql:8.4`、`mongo:8`、`redis:8-alpine`、`node:sqlite` 五大驱动合规及 Live E2E；`pnpm build`、`pnpm examples`（26/26）与 `pnpm bench` 全绿通过)
+- **当前 Goal**: Milestone 6 全面极致优化（`TASK-051` ~ `TASK-054`：查询下推、`explain`、排序复合 Keyset 游标、自适应微批、Blob 流式管道、`$all`/`$size`、Redis 原生 Lua 快路径与 Docker 5 引擎合规 CI 验证）
+- **当前 Task**: `TASK-051` ~ `TASK-054` 全部完成（历史任务 `TASK-001` ~ `TASK-054` 全部收口）
+- **当前状态**: **DONE**（严格 `tsc --noEmit --noUnusedLocals --noUnusedParameters` 0 错误；`pnpm build` CJS/ESM/DTS 构建通过；Docker 5 引擎环境下 `pnpm test` 49 个文件 **562/562 项测试 0 跳过全部通过**；`pnpm examples` **26/26 全量通过**；`pnpm bench` 与 `pnpm bench:drivers` 全绿通过，临时测试容器已 `down -v` 清理）
 
 ---
 
-## 2. 本次阶段交付清单 (`TASK-042` ~ `TASK-046`)
+## 2. 本次阶段交付清单 (Milestone 6: `TASK-051` ~ `TASK-054`)
+
+1. **查询 `select` 驱动下推、SQLite 事件循环让渡与 `table.explain()` (`TASK-051`)**:
+   - 新增 [projection.ts](file:///ssd0/git/kvdb-nodejs/src/query/projection.ts) 统一字段裁剪与 SQL/Mongo 下推还原逻辑；MongoDB 直接下推 `doc.<path>` 投影跳过大字符串 `value` 传输，SQLite/PG/MySQL 对 KV 宽表与 SchemaTable 使用原生 JSON 数组片段抽选（精确区分缺失与 `null` 且兼容 `softDelete` `_deletedAt` 标记）。
+   - `FindQuery`/`FindOptions` 新增 `yieldEvery?: number` 支持 SQLite `findCursor` 周期性 `setImmediate` 事件循环让渡；新增 `table.explain(query)` 输出驱动、Query Cache、待刷批处理、物理列路由、Keyset 状态与目标 SQL/Filter 诊断。
+   - 新增 [task051-pushdown-explain.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task051-pushdown-explain.test.ts)（4 项测试）。
+2. **PG/MySQL 单列排序 Keyset 游标、自适应微批与 Blob 流式管道 (`TASK-052`)**:
+   - 在 [schema-helpers.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/shared/schema-helpers.ts) 抽象 NULL-safe 单字段 `sort` + 主键 tiebreaker 键集分页谓词（精准适配 PostgreSQL `NULLS LAST/FIRST` 与 MySQL 默认空序），`PostgresDriver` / `PostgresSchemaTable` / `MysqlDriver` / `MysqlSchemaTable` 的 `findCursor` 彻底摆脱单字段排序 `OFFSET` 退化。
+   - [batcher.ts](file:///ssd0/git/kvdb-nodejs/src/core/batcher.ts) 新增可选 `adaptive?: boolean`（默认 `false` 保持零破坏兼容）：空闲突发首写切为 `queueMicrotask`（~0ms 延迟），保持同 tick 合并。
+   - [blob.ts](file:///ssd0/git/kvdb-nodejs/src/blob/blob.ts) 将 `putBlobStream` 升级为有界并发写池（`MAX_UPLOAD_CONCURRENCY = 4`）、`getBlobStream` 升级为双缓冲预取读管道。
+   - 新增 [task052-cursor-adaptive-blob.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task052-cursor-adaptive-blob.test.ts)（4 项测试）。
+3. **数组操作符 (`$all` / `$size`) 与 Redis 1-RTT 原生快路径 (`TASK-053`)**:
+   - 跨引擎实现 `$all` / `$size` 解析、校验、JS 求值及 SQL/Mongo 编译（SQLite 外表限定 `json_each` 防列名遮蔽、PG `jsonb @>`、MySQL `JSON_CONTAINS`、Mongo 原生翻译）。
+   - 在 [types.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/types.ts)、[redis-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/redis/redis-driver.ts)、[lock.ts](file:///ssd0/git/kvdb-nodejs/src/lock/lock.ts) 与 [rate-limiter.ts](file:///ssd0/git/kvdb-nodejs/src/limiter/rate-limiter.ts) 落地单 RTT `SET NX PX` 与 Lua 锁/滑动窗口限流快路径，并为 `RedisDriver.findCursor` 补齐 `select` 投影。
+   - 新增 [task053-array-ops-redis-fastpath.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task053-array-ops-redis-fastpath.test.ts)（3 项测试）。
+4. **多驱动对比基准、Docker 5 引擎 CI 与实库零跳过验证 (`TASK-054`)**:
+   - 新增 [docker-compose.test.yml](file:///ssd0/git/kvdb-nodejs/docker-compose.test.yml)、[.github/workflows/ci.yml](file:///ssd0/git/kvdb-nodejs/.github/workflows/ci.yml) 与 [bench-drivers.ts](file:///ssd0/git/kvdb-nodejs/bench/bench-drivers.ts)（`pnpm bench:drivers`），同步更新 [SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md) 与 [BUILD.md](file:///ssd0/git/kvdb-nodejs/docs/BUILD.md)，并在 [driver-compliance.ts](file:///ssd0/git/kvdb-nodejs/test/compliance/driver-compliance.ts) 补充 5 引擎扩展算子/投影/排序游标合规用例。
+
+---
+
+## 3. 前次阶段交付归档 (`TASK-047` ~ `TASK-050` / `TASK-042` ~ `TASK-046`)
+
+1. **P0 安全加固、内部表隔离与并发原子性修复 (`TASK-047`)**:
+   - MongoDB 主表/SchemaTable、Redis、SQL 查询编译器/解析器（含 `CompareOp`、`parseSort`、`Number.isSafeInteger` 索引段、SQL 方言 JSON 路径单引号转义）、`Object.hasOwn` 原型污染拦截、MySQL `utf8mb4_bin` 排序规则及显式 `ESCAPE '|'`、Redis 去重前缀与连接串凭据脱敏全面加固。
+   - 修复内部 `_kvdb_*`/`__kvdb_*` 协调表先于业务调用打开时被污染的问题（强制 `isInternal`、`cache=undefined`、`autoBatch=undefined`、`queryCache=false`）。
+   - `LockManager.extend()` 校验 `curr.expiresAt > Date.now()` 防锁复活；`IdempotencyManager` 使用 `claimToken` 校验防过期执行器覆盖；`RateLimiter.consume()` 改用原子 `table.update()`，拒绝请求不污染计数。
+   - 新增 [task047-security-concurrency.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task047-security-concurrency.test.ts)（8 项测试）。
+2. **热路径性能、O(1) 缓存失效与指标精度升级 (`TASK-048`)**:
+   - `Table` 写入与 `Cache.set()` 切换为 `serializeFast()`；Query Cache 改用 `_qce:<tableScope>` 单调递增 Epoch 实现 O(1) 逻辑失效，`dropTable()` 同步清理 Epoch；`Cache.readRaw()` 新增 `startVersion` 并发写防陈旧回填；`Table.getMany()` 接入缓存读通与回填；`Table.update()` 与 `WriteBatcher` 通过 `runWithActiveUpdateLock` 串行协同；`WriteBatcher` 背压改 `while` 循环；`MetricsCollector` 指标采样切至 `performance.now()` 精确记录亚毫秒延迟；修复 [bench-core.ts](file:///ssd0/git/kvdb-nodejs/bench/bench-core.ts) 配置笔误。
+   - 新增 [task048-perf-cache-batch.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task048-perf-cache-batch.test.ts)（6 项测试）。
+3. **全驱动流式游标、SQLite LRU、PubSub 与 Blob 升级 (`TASK-049`)**:
+   - SQLite `getCachedStatement()` 升级为真 LRU；Postgres/MySQL 默认排序下 `findCursor`（KV 与 SchemaTable）升级为 Keyset 键集分页（`key > lastKey`），消除大表 `OFFSET` 性能退化；MySQL 补齐惰性 TTL 删除与 `openSchemaTable()` 并发 `GET_LOCK`/`RELEASE_LOCK`。
+   - `PubSubManager` 采用可字典序排序的复合 `(timestamp, id)` `$or` 游标与单轮突发批处理循环，彻底解决同毫秒 >100 条漏投；`BlobStorage` 默认开启 `bypassCache: true` 防热点缓存污染，统一所有分块绝对过期时间，并新增 `putBlobStream` / `getBlobStream`。
+   - 新增 [task049-streaming-pubsub-blob.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task049-streaming-pubsub-blob.test.ts)（4 项测试）。
+4. **显式事务、安全查询扩展、Watch/Hooks 对齐与文档收口 (`TASK-050`)**:
+   - 新增 `db.transaction(fn)` 跨表显式事务（基于 `AsyncLocalStorage` 透传 SQLite `SAVEPOINT`/PG/MySQL/MongoDB 会话，Redis 明确抛出 `KvdbUnsupportedError`），入事务前刷新微批并在提交后执行延迟缓存失效。
+   - 新增 `$startsWith` / `$contains` / `$like`（严格字符串类型、SQL `ESCAPE '|'` 与 Mongo 转义正则防 ReDoS）及 `select` 字段点分投影；对齐 `Table.watch` 与生命周期钩子在 `update`/`updateRecord`/`setMany`/`deleteMany`/`delete`/`increment` 上的一致触发；`Queue` 支持 `jobId` 活跃任务去重、`pop()` 主动触发 `Cron` 下一周期与 `heartbeat()` 租约校验。
+   - 同步更新 [SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md)、[DECISIONS.md](file:///ssd0/git/kvdb-nodejs/docs/AI/DECISIONS.md)（`KD-24`）、[TASK_INDEX.md](file:///ssd0/git/kvdb-nodejs/docs/AI/TASK_INDEX.md) 及 `TASK-047`~`TASK-050` 任务书；新增 [task050-transactions-query-queue.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task050-transactions-query-queue.test.ts)（5 项测试）。
+
+---
+
+## 3. 前次任务归档 (`TASK-042` ~ `TASK-046`)
+
+- **当前 Goal**: Milestone 4 全仓审计、安全并发加固、代码去重、语义一致性、最新数据库适配与真实 Docker 合规验证 (`TASK-042` ~ `TASK-046`)
+- **当时验证**: 严格 TS 0 错误，42 个测试套件共 518 项测试 0 跳过（含 Docker 下 PG18 / MySQL 8.4 / Mongo 8 / Redis 8 与 SQLite）。
+
+### 历史交付清单 (`TASK-042` ~ `TASK-046`)
 
 1. **P0 安全与高并发原子性加固 (`TASK-042`)**:
    - 内部协调表（Lock/Idempotency/RateLimiter/Queue/PubSub）统一强制关闭 `cache` 与 `autoBatch` 并隔离外部用户钩子。

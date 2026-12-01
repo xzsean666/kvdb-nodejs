@@ -240,3 +240,21 @@
   1. **MySQL 8.4/9.x 兼容**：`MysqlDriverFactory.connect()` 探测版本并对 MySQL >= 8.0.20（非 MariaDB）启用行别名语法 `AS new_row ON DUPLICATE KEY UPDATE col = new_row.col`，`MysqlDialect` 使用 `JSON_TYPE` 护栏类型转换；`MysqlDriver` 与 `MysqlSchemaTable` 均实现分块流式 `findCursor`。
   2. **Postgres / Mongo / Redis 流式与稳定性升级**：Postgres `openSchemaTable` 在事务内使用 `pg_advisory_xact_lock` 并修复 JSONB 字符串标量反序列化；Mongo 为主表补充 `{ expiresAt: 1 }` 索引；所有 5 大驱动全量实现真流式 `findCursor`；Redis 取消 `scanKeys` 10k 截断并流式处理 `SCAN` 批次及保留 `PTTL`。
   3. **低性价比模块收敛与加固**：`PubSubManager` 增加重入轮询锁与同毫秒去重游标；`BlobStorage` 启用版本化分片 Key、有界并发 (4)、失败回滚清理并禁止与 `softDelete` 混用；`AutoIndexManager` 支持查询去重、非 JSON 后端跳过与失败路径重入。
+
+### KD-24. Milestone 5 全面优化升级架构决策 (`TASK-047` ~ `TASK-050`)
+- **背景与理由**：
+  在保障 `autoBatch: true` 零破坏兼容（选项 A）的基础上，彻底解决 P0 并发与边界缺陷、消除序列化与 Query Cache 失效性能瓶颈、消除 PG/MySQL 大表 `findCursor` 的 `OFFSET` $O(N^2)$ 扫描退化，并补齐显式事务、`select` 投影及安全字符串查询能力。
+- **决策内容**：
+  1. **O(1) Query Cache Epoch 逻辑失效**：引入表级单调版本号 `_qce:<tableScope>`，写入/删除/清空/删表时直接自增版本后缀；彻底消除传统 `deleteByPrefix` 触发的 `MemoryStore` 全表扫描或 Redis `SCAN`，保持旧条目依赖 TTL 自然淘汰。
+  2. **显式事务 `db.transaction()` + `AsyncLocalStorage` 透传**：无需改动现有 `Table` 方法签名即可在 SQLite（串行异步锁 + `SAVEPOINT` 嵌套）、PostgreSQL、MySQL、MongoDB 中自动绑定当前事务连接/会话；Redis 显式抛出 `KvdbUnsupportedError`。进入事务前先刷新批处理队列，事务内写入绕过微批直达事务连接，仅在事务提交成功后触发缓存失效。
+  3. **全驱动高性能游标与流式传输**：PG/MySQL 默认排序下的 `findCursor` 切换为 Keyset 键集分页（`key > lastKey`），彻底消除深分页 `OFFSET` 性能坍塌；SQLite 语句池升级为真 LRU；Blob 新增 `bypassCache`（默认 `true`）及 `putBlobStream`/`getBlobStream` 流式存取。
+  4. **安全字符串查询操作符与字段投影**：新增 `$startsWith`/`$contains`/`$like` 与 `select` 点分路径投影。SQL 侧强制类型探测与 `ESCAPE '|'`，Mongo 侧对用户输入正则元字符全量转义以阻断 ReDoS 攻击；查询编译器校验合法 `CompareOp` 与 `Number.isSafeInteger` 索引段。
+
+### KD-25. Milestone 6 极致性能下推、原生快路径与多驱动 Docker 验证架构 (`TASK-051` ~ `TASK-054`)
+- **背景与理由**：
+  在保障跨 5 大数据库零破坏与语义一致的基础上，进一步消除宽文档序列化/反序列化冗余、带排序深分页 `OFFSET` 退化、低并发微批尾延迟、Blob 串行流瓶颈与 Redis 多往返延迟，并补齐自动化多引擎合规与对比基准。
+- **决策内容**：
+  1. **`select` 驱动级下推与语义兜底**：MongoDB 投影直达 `doc.<path>` 跳过大字符串 `value` 传输；SQLite/PG/MySQL 利用原生 JSON 片段数组只抽选定路径，并严格区分“路径缺失”与 `null`，同时 `Table` 保留 `projectValue` 与 `_softDeleted` 兜底对齐。
+  2. **NULL-safe 单列排序复合 Keyset 游标**：PG/MySQL 对单字段 `sort` + 主键 tiebreaker 生成 NULL 语义严格一致的逻辑析取谓词（考虑 PG `NULLS LAST/FIRST` 与 MySQL 默认空序），消除深分页 `OFFSET`；多字段复合排序回退 `OFFSET` 保证通用准确。
+  3. **可选 `adaptive` 微批与 Blob 流式管道**：`WriteBatcher` 新增 `adaptive?: boolean`（默认 `false` 保持零破坏兼容），开启后空闲首写走 `queueMicrotask` 实现 ~0ms 延迟与同 tick 合并；`putBlobStream` / `getBlobStream` 引入有界并发写与双缓冲预取读。
+  4. **查询 `$all`/`$size` 与 Redis 原生 Lua 快路径**：统一跨引擎 `$all`/`$size` 数组能力并暴露 `table.explain(query)`；通过可选驱动接口让 `LockManager`/`RateLimiter` 在 Redis 上自动切换单 RTT Lua 快路径。

@@ -56,12 +56,20 @@
 | **TASK-044** | 核心语义一致性与可靠性修复 | M4 | **DONE** | TASK-043 | `src/core/*`, `src/cache/*`, `src/query/*`, `src/schedule/*`, `src/plugins/*`, `src/adapters/*` |
 | **TASK-045** | 最新数据库版本适配与全驱动真流式性能升级 | M4 | **DONE** | TASK-044 | `src/drivers/*`, `src/metrics/*`, `src/cache/stores/*` |
 | **TASK-046** | 低性价比功能精简加固与全驱动 Docker 真实合规验证 | M4 | **DONE** | TASK-045 | `src/pubsub/*`, `src/blob/*`, `src/core/auto-index.ts`, `test/compliance/*`, `docs/*` |
+| **TASK-047** | P0 安全漏洞、内部表隔离与并发原子性加固 | M5 | **DONE** | TASK-046 | `src/drivers/*`, `src/core/*`, `src/query/*`, `src/lock/*`, `src/idempotency/*`, `src/limiter/*` |
+| **TASK-048** | 序列化、缓存与微批写热路径性能优化 | M5 | **DONE** | TASK-047 | `src/core/table.ts`, `src/core/batcher.ts`, `src/cache/*`, `bench/bench-core.ts` |
+| **TASK-049** | 全驱动真流式游标、MySQL/PG 性能对齐与 PubSub/Blob 升级 | M5 | **DONE** | TASK-048 | `src/drivers/*`, `src/pubsub/*`, `src/blob/*`, `src/core/table.ts` |
+| **TASK-050** | 核心功能补全、语义对齐与文档收口 | M5 | **DONE** | TASK-049 | `src/core/*`, `src/query/*`, `src/queue/*`, `src/drivers/*`, `docs/*` |
+| **TASK-051** | 查询下推 (`select`)、SQLite 事件循环让渡与 `explain` | M6 | **DONE** | TASK-050 | `src/query/*`, `src/core/table.ts`, `src/drivers/*` |
+| **TASK-052** | 排序复合 Keyset 游标、自适应 WriteBatcher 与 Blob 管道 | M6 | **DONE** | TASK-051 | `src/drivers/postgres/*`, `src/drivers/mysql/*`, `src/core/batcher.ts`, `src/blob/*` |
+| **TASK-053** | 数组 `$all`/`$size` 操作符与 Redis 原生 Lua 快路径 | M6 | **DONE** | TASK-052 | `src/query/*`, `src/drivers/*`, `src/lock/*`, `src/limiter/*` |
+| **TASK-054** | 多驱动对比基准、Docker 5 引擎合规 CI 与全量实测验证 | M6 | **DONE** | TASK-053 | `docker-compose.test.yml`, `.github/workflows/ci.yml`, `bench/*`, `docs/*` |
 
 ---
 
 ## 2. 状态流转总览
 
-- **已完成 (DONE)**: TASK-001 ~ TASK-046 (共 46 项)
+- **已完成 (DONE)**: TASK-001 ~ TASK-054 (共 54 项)
 - **进行中 (IN_PROGRESS)**: 0 项
 - **后续规划 (TODO)**: 0 项
 - **待审查/验证中 (REVIEW)**: 0 项

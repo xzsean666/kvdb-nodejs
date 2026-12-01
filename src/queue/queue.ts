@@ -116,7 +116,31 @@ export class Queue<Payload = unknown, Result = unknown> {
       updatedAt: now,
     };
 
-    await this.table.set(id, data, { keys: columns });
+    if (options.jobId !== undefined) {
+      let existingJob: Job<Payload, Result> | undefined;
+      await this.table.updateRecord(id, (current) => {
+        if (
+          current &&
+          (current.columns.state === "waiting" ||
+            current.columns.state === "delayed" ||
+            current.columns.state === "active")
+        ) {
+          existingJob = this.toJob({
+            key: id,
+            value: current.value,
+            columns: current.columns,
+          });
+          return {
+            value: current.value,
+            columns: current.columns,
+          };
+        }
+        return { value: data, columns };
+      });
+      if (existingJob) return existingJob;
+    } else {
+      await this.table.set(id, data, { keys: columns });
+    }
 
     return {
       id,
@@ -274,6 +298,9 @@ export class Queue<Payload = unknown, Result = unknown> {
           continue;
         }
 
+        // Proactively schedule next recurring occurrence on claim so a crashed worker cannot break the cron chain
+        await this.triggerNextSchedule(jobId);
+
         return this.toJob({
           key: jobId,
           value: updated.value,
@@ -415,7 +442,12 @@ export class Queue<Payload = unknown, Result = unknown> {
     const duration = extendMs ?? this.defaultVisibilityTimeoutMs;
     try {
       await this.table.updateRecord(jobId, (current) => {
-        if (!current || current.columns.lockToken !== lockToken) {
+        if (
+          !current ||
+          current.columns.state !== "active" ||
+          current.columns.lockToken !== lockToken ||
+          (typeof current.columns.lockExpiresAt === "number" && current.columns.lockExpiresAt <= now)
+        ) {
           throw new Error("__KVDB_HEARTBEAT_INVALID__");
         }
         return {

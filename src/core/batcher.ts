@@ -4,7 +4,7 @@
 // a configurable debounce window (default 20ms) or capacity threshold (default 50 items).
 // Supports Multi-Key secondary indices, two-layer coalescing (in-memory folding vs sequential,
 // and SQL multi-row aggregation vs single-statement execution), deterministic primary key sorting
-// for PostgreSQL deadlock prevention, unref'd timer for graceful shutdown, and zero error swallowing.
+// for PostgreSQL deadlock prevention, managed flush timer, and zero error swallowing.
 
 export interface AutoBatchOptions {
   /**
@@ -38,6 +38,15 @@ export interface AutoBatchOptions {
    * Default: maxBatchSize * 10 (e.g. 500).
    */
   maxBufferSize?: number;
+
+  /**
+   * Adaptive low-latency micro-batching: when idle (no active flush in progress),
+   * schedules flush on the next microtask (~0ms) so single/sparse writes avoid the
+   * 20ms timer delay while synchronous bursts in the same turn still coalesce.
+   * Under sustained concurrent flushing, falls back to the normal batch window.
+   * Default: false (preserves window timer semantics).
+   */
+  adaptive?: boolean;
 }
 
 export const DEFAULT_AUTOBATCH_OPTIONS: Required<AutoBatchOptions> = {
@@ -46,6 +55,7 @@ export const DEFAULT_AUTOBATCH_OPTIONS: Required<AutoBatchOptions> = {
   coalesce: true,
   sqlAggregation: true,
   maxBufferSize: 500,
+  adaptive: false,
 };
 
 /**
@@ -149,6 +159,7 @@ export class WriteBatcher<V = unknown> {
   private readonly coalesceEnabled: boolean;
   private readonly sqlAggregation: boolean;
   private readonly maxBufferSize: number;
+  private readonly adaptive: boolean;
 
   /** Keyed map used when coalesce=true */
   private pendingMap = new Map<string, PendingBatchItem<V>>();
@@ -163,6 +174,7 @@ export class WriteBatcher<V = unknown> {
   private completedSeq = 0;
 
   private timer: NodeJS.Timeout | null = null;
+  private microtaskScheduled = false;
   private activeFlushPromise?: Promise<void>;
 
   constructor(
@@ -174,6 +186,7 @@ export class WriteBatcher<V = unknown> {
     this.coalesceEnabled = options?.coalesce ?? true;
     this.sqlAggregation = options?.sqlAggregation ?? true;
     this.maxBufferSize = Math.max(this.maxBatchSize, options?.maxBufferSize ?? this.maxBatchSize * 10);
+    this.adaptive = options?.adaptive ?? false;
   }
 
   /**
@@ -181,7 +194,7 @@ export class WriteBatcher<V = unknown> {
    */
   async enqueue(item: BatchSetItem<V>): Promise<void> {
     // Capacity backpressure check: if buffer is flooded, force immediate drain
-    if (this.pendingCount >= this.maxBufferSize) {
+    while (this.pendingCount >= this.maxBufferSize) {
       await this.flush();
     }
 
@@ -253,7 +266,7 @@ export class WriteBatcher<V = unknown> {
    * Enqueues or merges a delete operation for a key into the micro-batch buffer.
    */
   async enqueueDelete(key: string | number): Promise<boolean> {
-    if (this.pendingCount >= this.maxBufferSize) {
+    while (this.pendingCount >= this.maxBufferSize) {
       await this.flush();
     }
 
@@ -355,7 +368,21 @@ export class WriteBatcher<V = unknown> {
   private checkFlushConditions(): void {
     if (this.pendingCount >= this.maxBatchSize) {
       void this.triggerFlush();
-    } else if (!this.timer) {
+      return;
+    }
+    if (this.adaptive && !this.activeFlushPromise) {
+      if (!this.microtaskScheduled) {
+        this.microtaskScheduled = true;
+        queueMicrotask(() => {
+          this.microtaskScheduled = false;
+          if (this.pendingCount > 0) {
+            void this.triggerFlush();
+          }
+        });
+      }
+      return;
+    }
+    if (!this.timer && !this.microtaskScheduled) {
       this.timer = setTimeout(() => {
         this.timer = null;
         void this.triggerFlush();

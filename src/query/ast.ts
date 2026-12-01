@@ -7,7 +7,7 @@
 
 import type { JsonValue } from "../types/json.js";
 
-/** Comparison operators supported in v1 (see docs/SPEC.md §6.2). */
+/** Comparison operators supported (see docs/SPEC.md §6.2). */
 export type CompareOp =
   | "$eq"
   | "$ne"
@@ -16,7 +16,12 @@ export type CompareOp =
   | "$lt"
   | "$lte"
   | "$in"
-  | "$nin";
+  | "$nin"
+  | "$startsWith"
+  | "$contains"
+  | "$like"
+  | "$all"
+  | "$size";
 
 /**
  * A path into a JSON value. Segments are object keys or array indices.
@@ -55,4 +60,8 @@ export interface FindOptions {
   limit?: number;
   offset?: number;
   sort?: SortSpec[];
+  /** Optional dotted field projection pushed down to storage drivers when supported. */
+  select?: string[];
+  /** Optional cursor yield interval (rows per event-loop tick) for synchronous drivers. */
+  yieldEvery?: number;
 }

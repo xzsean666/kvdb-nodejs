@@ -69,7 +69,35 @@ function compileCompare(op: string, field: string, value: JsonValue): Record<str
   if (op === "$eq") {
     return containsOperatorKeys(value) ? { [field]: { $eq: value } } : { [field]: value };
   }
+  if (op === "$startsWith") {
+    return { [field]: { $regex: `^${escapeMongoRegex(String(value))}` } };
+  }
+  if (op === "$contains") {
+    return { [field]: { $regex: escapeMongoRegex(String(value)) } };
+  }
+  if (op === "$like") {
+    let regexStr = "^";
+    for (const ch of String(value)) {
+      if (ch === "%") regexStr += ".*";
+      else if (ch === "_") regexStr += ".";
+      else regexStr += escapeMongoRegex(ch);
+    }
+    regexStr += "$";
+    return { [field]: { $regex: regexStr, $options: "s" } };
+  }
+  if (op === "$size") {
+    return { [field]: { $size: value } };
+  }
+  if (op === "$all") {
+    const arr = Array.isArray(value) ? value : [];
+    const safeElems = arr.map((item) => (containsOperatorKeys(item) ? { $eq: item } : item));
+    return { [field]: { $all: safeElems } };
+  }
   return { [field]: { [op]: value } };
+}
+
+function escapeMongoRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Render a FieldPath as a Mongo dotted path (array indices are dotted too). */

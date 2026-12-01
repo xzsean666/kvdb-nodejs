@@ -27,9 +27,11 @@ export function safeIndexName(raw: string, maxLen = 63): string {
   return `idx_${hash}_${raw.slice(0, Math.max(16, maxLen - hash.length - 5))}`;
 }
 
-/** Escape LIKE wildcards (`\`, `%`, `_`) so prefixes match literally with `ESCAPE '\'`. */
-export function escapeSqlLike(prefix: string): string {
-  return prefix.replace(/[\\%_]/g, (char) => `\\${char}`);
+/** Escape LIKE wildcards (`escapeChar`, `%`, `_`) so prefixes match literally with `ESCAPE '<escapeChar>'`. */
+export function escapeSqlLike(prefix: string, escapeChar = "\\"): string {
+  const escapedChar = escapeChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`[${escapedChar}%_]`, "g");
+  return prefix.replace(pattern, (char) => `${escapeChar}${char}`);
 }
 
 export function validateQueryColumns(node: QueryNode, schema: TableSchema): void {
@@ -82,4 +84,64 @@ export function formatSqlDefault(
     throw new KvdbConfigError(`Non-finite numeric default is not supported: ${String(value)}`);
   }
   return String(value);
+}
+
+/**
+ * Build a NULL-safe keyset cursor filter predicate for single-column sorts with a
+ * deterministic ascending primary key tiebreaker.
+ * Accounts for PostgreSQL (ASC = NULLS LAST, DESC = NULLS FIRST) and MySQL
+ * (ASC = NULLS FIRST, DESC = NULLS LAST).
+ */
+export function buildSingleSortKeysetClause(options: {
+  dialect: "postgres" | "mysql";
+  sortExpr: string;
+  pkExpr: string;
+  direction: "asc" | "desc";
+  lastSortVal: unknown;
+  lastPk: string | number;
+  params: unknown[];
+}): string {
+  const { dialect, sortExpr, pkExpr, direction, lastSortVal, lastPk, params } = options;
+  const bind = (val: unknown): string => {
+    const idx = params.push(val);
+    return dialect === "postgres" ? `$${idx}` : "?";
+  };
+  const isNull = lastSortVal === null || lastSortVal === undefined;
+  const isAsc = direction === "asc";
+
+  if (dialect === "postgres") {
+    // Postgres ASC puts NULLS LAST; DESC puts NULLS FIRST
+    if (isAsc) {
+      if (isNull) {
+        return `((${sortExpr}) IS NULL AND ${pkExpr} > ${bind(lastPk)})`;
+      }
+      const pSort = bind(lastSortVal);
+      const pPk = bind(lastPk);
+      return `((${sortExpr}) > ${pSort} OR (${sortExpr}) IS NULL OR ((${sortExpr}) = ${pSort} AND ${pkExpr} > ${pPk}))`;
+    }
+    if (isNull) {
+      return `(((${sortExpr}) IS NULL AND ${pkExpr} > ${bind(lastPk)}) OR (${sortExpr}) IS NOT NULL)`;
+    }
+    const pSort = bind(lastSortVal);
+    const pPk = bind(lastPk);
+    return `((${sortExpr}) < ${pSort} OR ((${sortExpr}) = ${pSort} AND ${pkExpr} > ${pPk}))`;
+  }
+
+  // MySQL: ASC puts NULLS FIRST; DESC puts NULLS LAST
+  if (isAsc) {
+    if (isNull) {
+      return `(((${sortExpr}) IS NULL AND ${pkExpr} > ${bind(lastPk)}) OR (${sortExpr}) IS NOT NULL)`;
+    }
+    const pGt = bind(lastSortVal);
+    const pEq = bind(lastSortVal);
+    const pPk = bind(lastPk);
+    return `((${sortExpr}) > ${pGt} OR ((${sortExpr}) = ${pEq} AND ${pkExpr} > ${pPk}))`;
+  }
+  if (isNull) {
+    return `((${sortExpr}) IS NULL AND ${pkExpr} > ${bind(lastPk)})`;
+  }
+  const pLt = bind(lastSortVal);
+  const pEq = bind(lastSortVal);
+  const pPk = bind(lastPk);
+  return `((${sortExpr}) < ${pLt} OR (${sortExpr}) IS NULL OR ((${sortExpr}) = ${pEq} AND ${pkExpr} > ${pPk}))`;
 }

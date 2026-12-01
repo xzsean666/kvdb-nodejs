@@ -8,6 +8,7 @@
 // Multiple KVDB instances coexist independently (db1, db2): each owns its own
 // factory, connection, and cache.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Driver, DriverFactory } from "../drivers/types.js";
 import { SqliteDriverFactory } from "../drivers/sqlite/sqlite-driver.js";
 import { PostgresDriverFactory } from "../drivers/postgres/postgres-driver.js";
@@ -21,7 +22,7 @@ import { HookRuntime } from "../plugins/runtime.js";
 import type { Plugin } from "../plugins/types.js";
 import { AutoIndexManager } from "./auto-index.js";
 import type { JsonValue } from "../types/json.js";
-import { KvdbConfigError, KvdbConnectionError } from "./errors.js";
+import { KvdbConfigError, KvdbConnectionError, KvdbUnsupportedError } from "./errors.js";
 import type {
   TableSchema,
   MultiKeySchema,
@@ -123,6 +124,9 @@ export class KVDB {
   private readonly autoBatch: boolean | AutoBatchOptions | undefined;
   private readonly tableCache = new Map<string, Table<any, any>>();
   private readonly queueCache = new Map<string, Queue<any, any>>();
+  private readonly txStateStorage = new AsyncLocalStorage<{
+    onCommitInvalidations: Array<() => Promise<void>>;
+  }>();
   private lockManager?: LockManager;
   private idempotencyManager?: IdempotencyManager;
   private pubsubManager?: PubSubManager;
@@ -180,8 +184,12 @@ export class KVDB {
     namespace: string,
     options: TableOptions<Columns> = {},
   ): Table<Value, Columns> {
+    const isInternal = Boolean(options.internal) || namespace.startsWith("_kvdb_") || namespace.startsWith("__kvdb_");
     const cached = this.tableCache.get(namespace);
     if (cached) {
+      if (isInternal && !cached.isInternal) {
+        throw new KvdbConfigError(`Table "${namespace}" cannot be reopened as an internal table.`);
+      }
       if (options.schema) {
         if (!cached.schema) {
           throw new KvdbConfigError(`Table "${namespace}" is already opened as a basic KV table without schema.`);
@@ -198,10 +206,13 @@ export class KVDB {
       return cached as Table<Value, Columns>;
     }
 
-    const cache = options.cache === false ? undefined : (options.cache ? toCache(options.cache) : this.cache);
-    const autoBatch = resolveAutoBatchOptions(options.autoBatch, this.autoBatch);
+    const cache = isInternal || options.cache === false
+      ? undefined
+      : (options.cache ? toCache(options.cache) : this.cache);
+    const autoBatch = isInternal
+      ? undefined
+      : resolveAutoBatchOptions(options.autoBatch, this.autoBatch);
     const effectiveSchemaName = this.tablePrefix ? `${this.tablePrefix}${namespace}` : namespace;
-    const isInternal = Boolean(options.internal) || namespace.startsWith("_kvdb_") || namespace.startsWith("__kvdb_");
     const hooks = isInternal ? new HookRuntime() : this.hooks;
     const tbl = new Table<Value, Columns>({
       getDriver: () => this.getDriver(),
@@ -212,8 +223,13 @@ export class KVDB {
       schemaName: effectiveSchemaName,
       schema: options.schema,
       autoBatch,
-      queryCache: options.queryCache,
+      queryCache: isInternal ? false : options.queryCache,
       softDelete: options.softDelete,
+      internal: isInternal,
+      isInTransaction: () => this.txStateStorage.getStore() !== undefined,
+      registerTxCacheInvalidation: (fn) => {
+        this.txStateStorage.getStore()?.onCommitInvalidations.push(fn);
+      },
       getPubSub: (createIfMissing = false) => (createIfMissing ? this.pubsub() : this.pubsubManager),
       metrics: this.metrics,
     });
@@ -230,6 +246,36 @@ export class KVDB {
     for (const idx of options.addIndexes ?? []) {
       await tbl.addIndex(idx);
     }
+  }
+
+  /**
+   * Execute an async callback inside a backend ACID transaction.
+   * All Table reads/writes invoked within `fn` share the same transaction
+   * connection/session, flush/bypass micro-batching, and avoid polluting caches on rollback.
+   */
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    const driver = await this.getDriver();
+    if (!driver.transaction) {
+      throw new KvdbUnsupportedError(
+        `Interactive transactions are not supported by the "${driver.provider}" driver`,
+      );
+    }
+
+    const existingStore = this.txStateStorage.getStore();
+    if (existingStore) {
+      return driver.transaction(fn);
+    }
+
+    for (const tbl of this.tableCache.values()) {
+      await tbl.flush();
+    }
+
+    const txState = { onCommitInvalidations: [] as Array<() => Promise<void>> };
+    const result = await driver.transaction(() => this.txStateStorage.run(txState, fn));
+    if (txState.onCommitInvalidations.length > 0) {
+      await Promise.all(txState.onCommitInvalidations.map((inv) => inv().catch(() => {})));
+    }
+    return result;
   }
 
   /**
@@ -347,7 +393,7 @@ export class KVDB {
     }
     if (this.cache) {
       await this.cache.deleteByPrefix(`schema:${this.tablePrefix}${effectiveName}:`).catch(() => {});
-      await this.cache.deleteByPrefix(`_qc:${this.tablePrefix}${name}:`).catch(() => {});
+      await this.cache.delete(`_qce:${this.tablePrefix}${name}`).catch(() => {});
     }
     const driver = await this.getDriver();
     if (driver.dropSchemaTable) {
@@ -455,10 +501,7 @@ export class KVDB {
       };
     } catch (err) {
       const rawMessage = err instanceof Error ? err.message : String(err);
-      const safeMessage = rawMessage.replace(
-        /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s/]+@/g,
-        "$1***@",
-      );
+      const safeMessage = redactConnectionCredentials(rawMessage);
       return {
         ok: false,
         provider: this.factory.provider,
@@ -479,6 +522,12 @@ export class KVDB {
         if (this.cleanupTimer !== undefined) {
           clearInterval(this.cleanupTimer);
           this.cleanupTimer = undefined;
+        }
+        if (err instanceof Error) {
+          const safeMsg = redactConnectionCredentials(err.message);
+          if (safeMsg !== err.message) {
+            throw new KvdbConnectionError(safeMsg);
+          }
         }
         throw err;
       });
@@ -528,7 +577,6 @@ function createDriverFactory(options: KVDBOptions): DriverFactory {
     case "redis":
       return new RedisDriverFactory({
         url: options.url,
-        keyPrefix: options.tablePrefix,
         redisOptions: options.pool,
       });
     case "mysql":
@@ -558,4 +606,12 @@ function resolveAutoIndex(
   if (!option) return undefined;
   const threshold = option === true ? 25 : option.threshold;
   return new AutoIndexManager(threshold);
+}
+
+function redactConnectionCredentials(message: string): string {
+  return message
+    // URL userinfo: scheme://[user]:password@host (handles empty user and special chars in password)
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\s/@]*:)[^\s@]*@/g, "$1***@")
+    // Query parameters or key=value credentials (password=, pass=, token=, secret=, auth=)
+    .replace(/([?&;\s](?:password|pass|pwd|token|secret|auth)=)[^\s&;]+/gi, "$1***");
 }

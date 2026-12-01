@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: kvdb_test
+          POSTGRES_DB: postgres
+        ports:
+          - "5433:5432"
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: kvdb_test
+          MYSQL_DATABASE: kvdb_test
+        ports:
+          - "3307:3306"
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pkvdb_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+
+      mongo:
+        image: mongo:8
+        ports:
+          - "27018:27017"
+        options: >-
+          --health-cmd "mongosh --eval 'db.adminCommand(\"ping\")'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:8-alpine
+        ports:
+          - "6380:6379"
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Strict TypeScript check
+        run: pnpm exec tsc --noEmit --noUnusedLocals --noUnusedParameters
+
+      - name: Build distribution bundles
+        run: pnpm build
+
+      - name: Run full 5-driver test suite
+        env:
+          KVDB_TEST_PG_URL: postgres://postgres:kvdb_test@127.0.0.1:5433/postgres
+          PG_DATABASE_URL: postgres://postgres:kvdb_test@127.0.0.1:5433/postgres
+          KVDB_TEST_MYSQL_URL: mysql://root:kvdb_test@127.0.0.1:3307/kvdb_test
+          KVDB_TEST_MONGO_URL: mongodb://127.0.0.1:27018/kvdb_test
+          KVDB_TEST_REDIS_URL: redis://127.0.0.1:6380
+        run: pnpm test
+
+      - name: Run examples & benchmarks
+        run: pnpm examples && pnpm bench

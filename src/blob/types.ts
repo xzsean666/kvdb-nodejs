@@ -31,4 +31,10 @@ export interface BlobOptions {
    * Default: 100 MB (104,857,600 bytes). Set 0 or Infinity to disable limit.
    */
   maxBlobSize?: number;
+
+  /**
+   * Skip populating the in-memory/tiered point cache for individual blob chunks.
+   * Default: true (prevents large blobs from evicting hot application keys).
+   */
+  bypassCache?: boolean;
 }

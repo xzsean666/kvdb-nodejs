@@ -55,6 +55,50 @@ export class MysqlDialect implements SqlDialect {
     if (typeof value === "boolean") return value ? 1 : 0;
     return value;
   }
+
+  isString(path: FieldPath): string {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return `${quoteIdentifier(path.source)} IS NOT NULL`;
+    }
+    const sourceCol = path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column;
+    return `JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jsonPath(path)}')) = 'STRING'`;
+  }
+
+  private jsonTarget(path: FieldPath): string {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return `CAST(${quoteIdentifier(path.source)} AS JSON)`;
+    }
+    const sourceCol = path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column;
+    return `JSON_EXTRACT(${sourceCol}, '${jsonPath(path)}')`;
+  }
+
+  arraySize(path: FieldPath, sizeParamSql: string): string {
+    const target = this.jsonTarget(path);
+    return `(JSON_TYPE(${target}) = 'ARRAY' AND JSON_LENGTH(${target}) = ${sizeParamSql})`;
+  }
+
+  arrayAll(path: FieldPath, values: JsonValue[], params: unknown[]): string {
+    const target = this.jsonTarget(path);
+    const checks = values.map((item) => {
+      params.push(JSON.stringify(item));
+      return `JSON_CONTAINS(${target}, CAST(? AS JSON)) = 1`;
+    });
+    return `(JSON_TYPE(${target}) = 'ARRAY' AND ${checks.join(" AND ")})`;
+  }
+
+  selectValueExpr(paths: FieldPath[], valueCol?: string): string {
+    const col = valueCol ? quoteIdentifier(valueCol) : this.column;
+    const parts: string[] = [
+      `JSON_TYPE(CAST(${col} AS JSON)) = 'OBJECT'`,
+      `CASE WHEN JSON_TYPE(CAST(${col} AS JSON)) = 'OBJECT' THEN NULL ELSE ${col} END`,
+    ];
+    for (const p of paths) {
+      const jp = jsonPath(p);
+      parts.push(`JSON_CONTAINS_PATH(${col}, 'one', '${jp}') = 1`);
+      parts.push(`JSON_EXTRACT(${col}, '${jp}')`);
+    }
+    return `JSON_ARRAY(${parts.join(", ")})`;
+  }
 }
 
 function quoteIdentifier(value: string): string {
@@ -67,12 +111,21 @@ function jsonPath(path: FieldPath): string {
   let result = "$";
   for (const segment of path.segments) {
     if ("index" in segment) {
+      if (!Number.isSafeInteger(segment.index) || segment.index < 0) {
+        throw new Error(`Invalid array index in JSON path: ${String(segment.index)}`);
+      }
       result += `[${segment.index}]`;
     } else {
-      result += /^[A-Za-z_][A-Za-z0-9_]*$/.test(segment.key)
-        ? `.${segment.key}`
-        : `."${segment.key}"`;
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(segment.key)) {
+        result += `.${segment.key}`;
+      } else {
+        const safeKey = segment.key
+          .replace(/\\/g, "\\\\")
+          .replace(/"/g, '\\"')
+          .replace(/'/g, "''");
+        result += `."${safeKey}"`;
+      }
     }
   }
-  return result;
+  return result.replace(/'/g, "''");
 }

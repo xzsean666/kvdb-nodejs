@@ -34,6 +34,15 @@ export class IdempotencyManager {
     const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw new KvdbIdempotencyError("Idempotency ttlMs must be a positive finite number");
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new KvdbIdempotencyError("Idempotency timeoutMs must be a positive finite number");
+    }
+    if (!Number.isFinite(retryIntervalMs) || retryIntervalMs <= 0) {
+      throw new KvdbIdempotencyError("Idempotency retryIntervalMs must be a positive finite number");
+    }
     const startTime = Date.now();
 
     while (true) {
@@ -83,7 +92,7 @@ export class IdempotencyManager {
             .update(
               key,
               (curr) => {
-                if (curr && curr.claimToken !== undefined && curr.claimToken !== claimToken) {
+                if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
                   throw new Error("__KVDB_CLAIM_LOST__");
                 }
                 return {
@@ -101,12 +110,12 @@ export class IdempotencyManager {
         } catch (err: any) {
           const errMsg = err?.message ?? String(err);
           const rejectedTtl = Math.min(ttlMs, 10_000);
-          // Mark as rejected only if we still own the claim
+          // Mark as rejected only if we still own the pending claim
           await this.table
             .update(
               key,
               (curr) => {
-                if (curr && curr.claimToken !== undefined && curr.claimToken !== claimToken) {
+                if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
                   throw new Error("__KVDB_CLAIM_LOST__");
                 }
                 return {
@@ -127,7 +136,7 @@ export class IdempotencyManager {
         return existingRecord.result as T;
       }
 
-      // 4. Poll until the active execution resolves, fails, or times out
+      // 4. Poll until the active execution resolves, fails, becomes stale, or times out
       while (Date.now() - startTime < timeoutMs) {
         const nextSleep = Math.min(retryIntervalMs, timeoutMs - (Date.now() - startTime));
         if (nextSleep > 0) {
@@ -138,8 +147,12 @@ export class IdempotencyManager {
         if (pollRec?.status === "resolved") {
           return pollRec.result as T;
         }
-        if (!pollRec || pollRec.status === "rejected") {
-          // The previous attempt failed or expired; break out to the outer loop to reclaim
+        if (
+          !pollRec ||
+          pollRec.status === "rejected" ||
+          (pollRec.status === "pending" && Date.now() - pollRec.createdAt > timeoutMs)
+        ) {
+          // The previous attempt failed, expired, or stalled past timeoutMs; break out to reclaim
           break;
         }
       }

@@ -15,7 +15,8 @@ import type {
 import type { KVEntry, RawEntry } from "../../cache/types.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { evaluateQuery, sortDocuments } from "../../query/evaluator.js";
-import { deserialize } from "../../core/serializer.js";
+import { parseSelectPaths, projectValue } from "../../query/projection.js";
+import { deserialize, serializeFast } from "../../core/serializer.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 
 const MAX_UPDATE_ATTEMPTS = 50;
@@ -51,6 +52,38 @@ else
   redis.call('SET', KEYS[1], ARGV[2])
 end
 return { 1, '', '0' }
+`;
+
+const EXTEND_LOCK_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+`;
+
+const RELEASE_LOCK_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`;
+
+const RATE_LIMIT_SLIDING_LUA = `
+local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
+local prev = tonumber(redis.call('GET', KEYS[2]) or '0')
+local tokens = tonumber(ARGV[1])
+local windowMs = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local elapsed = tonumber(ARGV[4])
+local ttlMs = tonumber(ARGV[5])
+local weight = math.max(0, 1 - (elapsed / windowMs))
+local nextCur = cur + tokens
+local estimated = math.floor(prev * weight + nextCur)
+if estimated <= limit then
+  redis.call('SET', KEYS[1], tostring(nextCur), 'PX', ttlMs)
+  return { 1, estimated }
+end
+return { 0, estimated }
 `;
 
 export interface RedisDriverOptions {
@@ -342,6 +375,7 @@ export class RedisDriver implements Driver {
     const pattern = keyPrefix
       ? `${escapeRedisGlob(this.fullKey(keyPrefix))}*`
       : `${escapeRedisGlob(this.prefix)}*`;
+    const selectPaths = parseSelectPaths(options.select);
 
     // When sort is absent, stream directly per SCAN batch and stop as soon as limit is reached
     if (!options.sort || options.sort.length === 0) {
@@ -363,7 +397,10 @@ export class RedisDriver implements Driver {
               skipped++;
               continue;
             }
-            yield { key: this.stripKey(k), value: v };
+            yield {
+              key: this.stripKey(k),
+              value: selectPaths ? serializeFast(projectValue(doc, selectPaths)) : v,
+            };
             yielded++;
             if (yielded >= limit) return;
           } catch {
@@ -399,7 +436,10 @@ export class RedisDriver implements Driver {
     const start = options.offset ?? 0;
     const end = options.limit !== undefined ? start + options.limit : sorted.length;
     for (const item of sorted.slice(start, end)) {
-      yield { key: item.key, value: item.raw };
+      yield {
+        key: item.key,
+        value: selectPaths ? serializeFast(projectValue(item.value, selectPaths)) : item.raw,
+      };
     }
   }
 
@@ -497,6 +537,54 @@ export class RedisDriver implements Driver {
   async purgeExpired(): Promise<number> {
     // Redis cleans expired keys automatically.
     return 0;
+  }
+
+  async nativeAcquireLock(key: string, token: string, ttlMs: number): Promise<boolean> {
+    const p = this.fullKey(key);
+    const ttl = Math.max(1, Math.floor(ttlMs));
+    const res = await this.client.set(p, token, "PX", ttl, "NX");
+    return res === "OK";
+  }
+
+  async nativeExtendLock(key: string, token: string, ttlMs: number): Promise<boolean> {
+    const p = this.fullKey(key);
+    const ttl = Math.max(1, Math.floor(ttlMs));
+    const res = await this.client.eval(EXTEND_LOCK_LUA, 1, p, token, String(ttl));
+    return Number(res) === 1;
+  }
+
+  async nativeReleaseLock(key: string, token: string): Promise<boolean> {
+    const p = this.fullKey(key);
+    const res = await this.client.eval(RELEASE_LOCK_LUA, 1, p, token);
+    return Number(res) === 1;
+  }
+
+  async nativeRateLimitConsume(
+    curKey: string,
+    prevKey: string,
+    tokens: number,
+    windowMs: number,
+    limit: number,
+    elapsedMs: number,
+  ): Promise<{ allowed: boolean; current: number }> {
+    const cKey = this.fullKey(curKey);
+    const pKey = this.fullKey(prevKey);
+    const ttlMs = Math.max(1, Math.floor(windowMs * 2));
+    const res = (await this.client.eval(
+      RATE_LIMIT_SLIDING_LUA,
+      2,
+      cKey,
+      pKey,
+      String(tokens),
+      String(windowMs),
+      String(limit),
+      String(elapsedMs),
+      String(ttlMs),
+    )) as [number, number];
+    return {
+      allowed: Number(res[0]) === 1,
+      current: Number(res[1]),
+    };
   }
 
   raw(): Redis {

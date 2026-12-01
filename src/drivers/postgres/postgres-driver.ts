@@ -8,7 +8,8 @@
 // string straight through to a pg Pool and never reimplement pooling. pg is an
 // optional peer dependency, imported lazily in connect().
 
-import type { Pool } from "pg";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { Pool, PoolClient } from "pg";
 import type {
   Driver,
   DriverFactory,
@@ -22,10 +23,12 @@ import type { KVEntry, RawEntry } from "../../cache/types.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parsePath } from "../../query/parser.js";
+import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
 import { PostgresDialect } from "./dialect.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
+import { serialize, deserialize } from "../../core/serializer.js";
 import {
   validateTableSchema,
   schemasEqual,
@@ -42,6 +45,7 @@ import type {
 } from "../../core/table-schema.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
+  buildSingleSortKeysetClause,
   escapeSqlLike as escapeLike,
   formatSqlDefault,
   safeIndexName,
@@ -132,6 +136,8 @@ export class PostgresDriver implements Driver {
   readonly provider = PROVIDER;
   readonly capabilities = CAPABILITIES;
   private readonly dialect = new PostgresDialect("value");
+  private readonly txContext = new AsyncLocalStorage<PoolClient>();
+  private savepointSeq = 0;
 
   constructor(
     private readonly pool: Pool,
@@ -142,8 +148,68 @@ export class PostgresDriver implements Driver {
     }
   }
 
+  private get queryable(): Pick<Pool, "query"> {
+    return this.txContext.getStore() ?? this.pool;
+  }
+
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    const existing = this.txContext.getStore();
+    if (existing) {
+      const sp = `kvdb_sp_${++this.savepointSeq}`;
+      await existing.query(`SAVEPOINT ${sp}`);
+      try {
+        const res = await fn();
+        await existing.query(`RELEASE SAVEPOINT ${sp}`);
+        return res;
+      } catch (err) {
+        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+        throw err;
+      }
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const res = await this.txContext.run(client, fn);
+      await client.query("COMMIT");
+      return res;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async runWithTxClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    const existing = this.txContext.getStore();
+    if (existing) {
+      const sp = `kvdb_sp_${++this.savepointSeq}`;
+      await existing.query(`SAVEPOINT ${sp}`);
+      try {
+        const res = await fn(existing);
+        await existing.query(`RELEASE SAVEPOINT ${sp}`);
+        return res;
+      } catch (err) {
+        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+        throw err;
+      }
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const res = await fn(client);
+      await client.query("COMMIT");
+      return res;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async get(key: string): Promise<RawEntry | undefined> {
-    const result = await this.pool.query<{ value: string; expires_at: string | null }>(
+    const result = await this.queryable.query<{ value: string; expires_at: string | null }>(
       `SELECT "value", "expires_at" FROM "${this.table}" WHERE "key" = $1`,
       [key],
     );
@@ -159,7 +225,7 @@ export class PostgresDriver implements Driver {
 
   async set(key: string, value: string, ttlMs?: number): Promise<void> {
     const now = Date.now();
-    await this.pool.query(
+    await this.queryable.query(
       `INSERT INTO "${this.table}" ("key", "value", "expires_at", "created_at", "updated_at")
        VALUES ($1, $2, $3, $4, $4)
        ON CONFLICT ("key") DO UPDATE SET
@@ -169,14 +235,12 @@ export class PostgresDriver implements Driver {
   }
 
   async delete(key: string): Promise<boolean> {
-    const result = await this.pool.query(`DELETE FROM "${this.table}" WHERE "key" = $1`, [key]);
+    const result = await this.queryable.query(`DELETE FROM "${this.table}" WHERE "key" = $1`, [key]);
     return (result.rowCount ?? 0) > 0;
   }
 
   async update(key: string, mutate: UpdateMutator): Promise<void> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
+    await this.runWithTxClient(async (client) => {
       // FOR UPDATE locks the row for the txn, so a concurrent updater blocks here
       // until we COMMIT — they then read our write instead of clobbering it.
       const result = await client.query<{ value: string; expires_at: string | null }>(
@@ -202,13 +266,7 @@ export class PostgresDriver implements Driver {
            "value" = excluded."value", "expires_at" = excluded."expires_at", "updated_at" = excluded."updated_at"`,
         [key, next.value, expiresAtFromTtl(next.ttlMs, now) ?? null, now],
       );
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async has(key: string): Promise<boolean> {
@@ -216,12 +274,12 @@ export class PostgresDriver implements Driver {
   }
 
   async clear(): Promise<void> {
-    await this.pool.query(`DELETE FROM "${this.table}"`);
+    await this.queryable.query(`DELETE FROM "${this.table}"`);
   }
 
   async getMany(keys: string[]): Promise<(RawEntry | undefined)[]> {
     if (keys.length === 0) return [];
-    const result = await this.pool.query<{ key: string; value: string; expires_at: string | null }>(
+    const result = await this.queryable.query<{ key: string; value: string; expires_at: string | null }>(
       `SELECT "key", "value", "expires_at" FROM "${this.table}" WHERE "key" = ANY($1)`,
       [keys],
     );
@@ -240,9 +298,7 @@ export class PostgresDriver implements Driver {
     const sortedEntries = entries.length > 1
       ? entries.slice().sort((a, b) => compareKeysDeterministic(a.key, b.key))
       : entries;
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
+    await this.runWithTxClient(async (client) => {
       const now = Date.now();
       const CHUNK_SIZE = 200;
       for (let i = 0; i < sortedEntries.length; i += CHUNK_SIZE) {
@@ -267,18 +323,12 @@ export class PostgresDriver implements Driver {
 
         await client.query(sql, params);
       }
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async deleteMany(keys: string[]): Promise<number> {
     if (keys.length === 0) return 0;
-    const result = await this.pool.query(`DELETE FROM "${this.table}" WHERE "key" = ANY($1)`, [keys]);
+    const result = await this.queryable.query(`DELETE FROM "${this.table}" WHERE "key" = ANY($1)`, [keys]);
     return result.rowCount ?? 0;
   }
 
@@ -292,8 +342,8 @@ export class PostgresDriver implements Driver {
       const clauses: string[] = ['("expires_at" IS NULL OR "expires_at" > $1)'];
 
       if (prefix !== undefined) {
-        params.push(`${escapeLike(prefix)}%`);
-        clauses.push(`"key" LIKE $${params.length}`);
+        params.push(`${escapeLike(prefix, "|")}%`);
+        clauses.push(`"key" LIKE $${params.length} ESCAPE '|'`);
       }
 
       if (lastKey !== undefined) {
@@ -329,15 +379,15 @@ export class PostgresDriver implements Driver {
   async getByPrefix(prefix: string): Promise<KVEntry[]> {
     const result = await this.pool.query<{ key: string; value: string }>(
       `SELECT "key", "value" FROM "${this.table}"
-       WHERE "key" LIKE $1 AND ("expires_at" IS NULL OR "expires_at" > $2)`,
-      [`${escapeLike(prefix)}%`, Date.now()],
+       WHERE "key" LIKE $1 ESCAPE '|' AND ("expires_at" IS NULL OR "expires_at" > $2)`,
+      [`${escapeLike(prefix, "|")}%`, Date.now()],
     );
     return result.rows.map((row) => ({ key: row.key, value: row.value }));
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
-    const result = await this.pool.query(`DELETE FROM "${this.table}" WHERE "key" LIKE $1`, [
-      `${escapeLike(prefix)}%`,
+    const result = await this.pool.query(`DELETE FROM "${this.table}" WHERE "key" LIKE $1 ESCAPE '|'`, [
+      `${escapeLike(prefix, "|")}%`,
     ]);
     return result.rowCount ?? 0;
   }
@@ -346,11 +396,15 @@ export class PostgresDriver implements Driver {
     const compiled = compileWhere(where, this.dialect);
     const params: unknown[] = [...compiled.params];
     const nowIndex = params.push(Date.now());
+    const selectPaths = parseSelectPaths(options.select);
+    const valueSelect = selectPaths
+      ? `${this.dialect.selectValueExpr(selectPaths)} AS "_proj"`
+      : `"value"`;
 
-    let sql = `SELECT "key", "value" FROM "${this.table}"
+    let sql = `SELECT "key", ${valueSelect} FROM "${this.table}"
        WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIndex}) AND (${compiled.sql})`;
     if (keyPrefix) {
-      sql += ` AND "key" LIKE $${params.push(`${escapeLike(keyPrefix)}%`)}`;
+      sql += ` AND "key" LIKE $${params.push(`${escapeLike(keyPrefix, "|")}%`)} ESCAPE '|'`;
     }
     if (options.sort && options.sort.length > 0) {
       sql += ` ORDER BY ${compileOrderBy(options.sort, this.dialect)}`;
@@ -358,8 +412,13 @@ export class PostgresDriver implements Driver {
     if (options.limit !== undefined) sql += ` LIMIT $${params.push(options.limit)}`;
     if (options.offset !== undefined) sql += ` OFFSET $${params.push(options.offset)}`;
 
-    const result = await this.pool.query<{ key: string; value: string }>(sql, params);
-    return result.rows.map((row) => ({ key: row.key, value: row.value }));
+    const result = await this.queryable.query<{ key: string; value?: string; _proj?: unknown }>(sql, params);
+    return result.rows.map((row) => ({
+      key: row.key,
+      value: selectPaths
+        ? reconstructProjectedValueJson(row._proj, selectPaths)
+        : (row.value as string),
+    }));
   }
 
   async *findCursor(
@@ -370,30 +429,122 @@ export class PostgresDriver implements Driver {
     const compiled = compileWhere(where, this.dialect);
     const baseParams: unknown[] = [...compiled.params];
     const nowIndex = baseParams.push(Date.now());
-    let baseSql = `SELECT "key", "value" FROM "${this.table}"
+    const selectPaths = parseSelectPaths(options.select);
+    const valueSelect = selectPaths
+      ? `${this.dialect.selectValueExpr(selectPaths)} AS "_proj"`
+      : `"value"`;
+    let baseSql = `SELECT "key", ${valueSelect} FROM "${this.table}"
        WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIndex}) AND (${compiled.sql})`;
     if (keyPrefix) {
-      baseSql += ` AND "key" LIKE $${baseParams.push(`${escapeLike(keyPrefix)}%`)}`;
+      baseSql += ` AND "key" LIKE $${baseParams.push(`${escapeLike(keyPrefix, "|")}%`)} ESCAPE '|'`;
     }
-    const orderBy =
-      options.sort && options.sort.length > 0
-        ? compileOrderBy(options.sort, this.dialect)
-        : '"key" ASC';
-
+    const hasCustomSort = Boolean(options.sort && options.sort.length > 0);
     const batchSize = 500;
     const startOffset = options.offset ?? 0;
     const maxTotal = options.limit ?? Infinity;
     let yielded = 0;
-    let offset = startOffset;
 
+    if (!hasCustomSort) {
+      let lastKey: string | undefined;
+      let firstBatch = true;
+      while (yielded < maxTotal) {
+        const fetchSize = Math.min(batchSize, maxTotal - yielded);
+        const params = [...baseParams];
+        let sql = baseSql;
+        if (lastKey !== undefined) {
+          sql += ` AND "key" > $${params.push(lastKey)}`;
+        }
+        sql += ` ORDER BY "key" ASC LIMIT $${params.push(fetchSize)}`;
+        if (firstBatch && startOffset > 0) {
+          sql += ` OFFSET $${params.push(startOffset)}`;
+        }
+        firstBatch = false;
+        const result = await this.queryable.query<{ key: string; value?: string; _proj?: unknown }>(sql, params);
+        if (result.rows.length === 0) break;
+        for (const row of result.rows) {
+          yield {
+            key: row.key,
+            value: selectPaths
+              ? reconstructProjectedValueJson(row._proj, selectPaths)
+              : (row.value as string),
+          };
+          lastKey = row.key;
+          yielded++;
+        }
+        if (result.rows.length < fetchSize) break;
+      }
+      return;
+    }
+
+    if (options.sort!.length === 1 && startOffset === 0) {
+      const spec = options.sort![0]!;
+      const sortExpr = this.dialect.scalarAt(spec.path);
+      const dirSql = spec.direction === "desc" ? "DESC" : "ASC";
+      const baseCursorSql = `SELECT "key", ${valueSelect}, (${sortExpr}) AS "_sort_val" FROM "${this.table}"
+       WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIndex}) AND (${compiled.sql})`;
+      const withPrefixSql = keyPrefix
+        ? `${baseCursorSql} AND "key" LIKE $${baseParams.length} ESCAPE '|'`
+        : baseCursorSql;
+      let hasCursor = false;
+      let lastSortVal: unknown;
+      let lastKey: string = "";
+
+      while (yielded < maxTotal) {
+        const fetchSize = Math.min(batchSize, maxTotal - yielded);
+        const params = [...baseParams];
+        let sql = withPrefixSql;
+        if (hasCursor) {
+          const pred = buildSingleSortKeysetClause({
+            dialect: "postgres",
+            sortExpr,
+            pkExpr: `"key"`,
+            direction: spec.direction,
+            lastSortVal,
+            lastPk: lastKey,
+            params,
+          });
+          sql += ` AND ${pred}`;
+        }
+        sql += ` ORDER BY (${sortExpr}) ${dirSql}, "key" ASC LIMIT $${params.push(fetchSize)}`;
+        const result = await this.queryable.query<{
+          key: string;
+          value?: string;
+          _proj?: unknown;
+          _sort_val?: unknown;
+        }>(sql, params);
+        if (result.rows.length === 0) break;
+        for (const row of result.rows) {
+          yield {
+            key: row.key,
+            value: selectPaths
+              ? reconstructProjectedValueJson(row._proj, selectPaths)
+              : (row.value as string),
+          };
+          lastSortVal = row._sort_val;
+          lastKey = row.key;
+          hasCursor = true;
+          yielded++;
+        }
+        if (result.rows.length < fetchSize) break;
+      }
+      return;
+    }
+
+    const orderBy = compileOrderBy(options.sort!, this.dialect);
+    let offset = startOffset;
     while (yielded < maxTotal) {
       const fetchSize = Math.min(batchSize, maxTotal - yielded);
       const params = [...baseParams, fetchSize, offset];
       const sql = `${baseSql} ORDER BY ${orderBy} LIMIT $${baseParams.length + 1} OFFSET $${baseParams.length + 2}`;
-      const result = await this.pool.query<{ key: string; value: string }>(sql, params);
+      const result = await this.queryable.query<{ key: string; value?: string; _proj?: unknown }>(sql, params);
       if (result.rows.length === 0) break;
       for (const row of result.rows) {
-        yield { key: row.key, value: row.value };
+        yield {
+          key: row.key,
+          value: selectPaths
+            ? reconstructProjectedValueJson(row._proj, selectPaths)
+            : (row.value as string),
+        };
         yielded++;
       }
       if (result.rows.length < fetchSize) break;
@@ -409,10 +560,10 @@ export class PostgresDriver implements Driver {
     let sql = `SELECT COUNT(*) AS count FROM "${this.table}"
        WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIndex}) AND (${compiled.sql})`;
     if (keyPrefix) {
-      sql += ` AND "key" LIKE $${params.push(`${escapeLike(keyPrefix)}%`)}`;
+      sql += ` AND "key" LIKE $${params.push(`${escapeLike(keyPrefix, "|")}%`)} ESCAPE '|'`;
     }
 
-    const result = await this.pool.query<{ count: string | number }>(sql, params);
+    const result = await this.queryable.query<{ count: string | number }>(sql, params);
     return Number(result.rows[0]?.count ?? 0);
   }
 
@@ -541,7 +692,7 @@ export class PostgresDriver implements Driver {
       if (client) {
         await client.query("COMMIT");
       }
-      return new PostgresSchemaTable(this.pool, physical, name, resolved);
+      return new PostgresSchemaTable(this.pool, physical, name, resolved, this.txContext);
     } catch (err) {
       if (client) {
         await client.query("ROLLBACK").catch(() => {});
@@ -573,14 +724,48 @@ export class PostgresDriver implements Driver {
 
 class PostgresSchemaTable<Columns extends Record<string, unknown>> implements SchemaTableDriver<unknown, Columns> {
   schema: TableSchema<Columns>;
+  private savepointSeq = 0;
 
   constructor(
     private readonly pool: Pool,
     private readonly table: string,
     private readonly logicalName: string,
     schema: TableSchema<Columns>,
+    private readonly txContext?: AsyncLocalStorage<PoolClient>,
   ) {
     this.schema = schema;
+  }
+
+  private get queryable(): Pick<Pool, "query"> {
+    return this.txContext?.getStore() ?? this.pool;
+  }
+
+  private async runWithTxClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    const existing = this.txContext?.getStore();
+    if (existing) {
+      const sp = `kvdb_ssp_${++this.savepointSeq}`;
+      await existing.query(`SAVEPOINT ${sp}`);
+      try {
+        const res = await fn(existing);
+        await existing.query(`RELEASE SAVEPOINT ${sp}`);
+        return res;
+      } catch (err) {
+        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+        throw err;
+      }
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const res = await fn(client);
+      await client.query("COMMIT");
+      return res;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   private get pkName(): string {
@@ -609,7 +794,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
       if (val === undefined) {
         params.push(def.default !== undefined ? def.default : null);
       } else if (def.type === "json") {
-        params.push(JSON.stringify(val));
+        params.push(serialize(val as any));
       } else {
         params.push(val);
       }
@@ -633,7 +818,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
       VALUES (${placeholders})
       ON CONFLICT ("${pk}") DO UPDATE SET ${updateClauses}`;
 
-    await this.pool.query(sql, params);
+    await this.queryable.query(sql, params);
   }
 
   async setRecords(
@@ -648,9 +833,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     const sortedItems = items.length > 1
       ? items.slice().sort((a, b) => compareKeysDeterministic(a.key, b.key))
       : items;
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
+    await this.runWithTxClient(async (client) => {
       const pk = this.pkName;
       const names = Object.keys(this.secondaryKeys);
       const fields = [pk, ...names, "value", "expires_at"];
@@ -679,7 +862,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
             if (val === undefined) {
               params.push(def.default !== undefined ? def.default : null);
             } else if (def.type === "json") {
-              params.push(JSON.stringify(val));
+              params.push(serialize(val as any));
             } else {
               params.push(val);
             }
@@ -706,18 +889,12 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
 
         await client.query(sql, params);
       }
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async getRecord(key: string | number): Promise<{ key: string | number; value: string; columns: Record<string, unknown>; expiresAt?: number } | undefined> {
     const pk = this.pkName;
-    const result = await this.pool.query<Record<string, unknown>>(
+    const result = await this.queryable.query<Record<string, unknown>>(
       `SELECT * FROM "${this.table}" WHERE "${pk}" = $1`,
       [key],
     );
@@ -749,10 +926,10 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     }
 
     const param = keyValue === null || keyValue === undefined ? null
-      : def.type === "json" ? JSON.stringify(keyValue)
+      : def.type === "json" ? serialize(keyValue as any)
       : keyValue;
 
-    const result = await this.pool.query<Record<string, unknown>>(
+    const result = await this.queryable.query<Record<string, unknown>>(
       `SELECT * FROM "${this.table}" WHERE "${keyName}" = $1`,
       [param],
     );
@@ -777,9 +954,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     key: string | number,
     mutate: (current: { key: string | number; value: string; columns: Record<string, unknown>; expiresAt?: number } | undefined) => UpdateResult,
   ): Promise<void> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
+    await this.runWithTxClient(async (client) => {
       const pk = this.pkName;
       const result = await client.query<Record<string, unknown>>(
         `SELECT * FROM "${this.table}" WHERE "${pk}" = $1 FOR UPDATE`,
@@ -815,7 +990,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
         if (val === undefined) {
           params.push(def.default !== undefined ? def.default : null);
         } else if (def.type === "json") {
-          params.push(JSON.stringify(val));
+          params.push(serialize(val as any));
         } else {
           params.push(val);
         }
@@ -840,18 +1015,12 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
          ON CONFLICT ("${pk}") DO UPDATE SET ${updateClauses}`,
         params,
       );
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async delete(key: string | number): Promise<boolean> {
     const pk = this.pkName;
-    const result = await this.pool.query(
+    const result = await this.queryable.query(
       `DELETE FROM "${this.table}" WHERE "${pk}" = $1`,
       [key],
     );
@@ -861,7 +1030,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
   async deleteRecords(keys: (string | number)[]): Promise<number> {
     if (keys.length === 0) return 0;
     const pk = this.pkName;
-    const result = await this.pool.query(
+    const result = await this.queryable.query(
       `DELETE FROM "${this.table}" WHERE "${pk}" = ANY($1)`,
       [keys],
     );
@@ -869,7 +1038,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
   }
 
   async clear(): Promise<void> {
-    await this.pool.query(`DELETE FROM "${this.table}"`);
+    await this.queryable.query(`DELETE FROM "${this.table}"`);
   }
 
   async find(where: QueryNode, options: FindOptions = {}): Promise<Array<{ key: string | number; value: string; columns: Record<string, unknown> }>> {
@@ -878,19 +1047,29 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [...compiled.params];
     const nowIdx = params.push(Date.now());
+    const pk = this.pkName;
+    const selectPaths = parseSelectPaths(options.select);
+    const selectCols = selectPaths
+      ? [
+          `"${pk}"`,
+          ...Object.keys(this.secondaryKeys).map((c) => `"${c}"`),
+          `${dialect.selectValueExpr(selectPaths, "value")} AS "_proj"`,
+        ].join(", ")
+      : "*";
 
-    let sql = `SELECT * FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
+    let sql = `SELECT ${selectCols} FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
     if (options.sort && options.sort.length > 0) {
       sql += ` ORDER BY ${compileOrderBy(options.sort, dialect)}`;
     }
     if (options.limit !== undefined) sql += ` LIMIT $${params.push(options.limit)}`;
     if (options.offset !== undefined) sql += ` OFFSET $${params.push(options.offset)}`;
 
-    const result = await this.pool.query<Record<string, unknown>>(sql, params);
-    const pk = this.pkName;
+    const result = await this.queryable.query<Record<string, unknown>>(sql, params);
     return result.rows.map((row) => ({
       key: this.parsePk(row[pk]),
-      value: row.value as string,
+      value: selectPaths
+        ? reconstructProjectedValueJson(row._proj, selectPaths)
+        : (row.value as string),
       columns: this.parseColumns(row),
     }));
   }
@@ -905,28 +1084,117 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     const pk = this.pkName;
     const baseParams: unknown[] = [...compiled.params];
     const nowIdx = baseParams.push(Date.now());
-    const baseSql = `SELECT * FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
-    const orderBy =
-      options.sort && options.sort.length > 0
-        ? compileOrderBy(options.sort, dialect)
-        : `"${pk}" ASC`;
-
+    const selectPaths = parseSelectPaths(options.select);
+    const selectCols = selectPaths
+      ? [
+          `"${pk}"`,
+          ...Object.keys(this.secondaryKeys).map((c) => `"${c}"`),
+          `${dialect.selectValueExpr(selectPaths, "value")} AS "_proj"`,
+        ].join(", ")
+      : "*";
+    const baseSql = `SELECT ${selectCols} FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
+    const hasCustomSort = Boolean(options.sort && options.sort.length > 0);
     const batchSize = 500;
     const startOffset = options.offset ?? 0;
     const maxTotal = options.limit ?? Infinity;
     let yielded = 0;
-    let offset = startOffset;
 
+    if (!hasCustomSort) {
+      let lastKey: string | number | undefined;
+      let firstBatch = true;
+      while (yielded < maxTotal) {
+        const fetchSize = Math.min(batchSize, maxTotal - yielded);
+        const params = [...baseParams];
+        let sql = baseSql;
+        if (lastKey !== undefined) {
+          sql += ` AND "${pk}" > $${params.push(lastKey)}`;
+        }
+        sql += ` ORDER BY "${pk}" ASC LIMIT $${params.push(fetchSize)}`;
+        if (firstBatch && startOffset > 0) {
+          sql += ` OFFSET $${params.push(startOffset)}`;
+        }
+        firstBatch = false;
+        const result = await this.queryable.query<Record<string, unknown>>(sql, params);
+        if (result.rows.length === 0) break;
+        for (const row of result.rows) {
+          const parsedKey = this.parsePk(row[pk]);
+          yield {
+            key: parsedKey,
+            value: selectPaths
+              ? reconstructProjectedValueJson(row._proj, selectPaths)
+              : (row.value as string),
+            columns: this.parseColumns(row),
+          };
+          lastKey = parsedKey;
+          yielded++;
+        }
+        if (result.rows.length < fetchSize) break;
+      }
+      return;
+    }
+
+    if (options.sort!.length === 1 && startOffset === 0) {
+      const spec = options.sort![0]!;
+      const sortExpr = dialect.scalarAt(spec.path);
+      const dirSql = spec.direction === "desc" ? "DESC" : "ASC";
+      const cursorSelect = `${selectCols}, (${sortExpr}) AS "_sort_val"`;
+      const baseCursorSql = `SELECT ${cursorSelect} FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
+      let hasCursor = false;
+      let lastSortVal: unknown;
+      let lastKey: string | number = "";
+
+      while (yielded < maxTotal) {
+        const fetchSize = Math.min(batchSize, maxTotal - yielded);
+        const params = [...baseParams];
+        let sql = baseCursorSql;
+        if (hasCursor) {
+          const pred = buildSingleSortKeysetClause({
+            dialect: "postgres",
+            sortExpr,
+            pkExpr: `"${pk}"`,
+            direction: spec.direction,
+            lastSortVal,
+            lastPk: lastKey,
+            params,
+          });
+          sql += ` AND ${pred}`;
+        }
+        sql += ` ORDER BY (${sortExpr}) ${dirSql}, "${pk}" ASC LIMIT $${params.push(fetchSize)}`;
+        const result = await this.queryable.query<Record<string, unknown>>(sql, params);
+        if (result.rows.length === 0) break;
+        for (const row of result.rows) {
+          const parsedKey = this.parsePk(row[pk]);
+          yield {
+            key: parsedKey,
+            value: selectPaths
+              ? reconstructProjectedValueJson(row._proj, selectPaths)
+              : (row.value as string),
+            columns: this.parseColumns(row),
+          };
+          lastSortVal = row._sort_val;
+          lastKey = parsedKey;
+          hasCursor = true;
+          yielded++;
+        }
+        if (result.rows.length < fetchSize) break;
+      }
+      return;
+    }
+
+    const orderBy = compileOrderBy(options.sort!, dialect);
+    let offset = startOffset;
     while (yielded < maxTotal) {
       const fetchSize = Math.min(batchSize, maxTotal - yielded);
       const params = [...baseParams, fetchSize, offset];
       const sql = `${baseSql} ORDER BY ${orderBy} LIMIT $${baseParams.length + 1} OFFSET $${baseParams.length + 2}`;
-      const result = await this.pool.query<Record<string, unknown>>(sql, params);
+      const result = await this.queryable.query<Record<string, unknown>>(sql, params);
       if (result.rows.length === 0) break;
       for (const row of result.rows) {
         yield {
           key: this.parsePk(row[pk]),
-          value: row.value as string,
+          value: selectPaths
+            ? reconstructProjectedValueJson(row._proj, selectPaths)
+            : (row.value as string),
           columns: this.parseColumns(row),
         };
         yielded++;
@@ -944,7 +1212,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
     const nowIdx = params.push(Date.now());
 
     const sql = `SELECT COUNT(*) AS count FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
-    const result = await this.pool.query<{ count: string | number }>(sql, params);
+    const result = await this.queryable.query<{ count: string | number }>(sql, params);
     return Number(result.rows[0]?.count ?? 0);
   }
 
@@ -1014,7 +1282,7 @@ class PostgresSchemaTable<Columns extends Record<string, unknown>> implements Sc
       } else if (definition.type === "json" && typeof raw === "string") {
         if (raw.startsWith("{") || raw.startsWith("[")) {
           try {
-            columns[name] = JSON.parse(raw);
+            columns[name] = deserialize(raw);
           } catch {
             columns[name] = raw;
           }

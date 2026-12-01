@@ -75,12 +75,70 @@ export class PostgresDialect implements SqlDialect {
     // node-postgres maps JS numbers/booleans/strings to the right types.
     return value;
   }
+
+  isString(path: FieldPath): string {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return `pg_typeof(${quoteIdentifier(path.source)})::text IN ('text', 'character varying')`;
+    }
+    const sourceCol = path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column;
+    const json = `'{${pathArray(path)}}'`;
+    return `jsonb_typeof((${sourceCol})::jsonb #> ${json}) = 'string'`;
+  }
+
+  private jsonbTarget(path: FieldPath): string {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return `(${quoteIdentifier(path.source)})::jsonb`;
+    }
+    const sourceCol = path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column;
+    return `((${sourceCol})::jsonb #> '{${pathArray(path)}}')`;
+  }
+
+  arraySize(path: FieldPath, sizeParamSql: string): string {
+    const target = this.jsonbTarget(path);
+    return `(jsonb_typeof(${target}) = 'array' AND jsonb_array_length(${target}) = ${sizeParamSql})`;
+  }
+
+  arrayAll(path: FieldPath, values: JsonValue[], params: unknown[]): string {
+    const target = this.jsonbTarget(path);
+    const checks = values.map((item) => {
+      const idx = params.push(JSON.stringify([item]));
+      return `(${target} @> ($${idx})::jsonb)`;
+    });
+    return `(jsonb_typeof(${target}) = 'array' AND ${checks.join(" AND ")})`;
+  }
+
+  selectValueExpr(paths: FieldPath[], valueCol?: string): string {
+    const col = valueCol ? quoteIdentifier(valueCol) : this.column;
+    const parts: string[] = [
+      `jsonb_typeof((${col})::jsonb) = 'object'`,
+      `CASE WHEN jsonb_typeof((${col})::jsonb) = 'object' THEN NULL ELSE ${col} END`,
+    ];
+    for (const p of paths) {
+      const target = `((${col})::jsonb #> '{${pathArray(p)}}')`;
+      parts.push(`${target} IS NOT NULL`);
+      parts.push(target);
+    }
+    return `jsonb_build_array(${parts.join(", ")})`;
+  }
 }
 
 /** `profile.age` -> `profile,age` for the `#>> '{...}'` text path operator. */
 function pathArray(path: FieldPath): string {
   return path.segments
-    .map((segment) => ("index" in segment ? String(segment.index) : segment.key))
+    .map((segment) => {
+      if ("index" in segment) {
+        if (!Number.isSafeInteger(segment.index) || segment.index < 0) {
+          throw new Error(`Invalid array index in JSON path: ${String(segment.index)}`);
+        }
+        return String(segment.index);
+      }
+      const key = segment.key;
+      if (/^[A-Za-z0-9_$-]+$/.test(key)) {
+        return key.replace(/'/g, "''");
+      }
+      const escaped = key.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/'/g, "''");
+      return `"${escaped}"`;
+    })
     .join(",");
 }
 

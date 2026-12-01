@@ -33,6 +33,11 @@ const COMPARE_OPS: ReadonlySet<string> = new Set([
   "$lte",
   "$in",
   "$nin",
+  "$startsWith",
+  "$contains",
+  "$like",
+  "$all",
+  "$size",
 ]);
 
 const VALID_PATH_SEGMENT = /^[A-Za-z0-9_$-]+$/;
@@ -65,7 +70,11 @@ export function parsePath(source: string): FieldPath {
       throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
     }
     if (/^\d+$/.test(part)) {
-      return { index: Number(part) };
+      const index = Number(part);
+      if (!Number.isSafeInteger(index)) {
+        throw new KvdbQueryError(`Array index too large in path "${source}"`);
+      }
+      return { index };
     }
     if (!VALID_PATH_SEGMENT.test(part)) {
       throw new KvdbQueryError(`Invalid characters in field path segment "${part}"`);
@@ -211,7 +220,11 @@ export function parseColumnField(key: string, value: unknown, depth = 0): QueryN
       throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
     }
     if (/^\d+$/.test(part)) {
-      return { index: Number(part) };
+      const index = Number(part);
+      if (!Number.isSafeInteger(index)) {
+        throw new KvdbQueryError(`Array index too large in path "${key}"`);
+      }
+      return { index };
     }
     if (!VALID_PATH_SEGMENT.test(part)) {
       throw new KvdbQueryError(`Invalid characters in field path segment "${part}"`);
@@ -256,12 +269,20 @@ function parseField(path: FieldPath, value: unknown, depth = 0): QueryNode {
   const conditions: QueryNode[] = [];
   for (const [op, operand] of Object.entries(value as Record<string, unknown>)) {
     if (COMPARE_OPS.has(op)) {
-      if (op === "$in" || op === "$nin") {
+      if (op === "$in" || op === "$nin" || op === "$all") {
         if (!Array.isArray(operand)) {
           throw new KvdbQueryError(`${op} expects an array at "${path.source}"`);
         }
         if (operand.length > MAX_IN_OPERANDS) {
           throw new KvdbQueryError(`${op} exceeds maximum of ${MAX_IN_OPERANDS} elements at "${path.source}"`);
+        }
+      } else if (op === "$size") {
+        if (typeof operand !== "number" || !Number.isSafeInteger(operand) || operand < 0) {
+          throw new KvdbQueryError(`${op} expects a non-negative safe integer at "${path.source}"`);
+        }
+      } else if (op === "$startsWith" || op === "$contains" || op === "$like") {
+        if (typeof operand !== "string") {
+          throw new KvdbQueryError(`${op} expects a string at "${path.source}"`);
         }
       }
       conditions.push({ kind: "cmp", op: op as CompareOp, path, value: operand as JsonValue });
@@ -310,8 +331,14 @@ export function parseSort(
   knownSchema?: TableSchema | MultiKeySchema | Set<string>,
 ): SortSpec[] | undefined {
   if (sort === undefined) return undefined;
+  if (!Array.isArray(sort)) {
+    throw new KvdbQueryError("sort expects an array");
+  }
   const knownCols = extractKnownColumns(knownSchema);
   return sort.map((spec) => {
+    if (!spec || typeof spec !== "object" || typeof spec.path !== "string") {
+      throw new KvdbQueryError("Each sort item expects an object with a string path");
+    }
     if (spec.direction !== undefined && spec.direction !== "asc" && spec.direction !== "desc") {
       throw new KvdbQueryError(`Invalid sort direction: ${JSON.stringify(spec.direction)}`);
     }
@@ -333,7 +360,11 @@ export function parseSort(
             throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
           }
           if (/^\d+$/.test(part)) {
-            return { index: Number(part) };
+            const index = Number(part);
+            if (!Number.isSafeInteger(index)) {
+              throw new KvdbQueryError(`Array index too large in sort path "${spec.path}"`);
+            }
+            return { index };
           }
           if (!VALID_PATH_SEGMENT.test(part)) {
             throw new KvdbQueryError(`Invalid characters in sort path segment "${part}"`);
@@ -357,6 +388,8 @@ export function parseFindOptions(
     limit?: number;
     offset?: number;
     sort?: { path: string; direction?: "asc" | "desc" }[];
+    select?: string[];
+    yieldEvery?: number;
   },
   knownSchema?: TableSchema | MultiKeySchema | Set<string>,
 ): FindOptions {
@@ -370,11 +403,29 @@ export function parseFindOptions(
       throw new KvdbQueryError(`Invalid query offset: expected non-negative safe integer, got ${query.offset}`);
     }
   }
-  return {
+  if (query.yieldEvery !== undefined) {
+    if (typeof query.yieldEvery !== "number" || !Number.isSafeInteger(query.yieldEvery) || query.yieldEvery < 1) {
+      throw new KvdbQueryError(`Invalid query yieldEvery: expected positive safe integer, got ${query.yieldEvery}`);
+    }
+  }
+  const opts: FindOptions = {
     limit: query.limit,
     offset: query.offset,
     sort: parseSort(query.sort, knownSchema),
   };
+  if (query.select !== undefined) {
+    if (!Array.isArray(query.select)) {
+      throw new KvdbQueryError("Invalid query select: expected an array of field paths");
+    }
+    if (query.select.length > 0) {
+      for (const s of query.select) parsePath(s);
+      opts.select = [...query.select];
+    }
+  }
+  if (query.yieldEvery !== undefined) {
+    opts.yieldEvery = query.yieldEvery;
+  }
+  return opts;
 }
 
 

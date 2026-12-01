@@ -131,9 +131,36 @@ function evaluateCompare(
       if (!Array.isArray(target)) return true;
       if (!exists) return !target.includes(null) && !target.includes(undefined as any);
       return !target.some((val) => isEqual(actual, val));
+    case "$startsWith":
+      return exists && typeof actual === "string" && typeof target === "string" && actual.startsWith(target);
+    case "$contains":
+      return exists && typeof actual === "string" && typeof target === "string" && actual.includes(target);
+    case "$like":
+      return exists && typeof actual === "string" && typeof target === "string" && sqlLikeToRegex(target).test(actual);
+    case "$size":
+      return exists && Array.isArray(actual) && typeof target === "number" && actual.length === target;
+    case "$all":
+      return (
+        exists &&
+        Array.isArray(actual) &&
+        Array.isArray(target) &&
+        target.length > 0 &&
+        target.every((item) => actual.some((elem) => isEqual(elem, item)))
+      );
     default:
       return false;
   }
+}
+
+function sqlLikeToRegex(pattern: string): RegExp {
+  let regexStr = "^";
+  for (const ch of pattern) {
+    if (ch === "%") regexStr += ".*";
+    else if (ch === "_") regexStr += ".";
+    else regexStr += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  regexStr += "$";
+  return new RegExp(regexStr, "s");
 }
 
 function isEqual(a: unknown, b: unknown): boolean {

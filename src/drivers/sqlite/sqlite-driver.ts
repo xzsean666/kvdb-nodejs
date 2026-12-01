@@ -8,6 +8,7 @@
 // Powered by Node.js built-in `node:sqlite` (DatabaseSync), requiring ZERO
 // external native dependencies or C++ compilation.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type {
   Driver,
@@ -21,9 +22,11 @@ import type { KVEntry, RawEntry } from "../../cache/types.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parsePath } from "../../query/parser.js";
+import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
 import { SqliteDialect } from "./dialect.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
+import { serialize, deserialize } from "../../core/serializer.js";
 import {
   validateTableSchema,
   schemasEqual,
@@ -107,17 +110,21 @@ function getCachedStatement(
   sql: string,
 ): StatementSync {
   let stmt = cache.get(sql);
-  if (!stmt) {
-    if (cache.size >= 128) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) {
-        closeStatement(cache.get(oldest));
-        cache.delete(oldest);
-      }
-    }
-    stmt = database.prepare(sql);
+  if (stmt) {
+    // True LRU: refresh position on cache hit
+    cache.delete(sql);
     cache.set(sql, stmt);
+    return stmt;
   }
+  if (cache.size >= 128) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) {
+      closeStatement(cache.get(oldest));
+      cache.delete(oldest);
+    }
+  }
+  stmt = database.prepare(sql);
+  cache.set(sql, stmt);
   return stmt;
 }
 
@@ -141,6 +148,9 @@ class SqliteDriver implements Driver {
     deleteByPrefix: StatementSync;
   };
   private readonly queryStatements = new Map<string, StatementSync>();
+  private readonly txContext = new AsyncLocalStorage<boolean>();
+  private txChain: Promise<void> = Promise.resolve();
+  private savepointSeq = 0;
 
   constructor(
     private readonly database: DatabaseSync,
@@ -150,7 +160,7 @@ class SqliteDriver implements Driver {
     if (!SQLITE_IDENTIFIER.test(table)) {
       throw new KvdbConfigError(`Invalid SQLite table name: ${JSON.stringify(table)}`);
     }
-    this.dialect = new SqliteDialect("value");
+    this.dialect = new SqliteDialect("value", table);
 
     configureSqliteDatabase(this.database, file);
 
@@ -227,6 +237,53 @@ class SqliteDriver implements Driver {
     }, "IMMEDIATE");
   }
 
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.txContext.getStore()) {
+      const sp = `kvdb_async_sp_${++this.savepointSeq}`;
+      this.database.exec(`SAVEPOINT ${sp}`);
+      try {
+        const res = await fn();
+        this.database.exec(`RELEASE ${sp}`);
+        return res;
+      } catch (err) {
+        try {
+          if (this.database.isTransaction) {
+            this.database.exec(`ROLLBACK TO ${sp}`);
+            this.database.exec(`RELEASE ${sp}`);
+          }
+        } catch {
+          // Transaction already aborted
+        }
+        throw err;
+      }
+    }
+
+    const execute = async (): Promise<T> => {
+      this.database.exec("BEGIN IMMEDIATE");
+      try {
+        const res = await this.txContext.run(true, fn);
+        this.database.exec("COMMIT");
+        return res;
+      } catch (err) {
+        try {
+          if (this.database.isTransaction) {
+            this.database.exec("ROLLBACK");
+          }
+        } catch {
+          // Ignore secondary rollback error
+        }
+        throw err;
+      }
+    };
+
+    const next = this.txChain.then(execute, execute);
+    this.txChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   has(key: string): boolean {
     return this.get(key) !== undefined;
   }
@@ -292,7 +349,7 @@ class SqliteDriver implements Driver {
     where: QueryNode,
     options: FindOptions = {},
     keyPrefix?: string,
-  ): { sql: string; params: unknown[] } {
+  ): { sql: string; params: unknown[]; selectPaths?: ReturnType<typeof parseSelectPaths> } {
     const compiled = compileWhere(where, this.dialect);
     const clauses = [`("expires_at" IS NULL OR "expires_at" > ?)`, `(${compiled.sql})`];
     const params: unknown[] = [Date.now(), ...compiled.params];
@@ -301,7 +358,11 @@ class SqliteDriver implements Driver {
       params.push(`${escapeLike(keyPrefix)}%`);
     }
 
-    let sql = `SELECT "key", "value" FROM ${quoteIdent(this.table)} WHERE ${clauses.join(" AND ")}`;
+    const selectPaths = parseSelectPaths(options.select);
+    const valueSelect = selectPaths
+      ? `${this.dialect.selectValueExpr(selectPaths)} AS "_proj"`
+      : `"value"`;
+    let sql = `SELECT "key", ${valueSelect} FROM ${quoteIdent(this.table)} WHERE ${clauses.join(" AND ")}`;
     if (options.sort && options.sort.length > 0) {
       sql += ` ORDER BY ${compileOrderBy(options.sort, this.dialect)}`;
     }
@@ -313,14 +374,19 @@ class SqliteDriver implements Driver {
       sql += options.limit === undefined ? ` LIMIT -1 OFFSET ?` : ` OFFSET ?`;
       params.push(options.offset);
     }
-    return { sql, params };
+    return { sql, params, selectPaths };
   }
 
   find(where: QueryNode, options: FindOptions = {}, keyPrefix?: string): KVEntry[] {
-    const { sql, params } = this.buildFindSql(where, options, keyPrefix);
+    const { sql, params, selectPaths } = this.buildFindSql(where, options, keyPrefix);
     const stmt = getCachedStatement(this.queryStatements, this.database, sql);
-    const rows = stmt.all(...(params as any[])) as { key: string; value: string }[];
-    return rows.map((row) => ({ key: row.key, value: row.value }));
+    const rows = stmt.all(...(params as any[])) as { key: string; value?: string; _proj?: string }[];
+    return rows.map((row) => ({
+      key: row.key,
+      value: selectPaths
+        ? reconstructProjectedValueJson(row._proj, selectPaths)
+        : (row.value as string),
+    }));
   }
 
   async *findCursor(
@@ -328,11 +394,26 @@ class SqliteDriver implements Driver {
     options: FindOptions = {},
     keyPrefix?: string,
   ): AsyncIterable<KVEntry> {
-    const { sql, params } = this.buildFindSql(where, options, keyPrefix);
+    const { sql, params, selectPaths } = this.buildFindSql(where, options, keyPrefix);
     const stmt = this.database.prepare(sql);
+    const yieldEvery = options.yieldEvery && options.yieldEvery > 0 ? options.yieldEvery : 0;
+    let count = 0;
     try {
-      for (const row of stmt.iterate(...(params as any[])) as Iterable<{ key: string; value: string }>) {
-        yield { key: row.key, value: row.value };
+      for (const row of stmt.iterate(...(params as any[])) as Iterable<{
+        key: string;
+        value?: string;
+        _proj?: string;
+      }>) {
+        yield {
+          key: row.key,
+          value: selectPaths
+            ? reconstructProjectedValueJson(row._proj, selectPaths)
+            : (row.value as string),
+        };
+        count++;
+        if (yieldEvery > 0 && count % yieldEvery === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
       }
     } finally {
       closeStatement(stmt);
@@ -632,7 +713,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       } else if (def.type === "boolean") {
         params[name] = val ? 1 : 0;
       } else if (def.type === "json") {
-        params[name] = JSON.stringify(val);
+        params[name] = serialize(val as any);
       } else {
         params[name] = val;
       }
@@ -665,7 +746,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
         raw === null
           ? null
           : definition.type === "json" && typeof raw === "string"
-          ? JSON.parse(raw)
+          ? deserialize(raw)
           : definition.type === "boolean"
           ? Boolean(raw)
           : raw;
@@ -701,7 +782,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       keyValue === null || keyValue === undefined
         ? null
         : def.type === "json"
-        ? JSON.stringify(keyValue)
+        ? serialize(keyValue as any)
         : def.type === "boolean"
         ? keyValue
           ? 1
@@ -730,7 +811,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
         raw === null
           ? null
           : definition.type === "json" && typeof raw === "string"
-          ? JSON.parse(raw)
+          ? deserialize(raw)
           : definition.type === "boolean"
           ? Boolean(raw)
           : raw;
@@ -802,12 +883,23 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
   private buildFindSql(
     where: QueryNode,
     options: FindOptions = {},
-  ): { sql: string; params: unknown[] } {
+  ): { sql: string; params: unknown[]; selectPaths?: ReturnType<typeof parseSelectPaths> } {
     validateQueryColumns(where, this.schema);
-    const dialect = new SqliteDialect("value");
+    const dialect = new SqliteDialect("value", this.table);
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [Date.now(), ...compiled.params];
-    let sql = `SELECT * FROM ${quoteIdent(
+    const selectPaths = parseSelectPaths(options.select);
+    let selectCols = "*";
+    if (selectPaths) {
+      const cols = [
+        quoteIdent(this.pkName),
+        ...Object.keys(this.secondaryKeys).map((c) => quoteIdent(c)),
+        `"expires_at"`,
+        `${dialect.selectValueExpr(selectPaths, "value")} AS "_proj"`,
+      ];
+      selectCols = cols.join(", ");
+    }
+    let sql = `SELECT ${selectCols} FROM ${quoteIdent(
       this.table,
     )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) AND (${compiled.sql})`;
     if (options.sort?.length) sql += ` ORDER BY ${compileOrderBy(options.sort, dialect)}`;
@@ -819,10 +911,13 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
       sql += options.limit === undefined ? " LIMIT -1 OFFSET ?" : " OFFSET ?";
       params.push(options.offset);
     }
-    return { sql, params };
+    return { sql, params, selectPaths };
   }
 
-  private mapSchemaRow(row: Record<string, unknown>): {
+  private mapSchemaRow(
+    row: Record<string, unknown>,
+    selectPaths?: ReturnType<typeof parseSelectPaths>,
+  ): {
     key: string | number;
     value: string;
     columns: Record<string, unknown>;
@@ -836,7 +931,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
         raw === null
           ? null
           : definition.type === "json" && typeof raw === "string"
-          ? JSON.parse(raw)
+          ? deserialize(raw)
           : definition.type === "boolean"
           ? Boolean(raw)
           : raw;
@@ -844,7 +939,9 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     const expiry = row.expires_at as number | null | undefined;
     return {
       key: row[pk] as string | number,
-      value: row.value as string,
+      value: selectPaths
+        ? reconstructProjectedValueJson(row._proj, selectPaths)
+        : (row.value as string),
       columns,
       expiresAt: expiry ?? undefined,
     };
@@ -854,11 +951,11 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     where: QueryNode,
     options: FindOptions = {},
   ): Array<{ key: string | number; value: string; columns: Record<string, unknown> }> {
-    const { sql, params } = this.buildFindSql(where, options);
+    const { sql, params, selectPaths } = this.buildFindSql(where, options);
     const stmt = getCachedStatement(this.queryStatements, this.database, sql);
     const rows = stmt.all(...(params as any[])) as Record<string, unknown>[];
     return rows.map((row) => {
-      const mapped = this.mapSchemaRow(row);
+      const mapped = this.mapSchemaRow(row, selectPaths);
       return { key: mapped.key, value: mapped.value, columns: mapped.columns };
     });
   }
@@ -867,12 +964,18 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
     where: QueryNode,
     options: FindOptions = {},
   ): AsyncIterable<{ key: string | number; value: string; columns: Record<string, unknown> }> {
-    const { sql, params } = this.buildFindSql(where, options);
+    const { sql, params, selectPaths } = this.buildFindSql(where, options);
     const stmt = this.database.prepare(sql);
+    const yieldEvery = options.yieldEvery && options.yieldEvery > 0 ? options.yieldEvery : 0;
+    let count = 0;
     try {
       for (const row of stmt.iterate(...(params as any[])) as Iterable<Record<string, unknown>>) {
-        const mapped = this.mapSchemaRow(row);
+        const mapped = this.mapSchemaRow(row, selectPaths);
         yield { key: mapped.key, value: mapped.value, columns: mapped.columns };
+        count++;
+        if (yieldEvery > 0 && count % yieldEvery === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
       }
     } finally {
       closeStatement(stmt);
@@ -881,7 +984,7 @@ class SqliteSchemaTable<Columns extends Record<string, unknown>>
 
   count(where: QueryNode): number {
     validateQueryColumns(where, this.schema);
-    const dialect = new SqliteDialect("value");
+    const dialect = new SqliteDialect("value", this.table);
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [Date.now(), ...compiled.params];
     const sql = `SELECT COUNT(*) AS c FROM ${quoteIdent(

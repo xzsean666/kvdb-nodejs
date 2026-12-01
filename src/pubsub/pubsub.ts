@@ -22,7 +22,9 @@ export class PubSubManager {
   private pollTimer?: NodeJS.Timeout;
   private isPolling = false;
   private lastProcessedTimestamp = Date.now();
+  private lastProcessedIdAtTs: string | undefined;
   private readonly seenIdsAtLastTs = new Set<string>();
+  private seqCounter = 0;
   private readonly pollIntervalMs: number;
   private isClosed = false;
   private indexEnsured = false;
@@ -44,7 +46,8 @@ export class PubSubManager {
   async publish<T = unknown>(channel: string, payload: T): Promise<number> {
     if (this.isClosed) return 0;
     const now = Date.now();
-    const id = `${now}_${randomUUID().slice(0, 8)}`;
+    this.seqCounter = (this.seqCounter + 1) % 1_000_000;
+    const id = `${String(now).padStart(15, "0")}_${String(this.seqCounter).padStart(6, "0")}_${randomUUID().slice(0, 8)}`;
 
     const message: PubSubMessage<T> & { _sender?: string } = {
       channel,
@@ -149,44 +152,71 @@ export class PubSubManager {
     this.isPolling = true;
 
     try {
-      const records = await this.eventTable.find({
-        where: {
-          timestamp: { $gte: this.lastProcessedTimestamp },
-        },
-        limit: 100,
-        sort: [{ path: "timestamp", direction: "asc" }],
-      });
+      const BATCH_LIMIT = 100;
+      const MAX_BATCHES_PER_TICK = 10;
 
-      if (this.isClosed || this.channelSubscribers.size === 0) return;
-      if (!records || records.length === 0) return;
+      for (let batch = 0; batch < MAX_BATCHES_PER_TICK; batch++) {
+        if (this.isClosed || this.channelSubscribers.size === 0) break;
 
-      for (const rec of records) {
-        const msg = rec.value as (PubSubMessage<any> & { _sender?: string }) | undefined;
-        if (!msg) continue;
+        const where =
+          this.lastProcessedIdAtTs !== undefined
+            ? {
+                $or: [
+                  { timestamp: { $gt: this.lastProcessedTimestamp } },
+                  {
+                    timestamp: this.lastProcessedTimestamp,
+                    id: { $gt: this.lastProcessedIdAtTs },
+                  },
+                ],
+              }
+            : {
+                timestamp: { $gte: this.lastProcessedTimestamp },
+              };
 
-        if (msg.timestamp < this.lastProcessedTimestamp) {
-          continue;
-        }
-        if (msg.timestamp === this.lastProcessedTimestamp) {
-          if (this.seenIdsAtLastTs.has(msg.id)) continue;
-          this.seenIdsAtLastTs.add(msg.id);
-        } else {
-          this.lastProcessedTimestamp = msg.timestamp;
-          this.seenIdsAtLastTs.clear();
-          this.seenIdsAtLastTs.add(msg.id);
-        }
+        const records = await this.eventTable.find({
+          where,
+          limit: BATCH_LIMIT,
+          sort: [
+            { path: "timestamp", direction: "asc" },
+            { path: "id", direction: "asc" },
+          ],
+        });
 
-        if (msg._sender === this.instanceId) {
-          continue; // Skip messages published by this instance
-        }
-        const handlers = this.channelSubscribers.get(msg.channel);
-        if (handlers && handlers.size > 0) {
-          for (const h of [...handlers]) {
-            Promise.resolve()
-              .then(() => h(msg.payload, msg))
-              .catch(() => {});
+        if (this.isClosed || this.channelSubscribers.size === 0) break;
+        if (!records || records.length === 0) break;
+
+        for (const rec of records) {
+          const msg = rec.value as (PubSubMessage<any> & { _sender?: string }) | undefined;
+          if (!msg) continue;
+
+          if (msg.timestamp < this.lastProcessedTimestamp) {
+            continue;
+          }
+          if (msg.timestamp === this.lastProcessedTimestamp) {
+            if (this.seenIdsAtLastTs.has(msg.id)) continue;
+            this.seenIdsAtLastTs.add(msg.id);
+            this.lastProcessedIdAtTs = msg.id;
+          } else {
+            this.lastProcessedTimestamp = msg.timestamp;
+            this.seenIdsAtLastTs.clear();
+            this.seenIdsAtLastTs.add(msg.id);
+            this.lastProcessedIdAtTs = msg.id;
+          }
+
+          if (msg._sender === this.instanceId) {
+            continue; // Skip messages published by this instance
+          }
+          const handlers = this.channelSubscribers.get(msg.channel);
+          if (handlers && handlers.size > 0) {
+            for (const h of [...handlers]) {
+              Promise.resolve()
+                .then(() => h(msg.payload, msg))
+                .catch(() => {});
+            }
           }
         }
+
+        if (records.length < BATCH_LIMIT) break;
       }
     } catch {
       // Best-effort polling

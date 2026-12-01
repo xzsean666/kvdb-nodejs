@@ -150,6 +150,25 @@ export interface Driver extends KVStore {
   openSchemaTable?<Columns extends Record<string, unknown>>(name: string, schema?: TableSchema<Columns> | MultiKeySchema<Columns>): MaybePromise<SchemaTableDriver<JsonValue, Columns> | undefined>;
   dropSchemaTable?(name: string): MaybePromise<void>;
 
+  /** Execute an async callback inside a backend ACID transaction (when supported). */
+  transaction?<T>(fn: () => Promise<T>): Promise<T>;
+
+  /** Optional 1-RTT native distributed lock acquisition (e.g., Redis SET NX PX). */
+  nativeAcquireLock?(key: string, token: string, ttlMs: number): Promise<boolean>;
+  /** Optional 1-RTT native distributed lock extension (owner-verified). */
+  nativeExtendLock?(key: string, token: string, ttlMs: number): Promise<boolean>;
+  /** Optional 1-RTT native distributed lock release (owner-verified). */
+  nativeReleaseLock?(key: string, token: string): Promise<boolean>;
+  /** Optional 1-RTT atomic sliding-window rate limit consume. */
+  nativeRateLimitConsume?(
+    curKey: string,
+    prevKey: string,
+    tokens: number,
+    windowMs: number,
+    limit: number,
+    elapsedMs: number,
+  ): Promise<{ allowed: boolean; current: number }>;
+
   /** Native handle escape hatch (node:sqlite DatabaseSync, pg Pool, Mongo Db, etc.). */
   raw(): unknown;
 

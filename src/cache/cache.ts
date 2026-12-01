@@ -12,7 +12,7 @@
 import type { KVStore, RawEntry } from "./types.js";
 import { MemoryStore } from "./stores/memory-store.js";
 import { SqliteCacheStore } from "./stores/sqlite-store.js";
-import { serialize, deserialize } from "../core/serializer.js";
+import { serializeFast, deserialize } from "../core/serializer.js";
 import { remainingTtl } from "../core/expiry.js";
 import { KvdbConfigError } from "../core/errors.js";
 
@@ -114,7 +114,7 @@ export class Cache {
       await this.delete(key);
       return;
     }
-    const text = serialize(value);
+    const text = serializeFast(value);
     const ttlMs = typeof ttlOrOpts === "number" ? ttlOrOpts : ttlOrOpts?.ttlMs;
     const effectiveTtl = ttlMs ?? this.defaultTtlMs;
     await Promise.all(this.stores.map((store) => store.set(key, text, effectiveTtl)));
@@ -200,13 +200,19 @@ export class Cache {
     return runner;
   }
 
-  /** Read the first live entry across tiers, backfilling higher (closer) tiers. */
+  /** Read the first live entry across tiers, backfilling higher (closer) tiers safely. */
   private async readRaw(key: string): Promise<RawEntry | undefined> {
+    const startVersion = this.currentVersion(key);
     for (let tier = 0; tier < this.stores.length; tier++) {
       const store = this.stores[tier]!;
       const entry = await store.get(key);
       if (entry === undefined) continue;
-      if (tier > 0) await this.backfill(key, entry, tier);
+      if (tier > 0) {
+        if (this.currentVersion(key) !== startVersion) {
+          return this.stores[0]!.get(key);
+        }
+        await this.backfill(key, entry, tier);
+      }
       return entry;
     }
     return undefined;

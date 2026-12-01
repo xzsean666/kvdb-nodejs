@@ -8,15 +8,23 @@
 //   - applies the optional point-read cache.
 // Drivers see only physical keys and canonical JSON — never user-facing shapes.
 
+import { performance } from "node:perf_hooks";
 import type { Driver, UpdateResult } from "../drivers/types.js";
 import type { Cache } from "../cache/cache.js";
 import type { RawEntry } from "../cache/types.js";
 import type { JsonValue } from "../types/json.js";
-import { serialize, deserialize, stableStringify } from "./serializer.js";
-import { KvdbError } from "./errors.js";
+import { serializeFast, deserialize, stableStringify } from "./serializer.js";
+import { KvdbError, KvdbQueryError } from "./errors.js";
 import { toPhysicalKey, toUserKey, toPhysicalPrefix, namespacePrefix } from "./key.js";
 import type { KeyScope } from "./key.js";
 import { parseWhere, parseSchemaWhere, parseFindOptions, parsePath } from "../query/parser.js";
+import type { QueryNode } from "../query/ast.js";
+import { parseSelectPaths, projectValue } from "../query/projection.js";
+import { compileWhere } from "../query/compiler.js";
+import { compileMongoFilter } from "../drivers/mongodb/compiler.js";
+import { SqliteDialect } from "../drivers/sqlite/dialect.js";
+import { PostgresDialect } from "../drivers/postgres/dialect.js";
+import { MysqlDialect } from "../drivers/mysql/dialect.js";
 import { collectFieldPaths } from "../query/paths.js";
 import type { HookRuntime } from "../plugins/runtime.js";
 import type { AutoIndexManager } from "./auto-index.js";
@@ -52,12 +60,38 @@ export interface FindQuery {
   sort?: { path: string; direction?: "asc" | "desc" }[];
   /** Include logically soft-deleted records. Default: false. */
   includeDeleted?: boolean;
+  /** Project only specific dotted fields from returned value objects. */
+  select?: string[];
+  /** Yield to the Node.js event loop every N streamed rows in synchronous drivers. */
+  yieldEvery?: number;
+}
+
+export interface QueryExplainResult {
+  provider: string;
+  namespace: string;
+  tableType: "kv" | "schema";
+  queryCacheEnabled: boolean;
+  queryCacheHitPossible: boolean;
+  pendingBatchCount: number;
+  willFlushBatch: boolean;
+  hasCustomSort: boolean;
+  usedPhysicalColumns: string[];
+  pushedDownSelect?: string[];
+  willUseKeysetCursor: boolean;
+  whereAst: QueryNode;
+  compiled?: {
+    sql?: string;
+    paramsCount?: number;
+    mongoFilter?: Record<string, unknown>;
+  };
 }
 
 export interface SetOptions<Columns = Record<string, unknown>> {
   ttlMs?: number;
   columns?: Partial<Columns> | Record<string, unknown>;
   keys?: Partial<Columns> | Record<string, unknown>;
+  /** Skip populating point cache for large/ephemeral entries (e.g. blob chunks). */
+  skipCache?: boolean;
 }
 
 export interface UpdateOptions<Columns = Record<string, unknown>, Value = unknown>
@@ -102,6 +136,12 @@ export interface TableDependencies {
   queryCache?: boolean | QueryCacheOptions;
   /** Enable logical soft delete. Default: false. */
   softDelete?: boolean;
+  /** Internal SDK table flag (skips user hooks and isolates batching/cache). */
+  internal?: boolean;
+  /** Returns true when running inside an active `KVDB.transaction()` callback. */
+  isInTransaction?: () => boolean;
+  /** Registers cache invalidations to run only after an enclosing transaction commits. */
+  registerTxCacheInvalidation?: (fn: () => Promise<void>) => void;
   /** Provider for PubSubManager instance. */
   getPubSub?: (createIfMissing?: boolean) => PubSubManager | undefined;
   /** Operational metrics collector. */
@@ -114,6 +154,10 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   private readonly queryCacheEnabled: boolean;
   private readonly queryCacheTtlMs?: number;
   private readonly queryCachePrefix: string;
+  private readonly queryCacheEpochKey: string;
+  private readonly instanceQueryNonce = Math.random().toString(36).slice(2, 8);
+  private localQueryEpoch = 0;
+  private readonly activeUpdates = new Map<string, Promise<unknown>>();
 
   constructor(private readonly deps: TableDependencies) {
     const opts = typeof deps.autoBatch === "boolean"
@@ -127,6 +171,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       );
     }
     this.queryCachePrefix = `_qc:${deps.scope.tablePrefix}${this.namespace}:`;
+    this.queryCacheEpochKey = `_qce:${deps.scope.tablePrefix}${this.namespace}`;
     if (typeof deps.queryCache === "boolean") {
       this.queryCacheEnabled = deps.queryCache;
     } else if (deps.queryCache && typeof deps.queryCache === "object") {
@@ -137,9 +182,68 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     }
   }
 
+  private nextQueryEpoch(): string {
+    this.localQueryEpoch += 1;
+    return `${Date.now()}-${this.instanceQueryNonce}-${this.localQueryEpoch}`;
+  }
+
+  private async getQueryCacheEpoch(): Promise<string> {
+    if (!this.deps.cache) return "0";
+    const existing = await this.deps.cache.get<string>(this.queryCacheEpochKey);
+    if (existing) return existing;
+    const fresh = this.nextQueryEpoch();
+    await this.deps.cache.set(this.queryCacheEpochKey, fresh, Infinity);
+    return fresh;
+  }
+
+  /** Resolve physical driver key for this table's namespace (used by internal coordinators). */
+  resolvePhysicalKey(key: string | number): string {
+    return toPhysicalKey(this.deps.scope, String(key));
+  }
+
+  /** Resolve underlying storage driver (used for native capability fast-paths). */
+  getDriver(): Promise<Driver> {
+    return this.deps.getDriver();
+  }
+
+  private async queryCacheKey(kind: "find" | "count" | "records", query: FindQuery): Promise<string | undefined> {
+    if (!this.queryCacheEnabled || !this.deps.cache || this.inTransaction) return undefined;
+    const epoch = await this.getQueryCacheEpoch();
+    return `${this.queryCachePrefix}v${epoch}:${kind}:${canonicalQueryString(query)}`;
+  }
+
+  private get inTransaction(): boolean {
+    return Boolean(this.deps.isInTransaction?.());
+  }
+
   private async invalidateQueryCache(): Promise<void> {
-    if (this.queryCacheEnabled && this.deps.cache) {
-      await this.deps.cache.deleteByPrefix(this.queryCachePrefix);
+    if (!this.queryCacheEnabled || !this.deps.cache) return;
+    if (this.inTransaction && this.deps.registerTxCacheInvalidation) {
+      this.deps.registerTxCacheInvalidation(async () => {
+        await this.deps.cache!.set(this.queryCacheEpochKey, this.nextQueryEpoch(), Infinity);
+      });
+      return;
+    }
+    await this.deps.cache.set(this.queryCacheEpochKey, this.nextQueryEpoch(), Infinity);
+  }
+
+  private async syncCacheOnWrite(
+    cKey: string,
+    value: Value | undefined,
+    ttlMs?: number,
+    skipCache?: boolean,
+  ): Promise<void> {
+    if (!this.deps.cache) return;
+    if (this.inTransaction && this.deps.registerTxCacheInvalidation) {
+      this.deps.registerTxCacheInvalidation(async () => {
+        await this.deps.cache!.delete(cKey);
+      });
+      return;
+    }
+    if (value === undefined) {
+      await this.deps.cache.delete(cKey);
+    } else if (!skipCache) {
+      await this.deps.cache.set(cKey, value, ttlMs);
     }
   }
 
@@ -172,6 +276,11 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   /** Whether logical soft delete is enabled for this table. */
   get softDeleteEnabled(): boolean {
     return Boolean(this.deps.softDelete);
+  }
+
+  /** Whether this table is an internal coordination table. */
+  get isInternal(): boolean {
+    return Boolean(this.deps.internal);
   }
 
   private notifyWatch(key: string, value: Value | undefined, type: "set" | "delete"): void {
@@ -242,7 +351,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           const columns = validateColumnValues(schema.schema, op.item.keys);
           await schema.setRecord(
             op.item.key,
-            serialize(op.item.value as JsonValue),
+            serializeFast(op.item.value as JsonValue),
             columns,
             effectiveTtl,
           );
@@ -264,7 +373,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     if (payload.sets.length > 0) {
       const recordsToSet = payload.sets.map((item) => ({
         key: item.key,
-        value: serialize(item.value as JsonValue),
+        value: serializeFast(item.value as JsonValue),
         columns: validateColumnValues(schema.schema, item.keys),
         ttlMs: this.remainingBatchTtl(item),
       }));
@@ -317,7 +426,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         const pk = toPhysicalKey(this.deps.scope, String(op.key));
         if (op.type === "set" && op.item) {
           const effectiveTtl = this.remainingBatchTtl(op.item);
-          await driver.set(pk, serialize(op.item.value as JsonValue), effectiveTtl);
+          await driver.set(pk, serializeFast(op.item.value as JsonValue), effectiveTtl);
           if (this.deps.cache) {
             await this.deps.cache.set(pk, op.item.value, effectiveTtl);
           }
@@ -336,7 +445,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     if (payload.sets.length > 0) {
       const entries = payload.sets.map((item) => ({
         key: toPhysicalKey(this.deps.scope, String(item.key)),
-        value: serialize(item.value as JsonValue),
+        value: serializeFast(item.value as JsonValue),
         ttlMs: this.remainingBatchTtl(item),
       }));
 
@@ -427,13 +536,17 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   }
 
   async set(key: string | number, value: Value, options: SetOptions<Columns> = {}): Promise<void> {
-    const start = Date.now();
+    assertPrimitiveKey(key);
+    const start = performance.now();
     // KD-7: storing undefined is a deletion.
     if (value === undefined) {
       await this.delete(key);
       return;
     }
     const strKey = String(key);
+    if (this.activeUpdates.has(strKey)) {
+      await this.activeUpdates.get(strKey)!.catch(() => {});
+    }
     const before = this.deps.hooks.has("beforeWrite")
       ? await this.deps.hooks.run("beforeWrite", {
           namespace: this.namespace,
@@ -448,7 +561,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           ttlMs: options.ttlMs,
         };
 
-    if (this.writeBatcher) {
+    if (this.writeBatcher && !this.inTransaction) {
       const rawKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
       await this.writeBatcher.enqueue({
         key,
@@ -457,7 +570,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         ttlMs: before.ttlMs,
       });
       this.notifyWatch(strKey, before.value as Value, "set");
-      this.deps.metrics?.recordWrite(Date.now() - start, true, strKey);
+      this.deps.metrics?.recordWrite(performance.now() - start, true, strKey);
       return;
     }
 
@@ -466,26 +579,26 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     if (schema) {
       const rawKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
       const columns = validateColumnValues(schema.schema, rawKeys);
-      await schema.setRecord(key, serialize(before.value), columns, before.ttlMs);
-      if (this.deps.cache) await this.deps.cache.set(cKey, before.value, before.ttlMs);
+      await schema.setRecord(key, serializeFast(before.value), columns, before.ttlMs);
+      await this.syncCacheOnWrite(cKey, before.value as Value, before.ttlMs, options.skipCache);
       if (this.deps.hooks.has("afterWrite")) {
         await this.deps.hooks.run("afterWrite", before);
       }
       await this.invalidateQueryCache();
       this.notifyWatch(strKey, before.value as Value, "set");
-      this.deps.metrics?.recordWrite(Date.now() - start, true, strKey);
+      this.deps.metrics?.recordWrite(performance.now() - start, true, strKey);
       return;
     }
 
     const driver = await this.deps.getDriver();
-    await driver.set(cKey, serialize(before.value), before.ttlMs);
-    if (this.deps.cache) await this.deps.cache.set(cKey, before.value, before.ttlMs);
+    await driver.set(cKey, serializeFast(before.value), before.ttlMs);
+    await this.syncCacheOnWrite(cKey, before.value as Value, before.ttlMs, options.skipCache);
     if (this.deps.hooks.has("afterWrite")) {
       await this.deps.hooks.run("afterWrite", before);
     }
     await this.invalidateQueryCache();
     this.notifyWatch(strKey, before.value as Value, "set");
-    this.deps.metrics?.recordWrite(Date.now() - start, true, strKey);
+    this.deps.metrics?.recordWrite(performance.now() - start, true, strKey);
   }
 
   /**
@@ -507,14 +620,28 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
    * the lock (where async hooks cannot run), `update` fires `afterWrite` but not
    * `beforeWrite` — use {@link set} when a plugin must rewrite the value.
    */
+  private runWithActiveUpdateLock<T>(strKey: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.activeUpdates.get(strKey);
+    const next = (prev ? prev.catch(() => {}) : Promise.resolve()).then(fn);
+    this.activeUpdates.set(strKey, next);
+    const cleanup = () => {
+      if (this.activeUpdates.get(strKey) === next) {
+        this.activeUpdates.delete(strKey);
+      }
+    };
+    void next.then(cleanup, cleanup);
+    return next;
+  }
+
   async update(
     key: string | number,
     patch: UpdatePatch<Value>,
     options: UpdateOptions<Columns, Value> = {},
   ): Promise<Value> {
+    assertPrimitiveKey(key);
     const strKey = String(key);
 
-    if (this.writeBatcher) {
+    if (this.writeBatcher && !this.inTransaction) {
       // 1. In-memory fast path: check pending batch buffer first
       const pending = this.writeBatcher.getPending(key);
       if (pending) {
@@ -553,13 +680,25 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         });
         return written;
       }
-
-      // If the target key is currently in flight, wait for that batch to settle
-      const inFlight = this.writeBatcher.getInFlight(key);
-      if (inFlight) {
-        await this.writeBatcher.flush();
-      }
     }
+
+    return this.runWithActiveUpdateLock(strKey, async () => {
+      if (this.writeBatcher && !this.inTransaction) {
+        // Ensure any queued/in-flight batch for this key settles before direct atomic update
+        if (this.writeBatcher.hasPending(key) || this.writeBatcher.getInFlight(key)) {
+          await this.writeBatcher.flush();
+        }
+      }
+      return this.executeDirectUpdate(key, strKey, patch, options);
+    });
+  }
+
+  private async executeDirectUpdate(
+    key: string | number,
+    strKey: string,
+    patch: UpdatePatch<Value>,
+    options: UpdateOptions<Columns, Value>,
+  ): Promise<Value> {
     const schema = await this.schemaDriver();
     const cKey = this.cacheKey(strKey, Boolean(schema));
     if (schema) {
@@ -587,7 +726,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
               colsToUpdate ?? current?.columns,
             );
             return {
-              value: serialize(written as JsonValue),
+              value: serializeFast(written as JsonValue),
               ttlMs: writtenTtl,
               columns: validated,
             };
@@ -598,7 +737,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
             ? validateColumnValues(schema.schema, { ...current.columns, ...colsToUpdate })
             : undefined;
           return {
-            value: serialize(written as JsonValue),
+            value: serializeFast(written as JsonValue),
             ttlMs: writtenTtl,
             columns: validated,
           };
@@ -619,18 +758,18 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           written = applyPatch(base as Value, patch);
           writtenTtl = options.ttlMs;
           const validated = validateColumnValues(schema.schema, colsToUpdate ?? record?.columns);
-          await schema.setRecord(key, serialize(written as JsonValue), validated, writtenTtl);
+          await schema.setRecord(key, serializeFast(written as JsonValue), validated, writtenTtl);
         } else {
           written = applyPatch(parsedVal as Value, patch);
           writtenTtl = options.ttlMs ?? ttlFromExpiry(record.expiresAt);
           const mergedCols = colsToUpdate
             ? validateColumnValues(schema.schema, { ...record.columns, ...colsToUpdate })
             : record.columns;
-          await schema.setRecord(key, serialize(written as JsonValue), mergedCols, writtenTtl);
+          await schema.setRecord(key, serializeFast(written as JsonValue), mergedCols, writtenTtl);
         }
       }
 
-      if (this.deps.cache) await this.deps.cache.set(cKey, written, writtenTtl);
+      await this.syncCacheOnWrite(cKey, written, writtenTtl);
       if (this.deps.hooks.has("afterWrite")) {
         await this.deps.hooks.run("afterWrite", {
           namespace: this.namespace,
@@ -640,6 +779,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         });
       }
       await this.invalidateQueryCache();
+      this.notifyWatch(strKey, written, "set");
       return written;
     }
 
@@ -661,11 +801,11 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         const base = typeof options.default === "function" ? (options.default as any)() : options.default;
         written = applyPatch(base as Value, patch);
         writtenTtl = options.ttlMs;
-        return { value: serialize(written as JsonValue), ttlMs: writtenTtl };
+        return { value: serializeFast(written as JsonValue), ttlMs: writtenTtl };
       }
       written = applyPatch(parsedVal as Value, patch);
       writtenTtl = options.ttlMs ?? ttlFromExpiry(current.expiresAt);
-      return { value: serialize(written), ttlMs: writtenTtl };
+      return { value: serializeFast(written), ttlMs: writtenTtl };
     };
 
 
@@ -677,7 +817,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       await driver.set(cKey, result.value, result.ttlMs);
     }
 
-    if (this.deps.cache) await this.deps.cache.set(cKey, written, writtenTtl);
+    await this.syncCacheOnWrite(cKey, written, writtenTtl);
     if (this.deps.hooks.has("afterWrite")) {
       await this.deps.hooks.run("afterWrite", {
         namespace: this.namespace,
@@ -687,6 +827,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       });
     }
     await this.invalidateQueryCache();
+    this.notifyWatch(strKey, written, "set");
     return written;
   }
 
@@ -705,6 +846,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       ttlMs?: number;
     },
   ): Promise<{ value: Value; columns: Columns }> {
+    assertPrimitiveKey(key);
     const strKey = String(key);
     if (this.writeBatcher) {
       await this.writeBatcher.flush();
@@ -745,7 +887,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         finalTtl = ttl;
 
         return {
-          value: serialize(finalValue as JsonValue),
+          value: serializeFast(finalValue as JsonValue),
           columns: validatedCols,
           ttlMs: ttl,
         };
@@ -771,10 +913,10 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       const ttl = mutation.ttlMs ?? (parsedCurrent?.expiresAt ? ttlFromExpiry(parsedCurrent.expiresAt) : undefined);
       finalTtl = ttl;
 
-      await schema.setRecord(key, serialize(finalValue as JsonValue), validatedCols, ttl);
+      await schema.setRecord(key, serializeFast(finalValue as JsonValue), validatedCols, ttl);
     }
 
-    if (this.deps.cache) await this.deps.cache.set(cKey, finalValue, finalTtl);
+    await this.syncCacheOnWrite(cKey, finalValue, finalTtl);
     if (this.deps.hooks.has("afterWrite")) {
       await this.deps.hooks.run("afterWrite", {
         namespace: this.namespace,
@@ -783,11 +925,12 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       });
     }
     await this.invalidateQueryCache();
+    this.notifyWatch(strKey, finalValue, "set");
     return { value: finalValue, columns: finalColumns };
   }
 
   private readBatchOverlay(key: string | number): { handled: boolean; value?: Value } {
-    if (!this.writeBatcher) return { handled: false };
+    if (!this.writeBatcher || this.inTransaction) return { handled: false };
     const entry = this.writeBatcher.getPending(key) ?? this.writeBatcher.getInFlight(key);
     if (!entry) return { handled: false };
     if (entry.type === "set" && entry.item) {
@@ -805,8 +948,12 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     key: string | number,
     options: { includeDeleted?: boolean } = {},
   ): Promise<Value | undefined> {
-    const start = Date.now();
+    assertPrimitiveKey(key);
+    const start = performance.now();
     const strKey = String(key);
+    if (this.activeUpdates.has(strKey)) {
+      await this.activeUpdates.get(strKey)!.catch(() => {});
+    }
     if (this.deps.hooks.has("beforeRead")) {
       await this.deps.hooks.run("beforeRead", { namespace: this.namespace, key: strKey, value: undefined });
     }
@@ -817,7 +964,10 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     if (!overlay.handled) {
       const schema = await this.schemaDriver();
       const cKey = this.cacheKey(strKey, Boolean(schema));
-      const cached = this.deps.cache ? await this.deps.cache.get<Value>(cKey) : undefined;
+      const cached =
+        this.deps.cache && !this.inTransaction
+          ? await this.deps.cache.get<Value>(cKey)
+          : undefined;
       if (cached !== undefined) {
         this.deps.metrics?.recordCache(true);
         value = cached;
@@ -827,7 +977,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           const record = await schema.getRecord(key);
           if (record !== undefined) {
             value = deserialize<Value>(record.value);
-            if (this.deps.cache) {
+            if (this.deps.cache && !this.inTransaction) {
               const remainingTtl = ttlFromExpiry(record.expiresAt);
               await this.deps.cache.set(cKey, value, remainingTtl);
             }
@@ -837,7 +987,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           const entry = await driver.get(cKey);
           if (entry !== undefined) {
             value = deserialize<Value>(entry.value);
-            if (this.deps.cache) {
+            if (this.deps.cache && !this.inTransaction) {
               const remainingTtl = ttlFromExpiry(entry.expiresAt);
               await this.deps.cache.set(cKey, value, remainingTtl);
             }
@@ -859,14 +1009,18 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       });
       finalValue = after.value as Value | undefined;
     }
-    this.deps.metrics?.recordRead(Date.now() - start, finalValue !== undefined, strKey);
+    this.deps.metrics?.recordRead(performance.now() - start, finalValue !== undefined, strKey);
     return finalValue;
   }
 
 
   async delete(key: string | number, options?: { hard?: boolean }): Promise<boolean> {
-    const start = Date.now();
+    assertPrimitiveKey(key);
+    const start = performance.now();
     const strKey = String(key);
+    if (this.activeUpdates.has(strKey)) {
+      await this.activeUpdates.get(strKey)!.catch(() => {});
+    }
 
     if (this.softDeleteEnabled && !options?.hard) {
       await this.flushPendingBatchIfAny();
@@ -882,8 +1036,8 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           if (!isSoftDeletedValue(val)) {
             const softDeleted = markSoftDeleted(val, deletedAt);
             const remainingTtl = ttlFromExpiry(rec.expiresAt);
-            await schema.setRecord(key, serialize(softDeleted as JsonValue), rec.columns, remainingTtl);
-            if (this.deps.cache) await this.deps.cache.set(cKey, softDeleted, remainingTtl);
+            await schema.setRecord(key, serializeFast(softDeleted as JsonValue), rec.columns, remainingTtl);
+            await this.syncCacheOnWrite(cKey, softDeleted as Value, remainingTtl);
             updated = true;
           }
         }
@@ -895,8 +1049,8 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           if (!isSoftDeletedValue(val)) {
             const softDeleted = markSoftDeleted(val, deletedAt);
             const remainingTtl = ttlFromExpiry(entry.expiresAt);
-            await driver.set(cKey, serialize(softDeleted as JsonValue), remainingTtl);
-            if (this.deps.cache) await this.deps.cache.set(cKey, softDeleted, remainingTtl);
+            await driver.set(cKey, serializeFast(softDeleted as JsonValue), remainingTtl);
+            await this.syncCacheOnWrite(cKey, softDeleted as Value, remainingTtl);
             updated = true;
           }
         }
@@ -906,19 +1060,19 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         await this.invalidateQueryCache();
         this.notifyWatch(strKey, undefined, "delete");
       }
-      this.deps.metrics?.recordDelete(Date.now() - start, updated, strKey);
+      this.deps.metrics?.recordDelete(performance.now() - start, updated, strKey);
       return updated;
     }
 
-    if (this.writeBatcher) {
+    if (this.writeBatcher && !this.inTransaction) {
       const ok = await this.writeBatcher.enqueueDelete(key);
       this.notifyWatch(strKey, undefined, "delete");
-      this.deps.metrics?.recordDelete(Date.now() - start, ok, strKey);
+      this.deps.metrics?.recordDelete(performance.now() - start, ok, strKey);
       return ok;
     }
     const schema = await this.schemaDriver();
     const cKey = this.cacheKey(strKey, Boolean(schema));
-    if (this.deps.cache) await this.deps.cache.delete(cKey);
+    await this.syncCacheOnWrite(cKey, undefined);
     let ok = false;
     if (schema) {
       ok = await schema.delete(key);
@@ -930,7 +1084,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       await this.invalidateQueryCache();
       this.notifyWatch(strKey, undefined, "delete");
     }
-    this.deps.metrics?.recordDelete(Date.now() - start, ok, strKey);
+    this.deps.metrics?.recordDelete(performance.now() - start, ok, strKey);
     return ok;
   }
 
@@ -938,6 +1092,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
    * Restore a logically soft-deleted record.
    */
   async restore(key: string | number): Promise<boolean> {
+    assertPrimitiveKey(key);
     await this.flushPendingBatchIfAny();
     const schema = await this.schemaDriver();
     const strKey = String(key);
@@ -950,8 +1105,8 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       if (!isSoftDeletedValue(val)) return false;
       const restored = unwrapSoftDeleted<Value>(val);
       const remainingTtl = ttlFromExpiry(rec.expiresAt);
-      await schema.setRecord(key, serialize(restored as JsonValue), rec.columns, remainingTtl);
-      if (this.deps.cache) await this.deps.cache.set(cKey, restored, remainingTtl);
+      await schema.setRecord(key, serializeFast(restored as JsonValue), rec.columns, remainingTtl);
+      await this.syncCacheOnWrite(cKey, restored, remainingTtl);
       await this.invalidateQueryCache();
       this.notifyWatch(strKey, restored, "set");
       return true;
@@ -964,8 +1119,8 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     if (!isSoftDeletedValue(val)) return false;
     const restored = unwrapSoftDeleted<Value>(val);
     const remainingTtl = ttlFromExpiry(entry.expiresAt);
-    await driver.set(cKey, serialize(restored as JsonValue), remainingTtl);
-    if (this.deps.cache) await this.deps.cache.set(cKey, restored, remainingTtl);
+    await driver.set(cKey, serializeFast(restored as JsonValue), remainingTtl);
+    await this.syncCacheOnWrite(cKey, restored, remainingTtl);
     await this.invalidateQueryCache();
     this.notifyWatch(strKey, restored, "set");
     return true;
@@ -987,6 +1142,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   }
 
   async exists(key: string | number): Promise<boolean> {
+    assertPrimitiveKey(key);
     if (this.softDeleteEnabled) {
       return (await this.get(key)) !== undefined;
     }
@@ -1016,7 +1172,12 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     await this.invalidateAllTableCaches(false);
   }
 
-  async getMany(keys: (string | number)[]): Promise<(Value | undefined)[]> {
+  async getMany(
+    keys: (string | number)[],
+    options: { skipCache?: boolean } = {},
+  ): Promise<(Value | undefined)[]> {
+    for (const k of keys) assertPrimitiveKey(k);
+    if (keys.length === 0) return [];
     if (this.softDeleteEnabled) {
       return Promise.all(keys.map((k) => this.get(k)));
     }
@@ -1027,15 +1188,59 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     if (schema) {
       return Promise.all(keys.map((k) => this.get(k)));
     }
+    const start = performance.now();
     const driver = await this.deps.getDriver();
     const strKeys = keys.map(String);
     const physicalKeys = strKeys.map((key) => toPhysicalKey(this.deps.scope, key));
-    const entries = driver.getMany
-      ? await driver.getMany(physicalKeys)
-      : await Promise.all(physicalKeys.map((key) => driver.get(key)));
-    return entries.map((entry) =>
-      entry === undefined ? undefined : deserialize<Value>(entry.value),
-    );
+
+    const results: (Value | undefined)[] = new Array(keys.length);
+    const missIndices: number[] = [];
+    const missPhysicalKeys: string[] = [];
+
+    if (this.deps.cache && !options.skipCache && !this.inTransaction) {
+      const cachedValues = await Promise.all(
+        physicalKeys.map((pk) => this.deps.cache!.get<Value>(pk)),
+      );
+      for (let i = 0; i < cachedValues.length; i++) {
+        if (cachedValues[i] !== undefined) {
+          results[i] = cachedValues[i];
+          this.deps.metrics?.recordCache(true);
+        } else {
+          this.deps.metrics?.recordCache(false);
+          missIndices.push(i);
+          missPhysicalKeys.push(physicalKeys[i]!);
+        }
+      }
+    } else {
+      for (let i = 0; i < physicalKeys.length; i++) {
+        missIndices.push(i);
+        missPhysicalKeys.push(physicalKeys[i]!);
+      }
+    }
+
+    if (missPhysicalKeys.length > 0) {
+      const entries = driver.getMany
+        ? await driver.getMany(missPhysicalKeys)
+        : await Promise.all(missPhysicalKeys.map((key) => driver.get(key)));
+      const backfills: Promise<void>[] = [];
+      for (let m = 0; m < entries.length; m++) {
+        const entry = entries[m];
+        const origIdx = missIndices[m]!;
+        if (entry !== undefined) {
+          const val = deserialize<Value>(entry.value);
+          results[origIdx] = val;
+          if (this.deps.cache && !options.skipCache && !this.inTransaction) {
+            backfills.push(
+              this.deps.cache.set(missPhysicalKeys[m]!, val, ttlFromExpiry(entry.expiresAt)),
+            );
+          }
+        }
+      }
+      if (backfills.length > 0) await Promise.all(backfills);
+    }
+
+    this.deps.metrics?.recordRead(performance.now() - start, results.some((v) => v !== undefined));
+    return results;
   }
 
   async setMany(
@@ -1047,6 +1252,9 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       columns?: Record<string, unknown>;
     }[],
   ): Promise<void> {
+    for (const item of items) assertPrimitiveKey(item.key);
+    if (items.length === 0) return;
+    const start = performance.now();
     if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
       await this.writeBatcher.flush();
     }
@@ -1057,7 +1265,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         const columns = validateColumnValues(schema.schema, rawKeys);
         return {
           key: item.key,
-          value: serialize(item.value),
+          value: serializeFast(item.value),
           columns,
           ttlMs: item.ttlMs,
         };
@@ -1069,24 +1277,36 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           await schema.setRecord(item.key, item.value, item.columns, item.ttlMs);
         }
       }
-      if (this.deps.cache) {
-        await Promise.all(
-          items.map((item) =>
-            this.deps.cache!.set(
-              this.cacheKey(String(item.key), true),
-              item.value,
-              item.ttlMs,
-            ),
+      await Promise.all(
+        items.map((item) =>
+          this.syncCacheOnWrite(
+            this.cacheKey(String(item.key), true),
+            item.value,
+            item.ttlMs,
           ),
-        );
+        ),
+      );
+      if (this.deps.hooks.has("afterWrite")) {
+        for (const item of items) {
+          await this.deps.hooks.run("afterWrite", {
+            namespace: this.namespace,
+            key: String(item.key),
+            value: item.value as JsonValue,
+            ttlMs: item.ttlMs,
+          });
+        }
       }
       await this.invalidateQueryCache();
+      for (const item of items) {
+        this.notifyWatch(String(item.key), item.value, "set");
+      }
+      this.deps.metrics?.recordWrite(performance.now() - start, true);
       return;
     }
     const driver = await this.deps.getDriver();
     const entries = items.map((item) => ({
       key: toPhysicalKey(this.deps.scope, String(item.key)),
-      value: serialize(item.value),
+      value: serializeFast(item.value),
       ttlMs: item.ttlMs,
     }));
     if (driver.setMany) {
@@ -1094,21 +1314,36 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     } else {
       for (const entry of entries) await driver.set(entry.key, entry.value, entry.ttlMs);
     }
-    if (this.deps.cache) {
-      await Promise.all(
-        items.map((item) =>
-          this.deps.cache!.set(
-            toPhysicalKey(this.deps.scope, String(item.key)),
-            item.value,
-            item.ttlMs,
-          ),
+    await Promise.all(
+      items.map((item) =>
+        this.syncCacheOnWrite(
+          toPhysicalKey(this.deps.scope, String(item.key)),
+          item.value,
+          item.ttlMs,
         ),
-      );
+      ),
+    );
+    if (this.deps.hooks.has("afterWrite")) {
+      for (const item of items) {
+        await this.deps.hooks.run("afterWrite", {
+          namespace: this.namespace,
+          key: String(item.key),
+          value: item.value as JsonValue,
+          ttlMs: item.ttlMs,
+        });
+      }
     }
     await this.invalidateQueryCache();
+    for (const item of items) {
+      this.notifyWatch(String(item.key), item.value, "set");
+    }
+    this.deps.metrics?.recordWrite(performance.now() - start, true);
   }
 
   async deleteMany(keys: (string | number)[]): Promise<number> {
+    for (const k of keys) assertPrimitiveKey(k);
+    if (keys.length === 0) return 0;
+    const start = performance.now();
     await this.flushPendingBatchIfAny();
     if (this.softDeleteEnabled) {
       let count = 0;
@@ -1127,14 +1362,16 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           if (await this.delete(key)) count++;
         }
       }
-      if (this.deps.cache) {
-        await Promise.all(
-          keys.map((key) => this.deps.cache!.delete(this.cacheKey(String(key), true))),
-        );
-      }
+      await Promise.all(
+        keys.map((key) => this.syncCacheOnWrite(this.cacheKey(String(key), true), undefined)),
+      );
       if (count > 0) {
         await this.invalidateQueryCache();
+        for (const key of keys) {
+          this.notifyWatch(String(key), undefined, "delete");
+        }
       }
+      this.deps.metrics?.recordDelete(performance.now() - start, count > 0);
       return count;
     }
     const driver = await this.deps.getDriver();
@@ -1146,12 +1383,14 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           async (acc, key) => (await acc) + ((await driver.delete(key)) ? 1 : 0),
           Promise.resolve(0),
         );
-    if (this.deps.cache) {
-      await Promise.all(physicalKeys.map((key) => this.deps.cache!.delete(key)));
-    }
+    await Promise.all(physicalKeys.map((key) => this.syncCacheOnWrite(key, undefined)));
     if (count > 0) {
       await this.invalidateQueryCache();
+      for (const k of strKeys) {
+        this.notifyWatch(k, undefined, "delete");
+      }
     }
+    this.deps.metrics?.recordDelete(performance.now() - start, count > 0);
     return count;
   }
 
@@ -1206,25 +1445,36 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   }
 
   private async flushPendingBatchIfAny(): Promise<void> {
+    if (this.inTransaction) return;
     if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
       await this.writeBatcher.flush();
     }
   }
 
+  private withSoftDeleteSelect(query: FindQuery): FindQuery {
+    if (!query.select || query.select.length === 0) return query;
+    if (!this.softDeleteEnabled || query.includeDeleted || query.select.includes("_deletedAt")) {
+      return query;
+    }
+    return { ...query, select: [...query.select, "_deletedAt"] };
+  }
+
   private prepareSchemaQuery(query: FindQuery, schema: TableSchema) {
+    const effective = this.withSoftDeleteSelect(query);
     const mergedWhere = {
-      ...(query.where ?? {}),
-      ...(query.columns ? { columns: query.columns } : {}),
+      ...(effective.where ?? {}),
+      ...(effective.columns ? { columns: effective.columns } : {}),
     };
     return {
       whereNode: parseSchemaWhere(mergedWhere, schema),
-      findOpts: parseFindOptions(query, schema),
+      findOpts: parseFindOptions(effective, schema),
     };
   }
 
   private async prepareKvQuery(query: FindQuery) {
-    const whereParsed = parseWhere(query.where);
-    const findOpts = parseFindOptions(query);
+    const effective = this.withSoftDeleteSelect(query);
+    const whereParsed = parseWhere(effective.where);
+    const findOpts = parseFindOptions(effective);
     return this.deps.hooks.has("beforeQuery")
       ? await this.deps.hooks.run("beforeQuery", {
           namespace: this.namespace,
@@ -1238,21 +1488,99 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         };
   }
 
+  /**
+   * Return query execution diagnostics without scanning stored rows.
+   */
+  async explain(query: FindQuery = {}): Promise<QueryExplainResult> {
+    const driver = await this.deps.getDriver();
+    const schema = await this.schemaDriver();
+    const effective = this.withSoftDeleteSelect(query);
+    let whereAst: QueryNode;
+    let findOpts;
+    if (schema) {
+      const mergedWhere = {
+        ...(effective.where ?? {}),
+        ...(effective.columns ? { columns: effective.columns } : {}),
+      };
+      whereAst = parseSchemaWhere(mergedWhere, schema.schema);
+      findOpts = parseFindOptions(effective, schema.schema);
+    } else {
+      whereAst = parseWhere(effective.where);
+      findOpts = parseFindOptions(effective);
+    }
+
+    const usedCols = new Set<string>();
+    collectColumnNames(whereAst, usedCols);
+    if (findOpts.sort) {
+      for (const s of findOpts.sort) {
+        if (s.path.sourceKind === "column") usedCols.add(s.path.source);
+      }
+    }
+
+    const sortLen = findOpts.sort?.length ?? 0;
+    const hasCustomSort = sortLen > 0;
+    const isPgOrMysql = driver.provider === "postgres" || driver.provider === "mysql";
+    const willUseKeysetCursor =
+      isPgOrMysql && (sortLen === 0 || (sortLen === 1 && (findOpts.offset ?? 0) === 0));
+
+    let compiled: QueryExplainResult["compiled"];
+    if (driver.provider === "sqlite") {
+      const frag = compileWhere(whereAst, new SqliteDialect("value"));
+      compiled = { sql: frag.sql, paramsCount: frag.params.length };
+    } else if (driver.provider === "postgres") {
+      const frag = compileWhere(whereAst, new PostgresDialect("value"));
+      compiled = { sql: frag.sql, paramsCount: frag.params.length };
+    } else if (driver.provider === "mysql") {
+      const frag = compileWhere(whereAst, new MysqlDialect("value"));
+      compiled = { sql: frag.sql, paramsCount: frag.params.length };
+    } else if (driver.provider === "mongodb") {
+      compiled = { mongoFilter: compileMongoFilter(whereAst) };
+    }
+
+    const pendingCount = this.writeBatcher?.pendingCount ?? 0;
+    const queryCacheHitPossible = Boolean(
+      this.queryCacheEnabled &&
+      this.deps.cache &&
+      !this.inTransaction &&
+      pendingCount === 0 &&
+      !(this.writeBatcher?.isFlushingNow ?? false),
+    );
+
+    return {
+      provider: driver.provider,
+      namespace: this.namespace,
+      tableType: schema ? "schema" : "kv",
+      queryCacheEnabled: this.queryCacheEnabled,
+      queryCacheHitPossible,
+      pendingBatchCount: pendingCount,
+      willFlushBatch: pendingCount > 0 || (this.writeBatcher?.isFlushingNow ?? false),
+      hasCustomSort,
+      usedPhysicalColumns: Array.from(usedCols),
+      pushedDownSelect: findOpts.select,
+      willUseKeysetCursor,
+      whereAst,
+      compiled,
+    };
+  }
+
   private shouldSkipSoftDeleted(val: unknown, includeDeleted?: boolean): boolean {
     return Boolean(this.softDeleteEnabled && !includeDeleted && isSoftDeletedValue(val));
   }
 
   async find(query: FindQuery = {}): Promise<{ key: string; value: Value }[]> {
+    const start = performance.now();
     await this.flushPendingBatchIfAny();
-    const qKey = this.queryCacheEnabled && this.deps.cache
-      ? `${this.queryCachePrefix}find:${canonicalQueryString(query)}`
-      : undefined;
+    const selectPaths = parseSelectPaths(query.select);
+    const qKey = await this.queryCacheKey("find", query);
 
     if (qKey && this.deps.cache) {
       const cached = await this.deps.cache.get<{ key: string; value: Value }[]>(qKey);
       if (cached !== undefined) {
+        this.deps.metrics?.recordCache(true);
+        this.deps.metrics?.recordRead(performance.now() - start, cached.length > 0);
         return cached;
       }
+      this.deps.metrics?.recordCache(false);
     }
 
     const filterSoftDeleted = this.softDeleteEnabled && !query.includeDeleted;
@@ -1270,6 +1598,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         columns: query.columns,
         sort: query.sort,
         includeDeleted: query.includeDeleted,
+        select: query.select,
       })) {
         if (skipped < offset) {
           skipped++;
@@ -1321,11 +1650,18 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
       if (filterSoftDeleted) {
         result = result.filter((item) => !isSoftDeletedValue(item.value));
       }
+      if (selectPaths) {
+        result = result.map((item) => ({
+          key: item.key,
+          value: projectValue(item.value, selectPaths),
+        }));
+      }
     }
 
     if (qKey && this.deps.cache) {
       await this.deps.cache.set(qKey, result, this.queryCacheTtlMs);
     }
+    this.deps.metrics?.recordRead(performance.now() - start, result.length > 0);
     return result;
   }
 
@@ -1336,12 +1672,20 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     query: FindQuery = {},
   ): AsyncGenerator<{ key: string; value: Value }, void, unknown> {
     await this.flushPendingBatchIfAny();
+    const selectPaths = parseSelectPaths(query.select);
 
     const filterSoftDeleted = this.softDeleteEnabled && !query.includeDeleted;
     const needsPostPagination =
       filterSoftDeleted && (query.limit !== undefined || query.offset !== undefined);
     const effectiveQuery = needsPostPagination
-      ? { where: query.where, columns: query.columns, sort: query.sort, includeDeleted: query.includeDeleted }
+      ? {
+          where: query.where,
+          columns: query.columns,
+          sort: query.sort,
+          includeDeleted: query.includeDeleted,
+          select: query.select,
+          yieldEvery: query.yieldEvery,
+        }
       : query;
     const offset = needsPostPagination ? (query.offset ?? 0) : 0;
     const limit = needsPostPagination ? query.limit : undefined;
@@ -1362,11 +1706,11 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
             skipped++;
             continue;
           }
-          yield { key: String(row.key), value: val };
+          yield { key: String(row.key), value: projectValue(val, selectPaths) };
           yielded++;
           if (limit !== undefined && yielded >= limit) break;
         } else {
-          yield { key: String(row.key), value: val };
+          yield { key: String(row.key), value: projectValue(val, selectPaths) };
         }
       }
       return;
@@ -1386,13 +1730,13 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           skipped++;
           continue;
         }
-        yield { key: toUserKey(this.deps.scope, entry.key), value: val };
+        yield { key: toUserKey(this.deps.scope, entry.key), value: projectValue(val, selectPaths) };
         yielded++;
         if (limit !== undefined && yielded >= limit) break;
       } else {
         yield {
           key: toUserKey(this.deps.scope, entry.key),
-          value: val,
+          value: projectValue(val, selectPaths),
         };
       }
     }
@@ -1405,16 +1749,18 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
    * Count records matching a query filter with native database-level aggregation.
    */
   async count(query: FindQuery = {}): Promise<number> {
+    const start = performance.now();
     await this.flushPendingBatchIfAny();
-    const qKey = this.queryCacheEnabled && this.deps.cache
-      ? `${this.queryCachePrefix}count:${canonicalQueryString(query)}`
-      : undefined;
+    const qKey = await this.queryCacheKey("count", query);
 
     if (qKey && this.deps.cache) {
       const cached = await this.deps.cache.get<number>(qKey);
       if (cached !== undefined) {
+        this.deps.metrics?.recordCache(true);
+        this.deps.metrics?.recordRead(performance.now() - start, true);
         return cached;
       }
+      this.deps.metrics?.recordCache(false);
     }
 
     let total = 0;
@@ -1445,20 +1791,24 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     if (qKey && this.deps.cache) {
       await this.deps.cache.set(qKey, total, this.queryCacheTtlMs);
     }
+    this.deps.metrics?.recordRead(performance.now() - start, true);
     return total;
   }
 
   async findRecords(query: FindQuery = {}): Promise<PhysicalRecord<Columns, Value>[]> {
+    const start = performance.now();
     await this.flushPendingBatchIfAny();
-    const qKey = this.queryCacheEnabled && this.deps.cache
-      ? `${this.queryCachePrefix}records:${canonicalQueryString(query)}`
-      : undefined;
+    const selectPaths = parseSelectPaths(query.select);
+    const qKey = await this.queryCacheKey("records", query);
 
     if (qKey && this.deps.cache) {
       const cached = await this.deps.cache.get<PhysicalRecord<Columns, Value>[]>(qKey);
       if (cached !== undefined) {
+        this.deps.metrics?.recordCache(true);
+        this.deps.metrics?.recordRead(performance.now() - start, cached.length > 0);
         return cached;
       }
+      this.deps.metrics?.recordCache(false);
     }
 
     const filterSoftDeleted = this.softDeleteEnabled && !query.includeDeleted;
@@ -1476,6 +1826,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         columns: query.columns,
         sort: query.sort,
         includeDeleted: query.includeDeleted,
+        select: query.select,
       })) {
         if (skipped < offset) {
           skipped++;
@@ -1504,16 +1855,22 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
           keys: row.columns as Partial<Columns>,
           value: deserialize<Value>(row.value),
         }));
-      }
-
-      if (filterSoftDeleted) {
-        records = records.filter((rec) => !isSoftDeletedValue(rec.value));
+        if (filterSoftDeleted) {
+          records = records.filter((rec) => !isSoftDeletedValue(rec.value));
+        }
+        if (selectPaths) {
+          records = records.map((rec) => ({
+            ...rec,
+            value: projectValue(rec.value, selectPaths),
+          }));
+        }
       }
     }
 
     if (qKey && this.deps.cache) {
       await this.deps.cache.set(qKey, records, this.queryCacheTtlMs);
     }
+    this.deps.metrics?.recordRead(performance.now() - start, records.length > 0);
     return records;
   }
 
@@ -1524,12 +1881,20 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
     query: FindQuery = {},
   ): AsyncGenerator<PhysicalRecord<Columns, Value>, void, unknown> {
     await this.flushPendingBatchIfAny();
+    const selectPaths = parseSelectPaths(query.select);
 
     const filterSoftDeleted = this.softDeleteEnabled && !query.includeDeleted;
     const needsPostPagination =
       filterSoftDeleted && (query.limit !== undefined || query.offset !== undefined);
     const effectiveQuery = needsPostPagination
-      ? { where: query.where, columns: query.columns, sort: query.sort, includeDeleted: query.includeDeleted }
+      ? {
+          where: query.where,
+          columns: query.columns,
+          sort: query.sort,
+          includeDeleted: query.includeDeleted,
+          select: query.select,
+          yieldEvery: query.yieldEvery,
+        }
       : query;
     const offset = needsPostPagination ? (query.offset ?? 0) : 0;
     const limit = needsPostPagination ? query.limit : undefined;
@@ -1566,7 +1931,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
         key: row.key as any,
         columns: row.columns as Partial<Columns>,
         keys: row.columns as Partial<Columns>,
-        value: val,
+        value: projectValue(val, selectPaths),
       };
       if (needsPostPagination) {
         yielded++;
@@ -1576,6 +1941,7 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   }
 
   async getRecord(key: string | number): Promise<PhysicalRecord<Columns, Value> | undefined> {
+    assertPrimitiveKey(key);
     if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
       await this.writeBatcher.flush();
     }
@@ -1787,10 +2153,28 @@ export class Table<Value = JsonValue, Columns extends Record<string, unknown> = 
   }
 
   /**
+   * Stream an arbitrarily large payload into chunked storage without buffering the entire payload in RAM.
+   */
+  async putBlobStream(
+    key: string,
+    stream: AsyncIterable<Buffer | Uint8Array | string>,
+    options?: BlobOptions,
+  ): Promise<BlobMeta> {
+    return BlobStorage.putBlobStream(this, key, stream, options);
+  }
+
+  /**
    * Retrieve and reassemble all chunks of a large blob into a contiguous Buffer.
    */
   async getBlob(key: string): Promise<Buffer | undefined> {
     return BlobStorage.getBlob(this, key);
+  }
+
+  /**
+   * Stream chunks of a stored blob sequentially without buffering the entire blob in RAM.
+   */
+  getBlobStream(key: string): AsyncGenerator<Buffer, void, unknown> {
+    return BlobStorage.getBlobStream(this, key);
   }
 
   /**
@@ -1851,10 +2235,39 @@ function safeClone<T>(val: T): T {
       // Fallback for non-cloneable objects
     }
   }
-  return deserialize<T>(serialize(val as JsonValue));
+  return deserialize<T>(serializeFast(val as JsonValue));
 }
 
 function canonicalQueryString(query: FindQuery): string {
   return stableStringify(query);
+}
+
+function assertPrimitiveKey(key: unknown): void {
+  if (typeof key !== "string" && (typeof key !== "number" || !Number.isFinite(key))) {
+    throw new KvdbQueryError(`Invalid key type: expected string or finite number, got ${typeof key}`);
+  }
+}
+
+function collectColumnNames(node: QueryNode, out: Set<string>): void {
+  switch (node.kind) {
+    case "cmp":
+    case "exists":
+      if (node.path.sourceKind === "column") out.add(node.path.source);
+      return;
+    case "elemMatch":
+      if (node.path.sourceKind === "column") out.add(node.path.source);
+      collectColumnNames(node.child, out);
+      return;
+    case "not":
+      collectColumnNames(node.child, out);
+      return;
+    case "and":
+    case "or":
+    case "nor":
+      for (const child of node.children) collectColumnNames(child, out);
+      return;
+    case "true":
+      return;
+  }
 }
 

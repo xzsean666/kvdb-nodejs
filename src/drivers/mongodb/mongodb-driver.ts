@@ -9,7 +9,8 @@
 // backends (rather than a native TTL index, which would only purge lazily).
 // mongodb is an optional peer dependency, imported lazily in connect().
 
-import type { MongoClient, Db, Collection } from "mongodb";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { MongoClient, Db, Collection, ClientSession } from "mongodb";
 import type {
   Driver,
   DriverFactory,
@@ -23,8 +24,9 @@ import type { KVEntry, RawEntry } from "../../cache/types.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileMongoFilter, compileMongoSort } from "./compiler.js";
 import { parsePath } from "../../query/parser.js";
+import { buildMongoDocProjection } from "../../query/projection.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
-import { deserialize } from "../../core/serializer.js";
+import { deserialize, serializeFast } from "../../core/serializer.js";
 import { KvdbConfigError, KvdbConnectionError, KvdbQueryError } from "../../core/errors.js";
 import type {
   TableSchema,
@@ -121,12 +123,32 @@ export class MongoDriverFactory implements DriverFactory {
 export class MongoDriver implements Driver {
   readonly provider = PROVIDER;
   readonly capabilities = CAPABILITIES;
+  private readonly txContext = new AsyncLocalStorage<ClientSession>();
 
   constructor(
     private readonly client: MongoClient,
     private readonly db: Db,
     private readonly collection: Collection<KvDocument>,
   ) {}
+
+  private sessionOpts(): { session: ClientSession } | undefined {
+    const session = this.txContext.getStore();
+    return session ? { session } : undefined;
+  }
+
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.txContext.getStore()) {
+      return fn();
+    }
+    const session = this.client.startSession();
+    try {
+      return await session.withTransaction(async () => {
+        return this.txContext.run(session, fn);
+      });
+    } finally {
+      await session.endSession();
+    }
+  }
 
   /** Filter fragment that excludes expired documents. */
   private liveFilter(now: number): Record<string, unknown> {
@@ -135,7 +157,10 @@ export class MongoDriver implements Driver {
 
   async get(key: string): Promise<RawEntry | undefined> {
     assertPrimitiveKey(key);
-    const doc = await this.collection.findOne({ _id: key });
+    const sOpts = this.sessionOpts();
+    const doc = sOpts
+      ? await this.collection.findOne({ _id: key }, sOpts)
+      : await this.collection.findOne({ _id: key });
     if (doc === null) return undefined;
     const expiresAt = doc.expiresAt ?? undefined;
     if (expiresAt !== undefined && expiresAt <= Date.now()) {
@@ -147,6 +172,7 @@ export class MongoDriver implements Driver {
 
   async set(key: string, value: string, ttlMs?: number): Promise<void> {
     assertPrimitiveKey(key);
+    const sOpts = this.sessionOpts();
     await this.collection.updateOne(
       { _id: key },
       {
@@ -156,20 +182,28 @@ export class MongoDriver implements Driver {
           expiresAt: expiresAtFromTtl(ttlMs, Date.now()) ?? null,
         },
       },
-      { upsert: true },
+      sOpts ? { upsert: true, ...sOpts } : { upsert: true },
     );
   }
 
   async delete(key: string): Promise<boolean> {
     assertPrimitiveKey(key);
-    return (await this.collection.deleteOne({ _id: key })).deletedCount > 0;
+    const sOpts = this.sessionOpts();
+    return (
+      sOpts
+        ? await this.collection.deleteOne({ _id: key }, sOpts)
+        : await this.collection.deleteOne({ _id: key })
+    ).deletedCount > 0;
   }
 
   async update(key: string, mutate: UpdateMutator): Promise<void> {
     assertPrimitiveKey(key);
+    const sOpts = this.sessionOpts();
     for (let attempt = 0; attempt < MAX_UPDATE_ATTEMPTS; attempt++) {
       const now = Date.now();
-      const doc = await this.collection.findOne({ _id: key });
+      const doc = sOpts
+        ? await this.collection.findOne({ _id: key }, sOpts)
+        : await this.collection.findOne({ _id: key });
       let current: RawEntry | undefined;
       if (doc !== null) {
         const expiresAt = doc.expiresAt ?? undefined;
@@ -186,7 +220,8 @@ export class MongoDriver implements Driver {
       if (doc === null) {
         if (typeof (this.collection as any).insertOne === "function") {
           try {
-            await this.collection.insertOne({ _id: key, ...set } as KvDocument);
+            if (sOpts) await this.collection.insertOne({ _id: key, ...set } as KvDocument, sOpts);
+            else await this.collection.insertOne({ _id: key, ...set } as KvDocument);
             return;
           } catch (err: any) {
             if (err?.code === 11000) {
@@ -195,13 +230,23 @@ export class MongoDriver implements Driver {
             throw err;
           }
         }
-        await this.collection.updateOne({ _id: key }, { $set: set }, { upsert: true });
+        await this.collection.updateOne(
+          { _id: key },
+          { $set: set },
+          sOpts ? { upsert: true, ...sOpts } : { upsert: true },
+        );
         return;
       }
-      const result = await this.collection.updateOne(
-        { _id: key, value: doc.value, expiresAt: doc.expiresAt ?? null },
-        { $set: set },
-      );
+      const result = sOpts
+        ? await this.collection.updateOne(
+            { _id: key, value: doc.value, expiresAt: doc.expiresAt ?? null },
+            { $set: set },
+            sOpts,
+          )
+        : await this.collection.updateOne(
+            { _id: key, value: doc.value, expiresAt: doc.expiresAt ?? null },
+            { $set: set },
+          );
       if (result.matchedCount === 1) return;
       // Lost the race: the row changed under us. Loop and merge against the new value.
     }
@@ -215,13 +260,21 @@ export class MongoDriver implements Driver {
   }
 
   async clear(): Promise<void> {
-    await this.collection.deleteMany({});
+    const sOpts = this.sessionOpts();
+    if (sOpts) await this.collection.deleteMany({}, sOpts);
+    else await this.collection.deleteMany({});
   }
 
   async getMany(keys: string[]): Promise<(RawEntry | undefined)[]> {
     if (keys.length === 0) return [];
+    for (const k of keys) assertPrimitiveKey(k);
     const now = Date.now();
-    const docs = await this.collection.find({ _id: { $in: keys } }).toArray();
+    const sOpts = this.sessionOpts();
+    const docs = await (
+      sOpts
+        ? this.collection.find({ _id: { $in: keys } }, sOpts)
+        : this.collection.find({ _id: { $in: keys } })
+    ).toArray();
     const byKey = new Map<string, RawEntry>();
     for (const doc of docs) {
       const expiresAt = doc.expiresAt ?? undefined;
@@ -234,47 +287,58 @@ export class MongoDriver implements Driver {
   async setMany(entries: KVEntry[]): Promise<void> {
     if (entries.length === 0) return;
     const now = Date.now();
-    await this.collection.bulkWrite(
-      entries.map((entry) => ({
-        updateOne: {
-          filter: { _id: entry.key },
-          update: {
-            $set: {
-              value: entry.value,
-              doc: deserialize(entry.value),
-              expiresAt: expiresAtFromTtl(entry.ttlMs, now) ?? null,
-            },
+    const sOpts = this.sessionOpts();
+    const ops = entries.map((entry) => ({
+      updateOne: {
+        filter: { _id: entry.key },
+        update: {
+          $set: {
+            value: entry.value,
+            doc: deserialize(entry.value),
+            expiresAt: expiresAtFromTtl(entry.ttlMs, now) ?? null,
           },
-          upsert: true,
         },
-      })),
-    );
+        upsert: true,
+      },
+    }));
+    if (sOpts) await this.collection.bulkWrite(ops, sOpts);
+    else await this.collection.bulkWrite(ops);
   }
 
   async deleteMany(keys: string[]): Promise<number> {
     if (keys.length === 0) return 0;
-    return (await this.collection.deleteMany({ _id: { $in: keys } })).deletedCount;
+    for (const k of keys) assertPrimitiveKey(k);
+    const sOpts = this.sessionOpts();
+    return (
+      sOpts
+        ? await this.collection.deleteMany({ _id: { $in: keys } }, sOpts)
+        : await this.collection.deleteMany({ _id: { $in: keys } })
+    ).deletedCount;
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
     const now = Date.now();
     const filter: Record<string, unknown> = { ...this.liveFilter(now) };
     if (prefix !== undefined) filter._id = { $regex: `^${escapeRegex(prefix)}` };
-    for await (const doc of this.collection.find(filter)) {
+    const sOpts = this.sessionOpts();
+    const cursor = sOpts ? this.collection.find(filter, sOpts) : this.collection.find(filter);
+    for await (const doc of cursor) {
       yield [doc._id, { value: doc.value, expiresAt: doc.expiresAt ?? undefined }];
     }
   }
 
   async getByPrefix(prefix: string): Promise<KVEntry[]> {
-    const docs = await this.collection
-      .find({ _id: { $regex: `^${escapeRegex(prefix)}` }, ...this.liveFilter(Date.now()) })
-      .toArray();
+    const sOpts = this.sessionOpts();
+    const filter = { _id: { $regex: `^${escapeRegex(prefix)}` }, ...this.liveFilter(Date.now()) };
+    const docs = await (sOpts ? this.collection.find(filter, sOpts) : this.collection.find(filter)).toArray();
     return docs.map((doc) => ({ key: doc._id, value: doc.value }));
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
+    const sOpts = this.sessionOpts();
+    const filter = { _id: { $regex: `^${escapeRegex(prefix)}` } };
     return (
-      await this.collection.deleteMany({ _id: { $regex: `^${escapeRegex(prefix)}` } })
+      await (sOpts ? this.collection.deleteMany(filter, sOpts) : this.collection.deleteMany(filter))
     ).deletedCount;
   }
 
@@ -285,12 +349,23 @@ export class MongoDriver implements Driver {
     ];
     if (keyPrefix) conditions.push({ _id: { $regex: `^${escapeRegex(keyPrefix)}` } });
     const filter = { $and: conditions };
-    let cursor = this.collection.find(filter, { projection: { value: 1 } });
+    const sOpts = this.sessionOpts();
+    const docProjection = buildMongoDocProjection(options.select);
+    const baseProj = docProjection ?? { value: 1 };
+    let cursor = this.collection.find(
+      filter,
+      sOpts ? { projection: baseProj, ...sOpts } : { projection: baseProj },
+    );
     if (options.sort && options.sort.length > 0) cursor = cursor.sort(compileMongoSort(options.sort));
     if (options.offset !== undefined) cursor = cursor.skip(options.offset);
     if (options.limit !== undefined) cursor = cursor.limit(options.limit);
     const docs = await cursor.toArray();
-    return docs.map((doc) => ({ key: doc._id, value: doc.value }));
+    return docs.map((doc) => ({
+      key: doc._id,
+      value: docProjection
+        ? ((doc as any).doc !== undefined ? serializeFast((doc as any).doc) : (doc.value ?? "{}"))
+        : doc.value,
+    }));
   }
 
   async *findCursor(
@@ -304,13 +379,24 @@ export class MongoDriver implements Driver {
     ];
     if (keyPrefix) conditions.push({ _id: { $regex: `^${escapeRegex(keyPrefix)}` } });
     const filter = { $and: conditions };
-    let cursor = this.collection.find(filter, { projection: { value: 1 } });
+    const sOpts = this.sessionOpts();
+    const docProjection = buildMongoDocProjection(options.select);
+    const baseProj = docProjection ?? { value: 1 };
+    let cursor = this.collection.find(
+      filter,
+      sOpts ? { projection: baseProj, ...sOpts } : { projection: baseProj },
+    );
     if (options.sort && options.sort.length > 0) cursor = cursor.sort(compileMongoSort(options.sort));
     if (options.offset !== undefined) cursor = cursor.skip(options.offset);
     if (options.limit !== undefined) cursor = cursor.limit(options.limit);
     try {
       for await (const doc of cursor) {
-        yield { key: doc._id, value: doc.value };
+        yield {
+          key: doc._id,
+          value: docProjection
+            ? ((doc as any).doc !== undefined ? serializeFast((doc as any).doc) : (doc.value ?? "{}"))
+            : doc.value,
+        };
       }
     } finally {
       await cursor.close().catch(() => {});
@@ -323,7 +409,10 @@ export class MongoDriver implements Driver {
       compileMongoFilter(where),
     ];
     if (keyPrefix) conditions.push({ _id: { $regex: `^${escapeRegex(keyPrefix)}` } });
-    return this.collection.countDocuments({ $and: conditions });
+    const sOpts = this.sessionOpts();
+    return sOpts
+      ? this.collection.countDocuments({ $and: conditions }, sOpts)
+      : this.collection.countDocuments({ $and: conditions });
   }
 
   async ensureIndex(jsonPath: string): Promise<void> {
@@ -421,7 +510,7 @@ export class MongoDriver implements Driver {
       await collection.createIndex({ expiresAt: 1 }, { name: `${collName}_expiresAt_idx` });
     }
 
-    return new MongoSchemaTable(collection, registry, collName, name, resolved);
+    return new MongoSchemaTable(collection, registry, collName, name, resolved, this.txContext);
   }
 
   async dropSchemaTable(name: string): Promise<void> {
@@ -449,8 +538,14 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
     private readonly physicalName: string,
     private readonly logicalName: string,
     schema: TableSchema<Columns>,
+    private readonly txContext?: AsyncLocalStorage<ClientSession>,
   ) {
     this.schema = schema;
+  }
+
+  private sessionOpts(): { session: ClientSession } | undefined {
+    const session = this.txContext?.getStore();
+    return session ? { session } : undefined;
   }
 
   private get pkName(): string {
@@ -484,6 +579,7 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
       }
     }
 
+    const sOpts = this.sessionOpts();
     await this.collection.updateOne(
       { _id: key as any },
       {
@@ -491,7 +587,7 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
         $setOnInsert: { createdAt: now },
         $inc: { _v: 1 },
       } as any,
-      { upsert: true },
+      sOpts ? { upsert: true, ...sOpts } : { upsert: true },
     );
   }
 
@@ -533,13 +629,18 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
         },
       };
     });
-    await this.collection.bulkWrite(operations as any);
+    const sOpts = this.sessionOpts();
+    if (sOpts) await this.collection.bulkWrite(operations as any, sOpts);
+    else await this.collection.bulkWrite(operations as any);
   }
 
 
   async getRecord(key: string | number): Promise<{ key: string | number; value: string; columns: Record<string, unknown>; expiresAt?: number } | undefined> {
     assertPrimitiveKey(key);
-    const doc = await this.collection.findOne({ _id: key as any });
+    const sOpts = this.sessionOpts();
+    const doc = sOpts
+      ? await this.collection.findOne({ _id: key as any }, sOpts)
+      : await this.collection.findOne({ _id: key as any });
     if (!doc) return undefined;
     const expiresAt = (doc.expiresAt as number | null) ?? undefined;
     if (expiresAt !== undefined && expiresAt <= Date.now()) {
@@ -581,16 +682,22 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
       Object.keys(keyValue as object).some((k) => k.startsWith("$"));
     const queryVal = isOperator ? { $eq: keyValue } : keyValue;
 
-    let doc = await this.collection.findOne({ [keyName]: queryVal } as any);
+    const sOpts = this.sessionOpts();
+    let doc = sOpts
+      ? await this.collection.findOne({ [keyName]: queryVal } as any, sOpts)
+      : await this.collection.findOne({ [keyName]: queryVal } as any);
     if (!doc) return undefined;
     const expiresAt = (doc.expiresAt as number | null) ?? undefined;
     if (expiresAt !== undefined && expiresAt <= Date.now()) {
       await this.delete(doc._id as unknown as string | number);
       // Retry excluding expired docs in case the secondary key is non-unique
-      doc = await this.collection.findOne({
+      const retryFilter = {
         [keyName]: queryVal,
         $or: [{ expiresAt: null }, { expiresAt: { $gt: Date.now() } }],
-      } as any);
+      } as any;
+      doc = sOpts
+        ? await this.collection.findOne(retryFilter, sOpts)
+        : await this.collection.findOne(retryFilter);
       if (!doc) return undefined;
     }
     return {
@@ -616,9 +723,12 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
   ): Promise<void> {
     assertPrimitiveKey(key);
     const pk = this.pkName;
+    const sOpts = this.sessionOpts();
     for (let attempt = 0; attempt < MAX_UPDATE_ATTEMPTS; attempt++) {
       const now = Date.now();
-      const doc = await this.collection.findOne({ _id: key as any });
+      const doc = sOpts
+        ? await this.collection.findOne({ _id: key as any }, sOpts)
+        : await this.collection.findOne({ _id: key as any });
       let current:
         | {
             key: string | number;
@@ -663,7 +773,12 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
       if (doc === null) {
         if (typeof (this.collection as any).insertOne === "function") {
           try {
-            await this.collection.insertOne({ ...docToSet, createdAt: now, _v: 1 } as any);
+            const payload = { ...docToSet, createdAt: now, _v: 1 } as any;
+            if (sOpts) {
+              await this.collection.insertOne(payload, sOpts);
+            } else {
+              await this.collection.insertOne(payload);
+            }
             return;
           } catch (err: any) {
             if (err?.code === 11000) {
@@ -679,7 +794,7 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
             $setOnInsert: { createdAt: now },
             $inc: { _v: 1 },
           } as any,
-          { upsert: true },
+          sOpts ? { upsert: true, ...sOpts } : { upsert: true },
         );
         return;
       }
@@ -694,13 +809,13 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
       if (current === undefined) {
         docToSet.createdAt = now;
       }
-      const result = await this.collection.updateOne(
-        filter as any,
-        {
-          $set: docToSet,
-          $inc: { _v: 1 },
-        } as any,
-      );
+      const updateDoc = {
+        $set: docToSet,
+        $inc: { _v: 1 },
+      } as any;
+      const result = sOpts
+        ? await this.collection.updateOne(filter as any, updateDoc, sOpts)
+        : await this.collection.updateOne(filter as any, updateDoc);
       if (result.matchedCount === 1) return;
     }
     throw new KvdbConnectionError(
@@ -709,18 +824,30 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
   }
 
   async delete(key: string | number): Promise<boolean> {
-    return (await this.collection.deleteOne({ _id: key as any })).deletedCount > 0;
+    assertPrimitiveKey(key);
+    const sOpts = this.sessionOpts();
+    return (
+      sOpts
+        ? await this.collection.deleteOne({ _id: key }, sOpts)
+        : await this.collection.deleteOne({ _id: key })
+    ).deletedCount > 0;
   }
 
   async deleteRecords(keys: (string | number)[]): Promise<number> {
     if (keys.length === 0) return 0;
-    const result = await this.collection.deleteMany({ _id: { $in: keys as any } });
+    for (const k of keys) assertPrimitiveKey(k);
+    const sOpts = this.sessionOpts();
+    const result = sOpts
+      ? await this.collection.deleteMany({ _id: { $in: keys } }, sOpts)
+      : await this.collection.deleteMany({ _id: { $in: keys } });
     return result.deletedCount;
   }
 
 
   async clear(): Promise<void> {
-    await this.collection.deleteMany({});
+    const sOpts = this.sessionOpts();
+    if (sOpts) await this.collection.deleteMany({}, sOpts);
+    else await this.collection.deleteMany({});
   }
 
   async find(where: QueryNode, options: FindOptions = {}): Promise<Array<{ key: string | number; value: string; columns: Record<string, unknown> }>> {
@@ -730,14 +857,21 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
       compileMongoFilter(where),
     ];
     const filter = { $and: conditions };
-    let cursor = this.collection.find(filter);
+    const sOpts = this.sessionOpts();
+    const docProjection = buildMongoDocProjection(options.select, Object.keys(this.secondaryKeys));
+    const findOpts = docProjection
+      ? (sOpts ? { projection: docProjection, ...sOpts } : { projection: docProjection })
+      : sOpts;
+    let cursor = findOpts ? this.collection.find(filter, findOpts) : this.collection.find(filter);
     if (options.sort && options.sort.length > 0) cursor = cursor.sort(compileMongoSort(options.sort));
     if (options.offset !== undefined) cursor = cursor.skip(options.offset);
     if (options.limit !== undefined) cursor = cursor.limit(options.limit);
     const docs = await cursor.toArray();
     return docs.map((doc) => ({
       key: this.parsePk(doc._id),
-      value: doc.value as string,
+      value: docProjection
+        ? ((doc as any).doc !== undefined ? serializeFast((doc as any).doc) : ((doc.value as string) ?? "{}"))
+        : (doc.value as string),
       columns: this.extractColumns(doc),
     }));
   }
@@ -752,7 +886,12 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
       compileMongoFilter(where),
     ];
     const filter = { $and: conditions };
-    let cursor = this.collection.find(filter);
+    const sOpts = this.sessionOpts();
+    const docProjection = buildMongoDocProjection(options.select, Object.keys(this.secondaryKeys));
+    const findOpts = docProjection
+      ? (sOpts ? { projection: docProjection, ...sOpts } : { projection: docProjection })
+      : sOpts;
+    let cursor = findOpts ? this.collection.find(filter, findOpts) : this.collection.find(filter);
     if (options.sort && options.sort.length > 0) cursor = cursor.sort(compileMongoSort(options.sort));
     if (options.offset !== undefined) cursor = cursor.skip(options.offset);
     if (options.limit !== undefined) cursor = cursor.limit(options.limit);
@@ -760,7 +899,9 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
       for await (const doc of cursor) {
         yield {
           key: this.parsePk(doc._id),
-          value: doc.value as string,
+          value: docProjection
+            ? ((doc as any).doc !== undefined ? serializeFast((doc as any).doc) : ((doc.value as string) ?? "{}"))
+            : (doc.value as string),
           columns: this.extractColumns(doc),
         };
       }
@@ -775,7 +916,10 @@ class MongoSchemaTable<Columns extends Record<string, unknown>> implements Schem
       { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] },
       compileMongoFilter(where),
     ];
-    return this.collection.countDocuments({ $and: conditions });
+    const sOpts = this.sessionOpts();
+    return sOpts
+      ? this.collection.countDocuments({ $and: conditions }, sOpts)
+      : this.collection.countDocuments({ $and: conditions });
   }
 
   async addKey(name: string, definition: KeyDefinition): Promise<void> {
@@ -855,7 +999,7 @@ function escapeRegex(value: string): string {
 }
 
 function assertPrimitiveKey(key: unknown): void {
-  if (typeof key !== "string" && typeof key !== "number") {
-    throw new KvdbQueryError(`Invalid key type: expected string or number, got ${typeof key}`);
+  if (typeof key !== "string" && (typeof key !== "number" || !Number.isFinite(key))) {
+    throw new KvdbQueryError(`Invalid key type: expected string or finite number, got ${typeof key}`);
   }
 }

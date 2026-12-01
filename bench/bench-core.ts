@@ -137,7 +137,7 @@ async function runBenchmark(): Promise<void> {
   console.log("▶ 3. Write Batcher & Auto-Coalescing (High-Concurrency Pipeline)");
   const batchDb = new KVDB({ driver: "sqlite", url: ":memory:" });
   const batchTable = batchDb.table<{ counter: number }>("batch_test", {
-    batch: { maxBatchSize: 1000, maxWaitMs: 10, coalesce: true },
+    autoBatch: { maxBatchSize: 1000, maxWaitMs: 10, coalesce: true },
   });
 
   const concurrentWrites = 10000;

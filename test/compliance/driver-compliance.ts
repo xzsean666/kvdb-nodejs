@@ -251,5 +251,63 @@ export function describeDriverCompliance(label: string, makeDriver: MakeDriver):
         expect(driver.raw()).toBeDefined();
       });
     });
+
+    describe("Milestone 5/6 extended query operators, projection & sorted cursor", () => {
+      it("evaluates $startsWith, $contains, $like, $size, and $all consistently", async () => {
+        await driver.set("m1", JSON.stringify({ name: "alpha_prod", tags: ["node", "ts", "sql"], code: "A-100" }));
+        await driver.set("m2", JSON.stringify({ name: "beta_dev", tags: ["node", "go"], code: "B-200" }));
+        await driver.set("m3", JSON.stringify({ name: "gamma_stage", tags: ["py"], code: "A_300" }));
+
+        const starts = await driver.find(parseWhere({ name: { $startsWith: "alpha_" } }));
+        expect(starts.map((e) => e.key)).toEqual(["m1"]);
+
+        const contains = await driver.find(parseWhere({ name: { $contains: "_dev" } }));
+        expect(contains.map((e) => e.key)).toEqual(["m2"]);
+
+        const size2 = await driver.find(parseWhere({ tags: { $size: 2 } }));
+        expect(size2.map((e) => e.key)).toEqual(["m2"]);
+
+        const allNodeTs = await driver.find(parseWhere({ tags: { $all: ["ts", "node"] } }));
+        expect(allNodeTs.map((e) => e.key)).toEqual(["m1"]);
+
+        const likeA = await driver.find(parseWhere({ code: { $like: "A-%" } }));
+        expect(likeA.map((e) => e.key)).toEqual(["m1"]);
+      });
+
+      it("supports select pushdown and sorted keyset findCursor cleanly", async () => {
+        await driver.set("s1", JSON.stringify({ score: 10, keep: "a", drop: "big".repeat(20) }));
+        await driver.set("s2", JSON.stringify({ score: 30, keep: "b", drop: "big".repeat(20) }));
+        await driver.set("s3", JSON.stringify({ score: 20, keep: "c", drop: "big".repeat(20) }));
+        await driver.set("s4", JSON.stringify({ keep: "d" })); // score null/absent
+
+        const projected = await driver.find(
+          parseWhere({ keep: { $exists: true } }),
+          parseFindOptions({
+            select: ["keep"],
+            sort: [{ path: "keep", direction: "asc" }],
+          }),
+        );
+        expect(projected.map((e) => JSON.parse(e.value))).toEqual([
+          { keep: "a" },
+          { keep: "b" },
+          { keep: "c" },
+          { keep: "d" },
+        ]);
+
+        if (driver.findCursor) {
+          const streamed: string[] = [];
+          for await (const e of driver.findCursor(
+            parseWhere({}),
+            parseFindOptions({
+              sort: [{ path: "score", direction: "desc" }],
+            }),
+          )) {
+            streamed.push(e.key);
+          }
+          expect(streamed).toHaveLength(4);
+          expect(new Set(streamed)).toEqual(new Set(["s1", "s2", "s3", "s4"]));
+        }
+      });
+    });
   });
 }

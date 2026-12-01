@@ -29,40 +29,62 @@ export class LockManager {
     const retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
     const autoHeartbeat = options.autoHeartbeat ?? true;
 
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw new KvdbLockError("Lock ttlMs must be a positive finite number");
+    }
+    if (!Number.isFinite(waitTimeoutMs) || waitTimeoutMs < 0) {
+      throw new KvdbLockError("Lock waitTimeoutMs must be a non-negative finite number");
+    }
+    if (!Number.isFinite(retryIntervalMs) || retryIntervalMs <= 0) {
+      throw new KvdbLockError("Lock retryIntervalMs must be a positive finite number");
+    }
+
     const token = randomUUID();
     const startTime = Date.now();
     let contended = false;
+    const driver = await this.lockTable.getDriver();
+    const useNativeRedis = Boolean(
+      driver.nativeAcquireLock && driver.nativeExtendLock && driver.nativeReleaseLock,
+    );
+    const physKey = useNativeRedis ? this.lockTable.resolvePhysicalKey(key) : "";
 
     while (true) {
       const now = Date.now();
       let acquired = false;
       let expiresAt = now + ttlMs;
 
-      try {
-        await this.lockTable.update(
-          key,
-          (curr) => {
-            const currentTime = Date.now();
-            if (curr && typeof curr.expiresAt === "number" && curr.expiresAt > currentTime) {
-              // Held by an active process
-              throw new Error("__KVDB_LOCKED__");
+      if (useNativeRedis) {
+        acquired = await driver.nativeAcquireLock!(physKey, token, ttlMs);
+        if (acquired) {
+          expiresAt = Date.now() + ttlMs;
+        }
+      } else {
+        try {
+          await this.lockTable.update(
+            key,
+            (curr) => {
+              const currentTime = Date.now();
+              if (curr && typeof curr.expiresAt === "number" && curr.expiresAt > currentTime) {
+                // Held by an active process
+                throw new Error("__KVDB_LOCKED__");
+              }
+              expiresAt = currentTime + ttlMs;
+              return {
+                token,
+                acquiredAt: currentTime,
+                expiresAt,
+              };
+            },
+            { upsert: true, ttlMs },
+          );
+          acquired = true;
+        } catch (err: any) {
+          if (err?.message !== "__KVDB_LOCKED__") {
+            const isContention =
+              err instanceof KvdbConnectionError && err.message.includes("write contention");
+            if (!isContention) {
+              throw err;
             }
-            expiresAt = currentTime + ttlMs;
-            return {
-              token,
-              acquiredAt: currentTime,
-              expiresAt,
-            };
-          },
-          { upsert: true, ttlMs },
-        );
-        acquired = true;
-      } catch (err: any) {
-        if (err?.message !== "__KVDB_LOCKED__") {
-          const isContention =
-            err instanceof KvdbConnectionError && err.message.includes("write contention");
-          if (!isContention) {
-            throw err;
           }
         }
       }
@@ -76,6 +98,14 @@ export class LockManager {
           if (!active) return false;
           active = false;
           if (heartbeatTimer) clearInterval(heartbeatTimer);
+
+          if (useNativeRedis) {
+            try {
+              return await driver.nativeReleaseLock!(physKey, token);
+            } catch {
+              return false;
+            }
+          }
 
           try {
             await this.lockTable.update(
@@ -96,13 +126,38 @@ export class LockManager {
 
         const extend = async (additionalTtlMs: number = ttlMs): Promise<boolean> => {
           if (!active) return false;
+          if (!Number.isFinite(additionalTtlMs) || additionalTtlMs <= 0) {
+            return false;
+          }
+          if (useNativeRedis) {
+            try {
+              const ok = await driver.nativeExtendLock!(physKey, token, additionalTtlMs);
+              if (ok) {
+                expiresAt = Date.now() + additionalTtlMs;
+                return true;
+              }
+              active = false;
+              if (heartbeatTimer) clearInterval(heartbeatTimer);
+              return false;
+            } catch {
+              active = false;
+              if (heartbeatTimer) clearInterval(heartbeatTimer);
+              return false;
+            }
+          }
           try {
             let success = false;
             await this.lockTable.update(
               key,
               (curr) => {
-                if (curr && curr.token === token) {
-                  const newExp = Date.now() + additionalTtlMs;
+                const nowTime = Date.now();
+                if (
+                  curr &&
+                  curr.token === token &&
+                  typeof curr.expiresAt === "number" &&
+                  curr.expiresAt > nowTime
+                ) {
+                  const newExp = nowTime + additionalTtlMs;
                   expiresAt = newExp;
                   success = true;
                   return { ...curr, expiresAt: newExp };

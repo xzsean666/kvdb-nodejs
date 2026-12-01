@@ -30,6 +30,7 @@ const db = new KVDB({
 - 支持多实例并存(`db1` / `db2` 互不影响)。
 - 连接为**延迟建立**(首次操作或显式 `db.connect()` 时)。
 - `db.close()` 释放连接与资源。
+- `await db.transaction(async () => { ... })` 基于 `AsyncLocalStorage` 提供隐式透传的显式事务支持（SQLite 串行化 + `SAVEPOINT` 嵌套，PostgreSQL / MySQL / MongoDB 原生会话事务，Redis 显式抛出 `KvdbUnsupportedError`）；进入事务前自动排空活跃 `WriteBatcher`，提交后才延迟执行跨写缓存失效。
 
 ### 2.2 Table / Namespace
 ```ts
@@ -89,11 +90,14 @@ const adults = await users.find({
 });
 ```
 
-### 6.2 支持的操作符(v1)
+### 6.2 支持的操作符(v1+)
 - 比较:`$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin`
+- 字符串:`$startsWith` `$contains` `$like`（仅接受字符串操作数，SQL 使用 `ESCAPE '|'` 安全转义通配符，Mongo 使用转义静态正则避免 ReDoS）
 - 存在:`$exists`
 - 逻辑:`$and` `$or` `$nor` `$not`
-- 数组:`$elemMatch`(后续 `$all` `$size`)
+- 数组:`$elemMatch` `$all` `$size`（支持 SQLite/PG/MySQL/MongoDB/Redis 全引擎一致语义，校验整数与元素类型）
+- 投影与游标控制:`select: string[]`（支持点分路径，下推至 MongoDB `doc.*` 与 SQLite/PG/MySQL 原生 JSON 投影片段减少传输体积）、`yieldEvery?: number`（SQLite 流式游标事件循环让渡）
+- 查询诊断:`await table.explain(query)` 输出驱动、Query Cache 可命中性、待刷微批、物理列路由、Keyset 游标命中状态与编译目标 SQL/Filter
 
 ### 6.3 跨后端语义保证(必须在合规测试中验证)
 - **缺失 vs NULL**:`$exists:false` 与 `$ne` 在 SQLite/Postgres 用显式 `IS [NOT] NULL` 翻译,语义对齐 Mongo。
@@ -671,11 +675,17 @@ await watcher.unsubscribe();
 突破单文档大小限制（MongoDB 16MB、MySQL max_allowed_packet、Redis/SQLite 大单键），自动按 256KB 切片并维护元数据清单：
 
 ```ts
-// 写入大对象（Buffer、Uint8Array 或字符串）
+// 写入大对象（Buffer、Uint8Array 或字符串，分块默认 bypassCache: true 避免热点缓存被冲刷）
 const meta = await table.putBlob("report.pdf", pdfBuffer, {
   chunkSize: 256 * 1024,
   contentType: "application/pdf",
 });
+
+// 流式写入与读取大对象（Readable / AsyncIterable，O(1) 内存分块）
+const streamMeta = await table.putBlobStream("archive.bin", readableStream, {
+  chunkSize: 256 * 1024,
+});
+const blobStream = table.getBlobStream("archive.bin"); // Readable
 
 // 读取完整 Buffer
 const buffer = await table.getBlob("report.pdf");

@@ -39,15 +39,52 @@ export class RateLimiter {
     const curKey = `${key}:${curWindow}`;
     const prevKey = `${key}:${prevWindow}`;
 
+    const driver = await this.table.getDriver();
+    if (driver.nativeRateLimitConsume) {
+      const elapsed = now - curWindow;
+      const { allowed, current } = await driver.nativeRateLimitConsume(
+        this.table.resolvePhysicalKey(curKey),
+        this.table.resolvePhysicalKey(prevKey),
+        tokens,
+        windowMs,
+        this.options.limit,
+        elapsed,
+      );
+      return {
+        allowed,
+        limit: this.options.limit,
+        remaining: Math.max(0, this.options.limit - current),
+        resetMs: windowMs - elapsed,
+        current,
+      };
+    }
+
     // Read previous window counter
     const prevVal = (await this.table.get(prevKey)) ?? 0;
 
-    // Atomically increment current window counter with double-window TTL
-    const curVal = await this.table.increment(curKey, tokens, {
-      ttlMs: windowMs * 2,
-    });
-
-    return this.buildResult(now, curWindow, prevVal, curVal);
+    // Atomically check limit and increment current window counter only if allowed
+    let rejectedResult: RateLimitResult | undefined;
+    try {
+      const curVal = await this.table.update(
+        curKey,
+        (curr) => {
+          const next = (curr ?? 0) + tokens;
+          const candidate = this.buildResult(now, curWindow, prevVal, next);
+          if (!candidate.allowed) {
+            rejectedResult = candidate;
+            throw new Error("__KVDB_RATE_LIMITED__");
+          }
+          return next;
+        },
+        { upsert: true, ttlMs: windowMs * 2 },
+      );
+      return this.buildResult(now, curWindow, prevVal, curVal);
+    } catch (err: any) {
+      if (err?.message === "__KVDB_RATE_LIMITED__" && rejectedResult) {
+        return rejectedResult;
+      }
+      throw err;
+    }
   }
 
   /**

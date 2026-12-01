@@ -9,6 +9,7 @@
 import type { CompareOp, FieldPath, QueryNode, SortSpec } from "./ast.js";
 import type { JsonValue } from "../types/json.js";
 import { KvdbQueryError } from "../core/errors.js";
+import { escapeSqlLike } from "../drivers/shared/schema-helpers.js";
 
 export interface SqlFragment {
   sql: string;
@@ -33,6 +34,14 @@ export interface SqlDialect {
   placeholder(position: number): string;
   /** Coerce a JS value into the engine's bound-parameter form. */
   coerceParam(value: JsonValue): unknown;
+  /** Optional SQL boolean guard asserting that `path` evaluates to a JSON/column string. */
+  isString?(path: FieldPath): string;
+  /** Optional SQL predicate for `$size` on JSON array at `path`. */
+  arraySize?(path: FieldPath, sizeParamSql: string): string;
+  /** Optional SQL predicate for `$all` array containment on `path`. */
+  arrayAll?(path: FieldPath, values: JsonValue[], params: unknown[]): string;
+  /** Optional SQL expression returning projected JSON array `[isObj, rawIfNotObj, exists0, val0, ...]`. */
+  selectValueExpr?(paths: FieldPath[], valueCol?: string): string;
 }
 
 /** Compile a WHERE AST into an SQL fragment with positional params. */
@@ -130,7 +139,47 @@ function compileCompare(
     return `(${left} IS NULL OR ${left} <> ${bind(dialect, params, value)})`;
   }
 
-  const sqlOperator = { $eq: "=", $gt: ">", $gte: ">=", $lt: "<", $lte: "<=" }[op];
+  if (op === "$startsWith" || op === "$contains" || op === "$like") {
+    if (typeof value !== "string") {
+      throw new KvdbQueryError(`${op} expects a string at "${path.source}"`);
+    }
+    const textLeft = dialect.scalarAt(path, "");
+    const strGuard = dialect.isString ? `${dialect.isString(path)} AND ` : "";
+    if (op === "$like") {
+      return `(${strGuard}${textLeft} LIKE ${bind(dialect, params, value)})`;
+    }
+    const pattern =
+      op === "$startsWith"
+        ? `${escapeSqlLike(value, "|")}%`
+        : `%${escapeSqlLike(value, "|")}%`;
+    return `(${strGuard}${textLeft} LIKE ${bind(dialect, params, pattern)} ESCAPE '|')`;
+  }
+
+  if (op === "$size") {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new KvdbQueryError(`$size expects a non-negative safe integer at "${path.source}"`);
+    }
+    if (!dialect.arraySize) {
+      throw new KvdbQueryError(`$size is not supported by this SQL dialect`);
+    }
+    return dialect.arraySize(path, bind(dialect, params, value));
+  }
+
+  if (op === "$all") {
+    if (!Array.isArray(value)) {
+      throw new KvdbQueryError(`$all expects an array at "${path.source}"`);
+    }
+    if (value.length === 0) return "1=0";
+    if (!dialect.arrayAll) {
+      throw new KvdbQueryError(`$all is not supported by this SQL dialect`);
+    }
+    return dialect.arrayAll(path, value, params);
+  }
+
+  const sqlOperator = { $eq: "=", $gt: ">", $gte: ">=", $lt: "<", $lte: "<=" }[op as string];
+  if (!sqlOperator) {
+    throw new KvdbQueryError(`Unsupported comparison operator "${String(op)}"`);
+  }
   if (value === null && op === "$eq") {
     return `${left} IS NULL`;
   }

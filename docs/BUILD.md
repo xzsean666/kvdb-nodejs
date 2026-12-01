@@ -68,7 +68,9 @@ pnpm typecheck              # 严苛 TypeScript 类型检查
 pnpm test                   # 运行全量单元测试与 SQLite 合规测试
 pnpm test:compliance        # 跨后端驱动合规测试
 pnpm test:e2e               # 真实文件与磁盘 E2E 测试
-pnpm examples               # 运行全量 22 个官方实战示例
+pnpm examples               # 运行全量实战示例
+pnpm bench                  # 核心 SQLite 与序列化性能基准测试
+pnpm bench:drivers          # 多驱动对比基准（自动检测 KVDB_TEST_*_URL 环境变量）
 pnpm lint                   # ESLint 代码检查
 pnpm format                 # Prettier 代码格式化
 ```
@@ -80,15 +82,20 @@ pnpm format                 # Prettier 代码格式化
 KVDB 合规套件严格针对真实数据库运行（不使用 Mock）：
 
 ```bash
-# SQLite 合规测试（零外部依赖，使用内存或临时文件）
+# 1. SQLite 合规测试（零外部依赖，使用内存或临时文件）
 pnpm test:compliance
 
-# PostgreSQL 真实环境验证（建议使用 Docker）:
-docker run --rm -d --name kvdb-pg -e POSTGRES_PASSWORD=dev -p 5432:5432 postgres:17
+# 2. 一键启动 Docker 五引擎测试栈（PG 18 / MySQL 8.4 / Mongo 8 / Redis 8）并跑满全合规
+docker compose -f docker-compose.test.yml up -d --wait
+pnpm test:compliance:all
+pnpm bench:drivers
+docker compose -f docker-compose.test.yml down -v
+
+# 3. 单独指定 PostgreSQL / MongoDB 真实环境验证:
+docker run --rm -d --name kvdb-pg -e POSTGRES_PASSWORD=dev -p 5432:5432 postgres:18-alpine
 KVDB_TEST_PG_URL="postgres://postgres:dev@localhost:5432/postgres" pnpm test test/compliance/postgres.test.ts
 
-# MongoDB 真实环境验证（建议使用 Docker）:
-docker run --rm -d --name kvdb-mongo -p 27017:27017 mongo:7
+docker run --rm -d --name kvdb-mongo -p 27017:27017 mongo:8
 KVDB_TEST_MONGO_URL="mongodb://localhost:27017/kvdb_test" pnpm test test/compliance/mongodb.test.ts
 ```
 
