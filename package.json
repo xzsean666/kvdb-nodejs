@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "packageManager": "pnpm@10.12.1",
   "main": "./dist/index.cjs",
@@ -21,6 +21,86 @@
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
       }
+    },
+    "./cache": {
+      "import": {
+        "types": "./dist/cache.d.ts",
+        "default": "./dist/cache.js"
+      },
+      "require": {
+        "types": "./dist/cache.d.cts",
+        "default": "./dist/cache.cjs"
+      }
+    },
+    "./sqlite": {
+      "import": {
+        "types": "./dist/sqlite.d.ts",
+        "default": "./dist/sqlite.js"
+      },
+      "require": {
+        "types": "./dist/sqlite.d.cts",
+        "default": "./dist/sqlite.cjs"
+      }
+    },
+    "./postgres": {
+      "import": {
+        "types": "./dist/postgres.d.ts",
+        "default": "./dist/postgres.js"
+      },
+      "require": {
+        "types": "./dist/postgres.d.cts",
+        "default": "./dist/postgres.cjs"
+      }
+    },
+    "./mysql": {
+      "import": {
+        "types": "./dist/mysql.d.ts",
+        "default": "./dist/mysql.js"
+      },
+      "require": {
+        "types": "./dist/mysql.d.cts",
+        "default": "./dist/mysql.cjs"
+      }
+    },
+    "./mongodb": {
+      "import": {
+        "types": "./dist/mongodb.d.ts",
+        "default": "./dist/mongodb.js"
+      },
+      "require": {
+        "types": "./dist/mongodb.d.cts",
+        "default": "./dist/mongodb.cjs"
+      }
+    },
+    "./redis": {
+      "import": {
+        "types": "./dist/redis.d.ts",
+        "default": "./dist/redis.js"
+      },
+      "require": {
+        "types": "./dist/redis.d.cts",
+        "default": "./dist/redis.cjs"
+      }
+    },
+    "./queue": {
+      "import": {
+        "types": "./dist/queue.d.ts",
+        "default": "./dist/queue.js"
+      },
+      "require": {
+        "types": "./dist/queue.d.cts",
+        "default": "./dist/queue.cjs"
+      }
+    },
+    "./decorators": {
+      "import": {
+        "types": "./dist/decorators.d.ts",
+        "default": "./dist/decorators.js"
+      },
+      "require": {
+        "types": "./dist/decorators.d.cts",
+        "default": "./dist/decorators.cjs"
+      }
     }
   },
   "files": [
@@ -31,6 +111,7 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
+    "typecheck:strict": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:compliance": "vitest run test/compliance",
@@ -40,8 +121,7 @@
     "examples": "tsx examples/run-all.ts",
     "bench": "tsx bench/bench-core.ts",
     "bench:drivers": "tsx bench/bench-drivers.ts",
-    "lint": "eslint .",
-    "format": "prettier --write ."
+    "lint": "tsc --noEmit --noUnusedLocals --noUnusedParameters"
   },
   "peerDependencies": {
     "ioredis": "*",

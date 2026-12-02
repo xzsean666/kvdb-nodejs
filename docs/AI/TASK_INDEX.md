@@ -64,12 +64,16 @@
 | **TASK-052** | 排序复合 Keyset 游标、自适应 WriteBatcher 与 Blob 管道 | M6 | **DONE** | TASK-051 | `src/drivers/postgres/*`, `src/drivers/mysql/*`, `src/core/batcher.ts`, `src/blob/*` |
 | **TASK-053** | 数组 `$all`/`$size` 操作符与 Redis 原生 Lua 快路径 | M6 | **DONE** | TASK-052 | `src/query/*`, `src/drivers/*`, `src/lock/*`, `src/limiter/*` |
 | **TASK-054** | 多驱动对比基准、Docker 5 引擎合规 CI 与全量实测验证 | M6 | **DONE** | TASK-053 | `docker-compose.test.yml`, `.github/workflows/ci.yml`, `bench/*`, `docs/*` |
+| **TASK-055** | 数值 JSON 排序/Keyset 修复、原子软删除与 explain 校准 | M7 | **DONE** | TASK-054 | `src/query/*`, `src/drivers/*`, `src/core/table*`, `src/queue/queue.ts` |
+| **TASK-056** | Redis 原生 Pub/Sub 与 SchemaTable/SoftDelete 批量热路径 | M7 | **DONE** | TASK-055 | `src/drivers/*`, `src/pubsub/pubsub.ts`, `src/core/table.ts` |
+| **TASK-057** | Plugin Hooks 全路径对齐与核心/驱动认知模块化拆分 | M7 | **DONE** | TASK-056 | `src/core/table*.ts`, `src/drivers/*/*-schema-table.ts` |
+| **TASK-058** | 子路径导出、工具链修复、文档/示例同步与全量回归验证 | M7 | **DONE** | TASK-057 | `package.json`, `tsup.config.ts`, `README.md`, `docs/*`, `examples/*`, `test/*` |
 
 ---
 
 ## 2. 状态流转总览
 
-- **已完成 (DONE)**: TASK-001 ~ TASK-054 (共 54 项)
+- **已完成 (DONE)**: TASK-001 ~ TASK-058 (共 58 项)
 - **进行中 (IN_PROGRESS)**: 0 项
 - **后续规划 (TODO)**: 0 项
 - **待审查/验证中 (REVIEW)**: 0 项

@@ -98,10 +98,7 @@ export class RateLimiter {
     const curKey = `${key}:${curWindow}`;
     const prevKey = `${key}:${prevWindow}`;
 
-    const [prevValRaw, curValRaw] = await Promise.all([
-      this.table.get(prevKey),
-      this.table.get(curKey),
-    ]);
+    const [prevValRaw, curValRaw] = await this.table.getMany([prevKey, curKey]);
 
     return this.buildResult(now, curWindow, prevValRaw ?? 0, curValRaw ?? 0);
   }
@@ -137,9 +134,6 @@ export class RateLimiter {
     const windowMs = this.options.windowMs;
     const curWindow = Math.floor(now / windowMs) * windowMs;
     const prevWindow = curWindow - windowMs;
-    await Promise.all([
-      this.table.delete(`${key}:${curWindow}`),
-      this.table.delete(`${key}:${prevWindow}`),
-    ]);
+    await this.table.deleteMany([`${key}:${curWindow}`, `${key}:${prevWindow}`]);
   }
 }

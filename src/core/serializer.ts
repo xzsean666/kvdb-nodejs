@@ -52,6 +52,14 @@ export function serializeFast(value: unknown): string {
 /** Parse canonical JSON text back into a value with prototype pollution protection. */
 export function deserialize<T = JsonValue>(text: string): T {
   try {
+    if (
+      !text.includes("__proto__") &&
+      !text.includes("constructor") &&
+      !text.includes("prototype") &&
+      !text.includes("\\u")
+    ) {
+      return JSON.parse(text) as T;
+    }
     return JSON.parse(text, secureReviver) as T;
   } catch (cause) {
     throw new KvdbSerializationError("Failed to parse stored JSON", { cause });

@@ -1,6 +1,6 @@
 // Shared helpers for SQLite driver and SQLite cache store (node:sqlite).
 
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { KvdbConfigError } from "../../core/errors.js";
 
 export const SQLITE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -74,4 +74,34 @@ export function quoteSqliteIdent(value: string): string {
     throw new KvdbConfigError(`Invalid SQL identifier: ${JSON.stringify(value)}`);
   }
   return `"${value}"`;
+}
+
+export function getCachedSqliteStatement(
+  cache: Map<string, StatementSync>,
+  database: DatabaseSync,
+  sql: string,
+): StatementSync {
+  let stmt = cache.get(sql);
+  if (stmt) {
+    cache.delete(sql);
+    cache.set(sql, stmt);
+    return stmt;
+  }
+  if (cache.size >= 128) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) {
+      closeStatement(cache.get(oldest));
+      cache.delete(oldest);
+    }
+  }
+  stmt = database.prepare(sql);
+  cache.set(sql, stmt);
+  return stmt;
+}
+
+export function clearSqliteStatementCache(cache: Map<string, StatementSync>): void {
+  for (const stmt of cache.values()) {
+    closeStatement(stmt);
+  }
+  cache.clear();
 }

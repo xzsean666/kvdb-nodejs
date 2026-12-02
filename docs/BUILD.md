@@ -8,7 +8,7 @@
 
 | 工具 | 版本 | 说明 |
 |---|---|---|
-| Node.js | >= 22 (推荐 Node.js v24+) | 现代 ESM 与 Node.js 运行时 |
+| Node.js | >= 22.13.0 (推荐 Node.js v24+) | 现代 ESM 与原生无 flag `node:sqlite` 运行时 |
 | pnpm | 10.x | 唯一包管理器 |
 | TypeScript | 5.8 | TC39 标准装饰器支持 |
 
@@ -64,15 +64,15 @@ kvdb-nodejs/
 pnpm install                # 安装依赖
 pnpm build                  # 构建产物到 dist/ (ESM + CJS + .d.ts)
 pnpm dev                    # 监听变动增量构建
-pnpm typecheck              # 严苛 TypeScript 类型检查
+pnpm typecheck              # 常规 TypeScript 类型检查
+pnpm typecheck:strict       # 严格未使用变量/参数检查
+pnpm lint                   # 等效严格静态检查
 pnpm test                   # 运行全量单元测试与 SQLite 合规测试
 pnpm test:compliance        # 跨后端驱动合规测试
 pnpm test:e2e               # 真实文件与磁盘 E2E 测试
 pnpm examples               # 运行全量实战示例
 pnpm bench                  # 核心 SQLite 与序列化性能基准测试
 pnpm bench:drivers          # 多驱动对比基准（自动检测 KVDB_TEST_*_URL 环境变量）
-pnpm lint                   # ESLint 代码检查
-pnpm format                 # Prettier 代码格式化
 ```
 
 ---
@@ -132,9 +132,8 @@ const tokens = db.table("tokens", {
 });
 
 // 多键写入与点查
-await tokens.set({
-  keys: { address: "0x123", symbol: "ETH", chainId: "ethereum" },
-  value: { name: "Ether", decimals: 18 },
+await tokens.set("0x123", { name: "Ether", decimals: 18 }, {
+  keys: { symbol: "ETH", chainId: "ethereum" },
 });
 const eth = await tokens.getBy("symbol", "ETH"); // 原生 B-Tree 索引点查
 

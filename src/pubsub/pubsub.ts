@@ -18,6 +18,8 @@ export class PubSubManager {
   private readonly eventTable: Table<PubSubMessage>;
   private readonly localBus = new EventEmitter();
   private readonly channelSubscribers = new Map<string, Set<MessageHandler<any>>>();
+  private readonly nativeChannelUnsubs = new Map<string, () => Promise<void>>();
+  private readonly nativePendingSub = new Map<string, Promise<void>>();
   private readonly instanceId = randomUUID();
   private pollTimer?: NodeJS.Timeout;
   private isPolling = false;
@@ -26,6 +28,7 @@ export class PubSubManager {
   private readonly seenIdsAtLastTs = new Set<string>();
   private seqCounter = 0;
   private readonly pollIntervalMs: number;
+  private currentPollDelayMs: number;
   private isClosed = false;
   private indexEnsured = false;
 
@@ -35,7 +38,9 @@ export class PubSubManager {
       { autoBatch: false, cache: false, internal: true },
     );
     const interval = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-    this.pollIntervalMs = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_POLL_INTERVAL_MS;
+    this.pollIntervalMs =
+      Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_POLL_INTERVAL_MS;
+    this.currentPollDelayMs = this.pollIntervalMs;
     this.localBus.setMaxListeners(100);
   }
 
@@ -60,10 +65,18 @@ export class PubSubManager {
     // 1. Instant in-process delivery
     this.localBus.emit(`channel:${channel}`, payload, message);
 
-    // 2. Persist to shared event stream with TTL for cross-instance delivery
-    await this.eventTable
-      .set(id, message as any, { ttlMs: MESSAGE_TTL_MS })
-      .catch(() => {});
+    // 2. Cross-instance delivery: prefer native driver pub/sub (e.g., Redis PUBLISH), else event table
+    this.currentPollDelayMs = this.pollIntervalMs;
+    try {
+      const driver = await this.eventTable.getDriver();
+      if (driver.nativePublish) {
+        await driver.nativePublish(channel, JSON.stringify(message));
+      } else {
+        await this.eventTable.set(id, message as any, { ttlMs: MESSAGE_TTL_MS });
+      }
+    } catch {
+      // Best-effort cross-instance publish
+    }
 
     const localCount = this.channelSubscribers.get(channel)?.size ?? 0;
     return localCount;
@@ -95,8 +108,7 @@ export class PubSubManager {
 
     this.localBus.on(`channel:${channel}`, busListener);
 
-    // Ensure cross-instance polling loop is active
-    this.ensurePolling();
+    await this.ensureCrossInstanceTransport(channel);
 
     const unsubscribe = async (): Promise<void> => {
       this.localBus.off(`channel:${channel}`, busListener);
@@ -105,6 +117,11 @@ export class PubSubManager {
         set.delete(handler);
         if (set.size === 0) {
           this.channelSubscribers.delete(channel);
+          const nativeUnsub = this.nativeChannelUnsubs.get(channel);
+          if (nativeUnsub) {
+            this.nativeChannelUnsubs.delete(channel);
+            await nativeUnsub().catch(() => {});
+          }
         }
       }
       if (this.channelSubscribers.size === 0) {
@@ -119,13 +136,64 @@ export class PubSubManager {
   }
 
   /**
-   * Close the PubSub manager and stop polling timers.
+   * Close the PubSub manager and stop polling timers / native subscriptions.
    */
   async close(): Promise<void> {
     this.isClosed = true;
     this.stopPolling();
+    const unsubs = Array.from(this.nativeChannelUnsubs.values());
+    this.nativeChannelUnsubs.clear();
+    this.nativePendingSub.clear();
+    if (unsubs.length > 0) {
+      await Promise.allSettled(unsubs.map((fn) => fn()));
+    }
     this.localBus.removeAllListeners();
     this.channelSubscribers.clear();
+  }
+
+  private async ensureCrossInstanceTransport(channel: string): Promise<void> {
+    if (this.isClosed) return;
+    try {
+      const driver = await this.eventTable.getDriver();
+      if (driver.nativeSubscribe) {
+        if (this.nativeChannelUnsubs.has(channel)) return;
+        let pending = this.nativePendingSub.get(channel);
+        if (!pending) {
+          pending = (async () => {
+            const unsub = await driver.nativeSubscribe!(channel, (rawJson) => {
+              if (this.isClosed) return;
+              try {
+                const msg = JSON.parse(rawJson) as PubSubMessage<any> & { _sender?: string };
+                if (!msg || msg._sender === this.instanceId) return;
+                const handlers = this.channelSubscribers.get(channel);
+                if (handlers && handlers.size > 0) {
+                  for (const h of [...handlers]) {
+                    Promise.resolve()
+                      .then(() => h(msg.payload, msg))
+                      .catch(() => {});
+                  }
+                }
+              } catch {
+                // Ignore malformed payload
+              }
+            });
+            if (this.isClosed || !this.channelSubscribers.has(channel)) {
+              await unsub().catch(() => {});
+              return;
+            }
+            this.nativeChannelUnsubs.set(channel, unsub);
+          })().finally(() => {
+            this.nativePendingSub.delete(channel);
+          });
+          this.nativePendingSub.set(channel, pending);
+        }
+        await pending;
+        return;
+      }
+    } catch {
+      // Fallback to polling if driver lookup fails transiently
+    }
+    this.ensurePolling();
   }
 
   private ensurePolling(): void {
@@ -134,22 +202,34 @@ export class PubSubManager {
       this.indexEnsured = true;
       this.eventTable.ensureIndex("timestamp").catch(() => {});
     }
-    this.pollTimer = setInterval(() => {
-      this.pollEvents().catch(() => {});
-    }, this.pollIntervalMs);
+    this.scheduleNextPoll();
+  }
+
+  private scheduleNextPoll(): void {
+    if (this.pollTimer || this.isClosed || this.channelSubscribers.size === 0) return;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = undefined;
+      void this.pollEvents()
+        .catch(() => {})
+        .finally(() => {
+          this.scheduleNextPoll();
+        });
+    }, this.currentPollDelayMs);
     this.pollTimer.unref?.();
   }
 
   private stopPolling(): void {
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
+    this.currentPollDelayMs = this.pollIntervalMs;
   }
 
   private async pollEvents(): Promise<void> {
     if (this.isClosed || this.isPolling || this.channelSubscribers.size === 0) return;
     this.isPolling = true;
+    let processedAny = false;
 
     try {
       const BATCH_LIMIT = 100;
@@ -184,6 +264,7 @@ export class PubSubManager {
 
         if (this.isClosed || this.channelSubscribers.size === 0) break;
         if (!records || records.length === 0) break;
+        processedAny = true;
 
         for (const rec of records) {
           const msg = rec.value as (PubSubMessage<any> & { _sender?: string }) | undefined;
@@ -204,7 +285,7 @@ export class PubSubManager {
           }
 
           if (msg._sender === this.instanceId) {
-            continue; // Skip messages published by this instance
+            continue;
           }
           const handlers = this.channelSubscribers.get(msg.channel);
           if (handlers && handlers.size > 0) {
@@ -221,6 +302,10 @@ export class PubSubManager {
     } catch {
       // Best-effort polling
     } finally {
+      const maxIdleDelay = Math.max(this.pollIntervalMs * 4, 250);
+      this.currentPollDelayMs = processedAny
+        ? this.pollIntervalMs
+        : Math.min(maxIdleDelay, Math.ceil(this.currentPollDelayMs * 1.5));
       this.isPolling = false;
     }
   }

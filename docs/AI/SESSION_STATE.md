@@ -7,13 +7,32 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: Milestone 6 全面极致优化（`TASK-051` ~ `TASK-054`：查询下推、`explain`、排序复合 Keyset 游标、自适应微批、Blob 流式管道、`$all`/`$size`、Redis 原生 Lua 快路径与 Docker 5 引擎合规 CI 验证）
-- **当前 Task**: `TASK-051` ~ `TASK-054` 全部完成（历史任务 `TASK-001` ~ `TASK-054` 全部收口）
-- **当前状态**: **DONE**（严格 `tsc --noEmit --noUnusedLocals --noUnusedParameters` 0 错误；`pnpm build` CJS/ESM/DTS 构建通过；Docker 5 引擎环境下 `pnpm test` 49 个文件 **562/562 项测试 0 跳过全部通过**；`pnpm examples` **26/26 全量通过**；`pnpm bench` 与 `pnpm bench:drivers` 全绿通过，临时测试容器已 `down -v` 清理）
+- **当前 Goal**: Milestone 7 全面审计升级与工程重构（`TASK-055` ~ `TASK-058`：数值 JSON 排序/Keyset 修复、原子软删除、Redis 原生 PubSub、SchemaTable 批量热路径、Plugin Hooks 全路径对齐、认知模块化拆分、子路径导出与文档/示例同步）
+- **当前 Task**: `TASK-055` ~ `TASK-058` 全部完成（历史任务 `TASK-001` ~ `TASK-058` 全部收口）
+- **当前状态**: **DONE**（`pnpm lint` / 严格 `tsc --noEmit --noUnusedLocals --noUnusedParameters` 0 错误；`pnpm build` 9 个入口 ESM/CJS/DTS 构建通过；Docker 5 引擎环境下 `pnpm test` 50 个文件 **569/569 项测试 0 跳过全部通过**；`pnpm examples` **26/26 全量通过**；临时测试容器已 `down -v` 清理）
 
 ---
 
-## 2. 本次阶段交付清单 (Milestone 6: `TASK-051` ~ `TASK-054`)
+## 2. 本次阶段交付清单 (Milestone 7: `TASK-055` ~ `TASK-058`)
+
+1. **数值 JSON 排序/Keyset 修复、原子软删除与 `explain` 校准 (`TASK-055`)**:
+   - `SortSpec` 与 `FindQuery.sort` 新增可选 `type?: "string" | "number" | "boolean"`；[compiler.ts](file:///ssd0/git/kvdb-nodejs/src/query/compiler.ts) 引入 `SqlDialect.sortTarget`，[postgres/dialect.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/postgres/dialect.ts) 与 [mysql/dialect.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mysql/dialect.ts) 对未显式指定类型的 JSON 排序改用类型感知表达式（`NULLIF(..., 'null'::jsonb)` / `NULLIF(JSON_EXTRACT(...), CAST('null' AS JSON))`）与类型化参数绑定（[schema-helpers.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/shared/schema-helpers.ts)），彻底修复 `"10" < "2"` 字典序错乱。
+   - `softDelete` 模式下 `delete()` 与 `restore()` 接入 `runWithActiveUpdateLock` 与原子 `update`/`updateRecord`；`count()` 下推 `select: ["_deletedAt"]` 避免全字段传输；[table-query.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-query.ts) 校准 `explain()` 的 SQLite Schema 物理表名并补齐完整 `WHERE (expires_at AND predicate [AND key LIKE])` + `ORDER BY` + `LIMIT/OFFSET` 预览；[queue.ts](file:///ssd0/git/kvdb-nodejs/src/queue/queue.ts) 消除 `QUEUE_TABLE_SCHEMA` 重复字面量并将 `retryFailed()` 升级为批量 `setMany()`。
+2. **Redis 原生 Pub/Sub、Cache 分层批处理与 SchemaTable/SoftDelete 批量热路径 (`TASK-056`)**:
+   - [types.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/types.ts) 新增可选 `nativePublish`/`nativeSubscribe` 与 `SchemaTableDriver.getRecords`。
+   - [redis-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/redis/redis-driver.ts) 通过懒创建独立 `duplicate()` 订阅连接实现原生 `PUBLISH`/`SUBSCRIBE` 并将 `readKeysWithTtl()` 合并为单条 Pipeline（RTT 减半），[pubsub.ts](file:///ssd0/git/kvdb-nodejs/src/pubsub/pubsub.ts) 自动优先走原生快路径，并对 SQL/Mongo 轮询路径加入温和空载退避（1.5x 步进，上限 `max(pollIntervalMs * 4, 250)`，`publish` 或收到消息立即复位）。
+   - [cache.ts](file:///ssd0/git/kvdb-nodejs/src/cache/cache.ts) 暴露分层批量 `getMany`/`setMany`/`deleteMany` 并接入 `Table.getMany()` / `emitWriteEffects` / `deleteMany` / [table-batch.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-batch.ts)；[rate-limiter.ts](file:///ssd0/git/kvdb-nodejs/src/limiter/rate-limiter.ts) 的 `check()`/`reset()` 改走批量接口；[serializer.ts](file:///ssd0/git/kvdb-nodejs/src/core/serializer.ts) 为 `deserialize()` 增加安全 V8 原生快路径；四引擎 `*SchemaTable` 全面实现 `getRecords(keys)`，消除缓存与数据库端 N+1。
+3. **Plugin Hooks 全路径对齐与认知模块化拆分 (`TASK-057`)**:
+   - `beforeWrite`/`afterWrite` 对齐 `setMany()`；`beforeRead`/`afterRead` 对齐 `getMany()`/`find()`/`findCursor()`/`findRecords()`/`findRecordsCursor()`/`getRecord()`/`getBy()`（并通过内部 `streamRawCursor` 避免 `QueryCache` 重复解密）；`beforeQuery`/`afterQuery` 对齐 SchemaTable。
+   - 拆出 [table-batch.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-batch.ts)、[table-query.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-query.ts)、[table-mutations.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-mutations.ts) 并通过内部 `runCachedQuery` 等复用精简 [table.ts](file:///ssd0/git/kvdb-nodejs/src/core/table.ts)；复用 `assertPrimitiveKey` 消除 Mongo 驱动重复实现；拆出四引擎独立 SchemaTable 模块（[sqlite-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-schema-table.ts)、[postgres-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/postgres/postgres-schema-table.ts)、[mysql-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mysql/mysql-schema-table.ts)、[mongo-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mongodb/mongo-schema-table.ts)）。
+4. **子路径导出、工具链修复、文档/示例同步与实库验证 (`TASK-058`)**:
+   - [tsup.config.ts](file:///ssd0/git/kvdb-nodejs/tsup.config.ts) 与 [package.json](file:///ssd0/git/kvdb-nodejs/package.json) 新增 9 个子路径导出（`kvdb-sdk/cache`、`kvdb-sdk/sqlite`、`kvdb-sdk/postgres`、`kvdb-sdk/mysql`、`kvdb-sdk/mongodb`、`kvdb-sdk/redis`、`kvdb-sdk/queue`、`kvdb-sdk/decorators`），收紧 `engines.node` 至 `>=22.13.0`，修复 `lint` / `typecheck:strict` 脚本。
+   - 修复 [README.md](file:///ssd0/git/kvdb-nodejs/README.md)、[BUILD.md](file:///ssd0/git/kvdb-nodejs/docs/BUILD.md) 多处 API 示例漂移与 [21-practical-plugins-encryption-metrics.ts](file:///ssd0/git/kvdb-nodejs/examples/21-practical-plugins-encryption-metrics.ts) 的 `better-sqlite3` 类型残留；更新 [SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md)、[ARCHITECTURE.md](file:///ssd0/git/kvdb-nodejs/docs/ARCHITECTURE.md)、[DECISIONS.md](file:///ssd0/git/kvdb-nodejs/docs/AI/DECISIONS.md)（`KD-26`）与 [TASK_INDEX.md](file:///ssd0/git/kvdb-nodejs/docs/AI/TASK_INDEX.md)。
+   - 新增 [task055-058-upgrades.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task055-058-upgrades.test.ts)（6 项），增强 [driver-compliance.ts](file:///ssd0/git/kvdb-nodejs/test/compliance/driver-compliance.ts) 与 [redis-driver.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/redis-driver.test.ts)（真实 Redis 跨实例 PubSub）。
+
+---
+
+## 3. 前次阶段交付归档 (Milestone 6: `TASK-051` ~ `TASK-054`)
 
 1. **查询 `select` 驱动下推、SQLite 事件循环让渡与 `table.explain()` (`TASK-051`)**:
    - 新增 [projection.ts](file:///ssd0/git/kvdb-nodejs/src/query/projection.ts) 统一字段裁剪与 SQL/Mongo 下推还原逻辑；MongoDB 直接下推 `doc.<path>` 投影跳过大字符串 `value` 传输，SQLite/PG/MySQL 对 KV 宽表与 SchemaTable 使用原生 JSON 数组片段抽选（精确区分缺失与 `null` 且兼容 `softDelete` `_deletedAt` 标记）。

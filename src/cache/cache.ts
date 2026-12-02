@@ -107,6 +107,45 @@ export class Cache {
     return hit === undefined ? undefined : deserialize<V>(hit.value);
   }
 
+  async getMany<V>(keys: readonly string[]): Promise<(V | undefined)[]> {
+    if (keys.length === 0) return [];
+    const rawHits: (RawEntry | undefined)[] = new Array(keys.length);
+    let pendingIndices = keys.map((_, i) => i);
+
+    for (let tier = 0; tier < this.stores.length && pendingIndices.length > 0; tier++) {
+      const store = this.stores[tier]!;
+      const tierKeys = pendingIndices.map((idx) => keys[idx]!);
+      const startVersions = tier > 0 ? tierKeys.map((k) => this.currentVersion(k)) : undefined;
+      const entries = store.getMany
+        ? await store.getMany(tierKeys)
+        : await Promise.all(tierKeys.map((k) => store.get(k)));
+
+      const nextPending: number[] = [];
+      const toBackfill: { key: string; entry: RawEntry }[] = [];
+      for (let i = 0; i < entries.length; i++) {
+        const idx = pendingIndices[i]!;
+        const entry = entries[i];
+        if (entry === undefined) {
+          nextPending.push(idx);
+          continue;
+        }
+        const key = keys[idx]!;
+        if (tier > 0 && this.currentVersion(key) !== startVersions![i]) {
+          rawHits[idx] = await this.stores[0]!.get(key);
+        } else {
+          rawHits[idx] = entry;
+          if (tier > 0) toBackfill.push({ key, entry });
+        }
+      }
+      if (toBackfill.length > 0) {
+        await Promise.all(toBackfill.map(({ key, entry }) => this.backfill(key, entry, tier)));
+      }
+      pendingIndices = nextPending;
+    }
+
+    return rawHits.map((hit) => (hit === undefined ? undefined : deserialize<V>(hit.value)));
+  }
+
   async set<V>(key: string, value: V, ttlOrOpts?: number | { ttlMs?: number }): Promise<void> {
     this.bumpKeyVersion(key);
     this.inFlightMisses.delete(key);
@@ -120,11 +159,64 @@ export class Cache {
     await Promise.all(this.stores.map((store) => store.set(key, text, effectiveTtl)));
   }
 
+  async setMany<V>(
+    entries: readonly { key: string; value: V; ttlMs?: number }[],
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const toDelete: string[] = [];
+    const toWrite: { key: string; value: string; ttlMs?: number }[] = [];
+    for (const entry of entries) {
+      this.bumpKeyVersion(entry.key);
+      this.inFlightMisses.delete(entry.key);
+      if (entry.value === undefined) {
+        toDelete.push(entry.key);
+      } else {
+        toWrite.push({
+          key: entry.key,
+          value: serializeFast(entry.value),
+          ttlMs: entry.ttlMs ?? this.defaultTtlMs,
+        });
+      }
+    }
+    if (toDelete.length > 0) {
+      await this.deleteMany(toDelete);
+    }
+    if (toWrite.length > 0) {
+      await Promise.all(
+        this.stores.map((store) =>
+          store.setMany
+            ? store.setMany(toWrite)
+            : Promise.all(toWrite.map((e) => store.set(e.key, e.value, e.ttlMs))),
+        ),
+      );
+    }
+  }
+
   async delete(key: string): Promise<boolean> {
     this.bumpKeyVersion(key);
     this.inFlightMisses.delete(key);
     const results = await Promise.all(this.stores.map((store) => store.delete(key)));
     return results.some(Boolean);
+  }
+
+  async deleteMany(keys: readonly string[]): Promise<number> {
+    if (keys.length === 0) return 0;
+    const keyList = [...keys];
+    for (const k of keyList) {
+      this.bumpKeyVersion(k);
+      this.inFlightMisses.delete(k);
+    }
+    const counts = await Promise.all(
+      this.stores.map(async (store) => {
+        if (store.deleteMany) return store.deleteMany(keyList);
+        let n = 0;
+        for (const k of keyList) {
+          if (await store.delete(k)) n++;
+        }
+        return n;
+      }),
+    );
+    return Math.max(0, ...counts);
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {

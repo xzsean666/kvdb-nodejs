@@ -22,6 +22,8 @@ export interface SchemaTableDriver<_Value = JsonValue, Columns extends Record<st
   schema: TableSchema<Columns>;
   setRecord(key: string | number, value: string, columns: Record<string, unknown>, ttlMs?: number): MaybePromise<void>;
   getRecord(key: string | number): MaybePromise<{ key: string | number; value: string; columns: Record<string, unknown>; expiresAt?: number } | undefined>;
+  /** Optional atomic batch record fetch preserving input key order. */
+  getRecords?(keys: (string | number)[]): MaybePromise<Array<{ key: string | number; value: string; columns: Record<string, unknown>; expiresAt?: number } | undefined>>;
   getRecordByKey?(keyName: string, keyValue: unknown): MaybePromise<{ key: string | number; value: string; columns: Record<string, unknown>; expiresAt?: number } | undefined>;
   updateRecord?(
     key: string | number,
@@ -168,6 +170,10 @@ export interface Driver extends KVStore {
     limit: number,
     elapsedMs: number,
   ): Promise<{ allowed: boolean; current: number }>;
+  /** Optional native cross-instance publish (e.g., Redis PUBLISH). */
+  nativePublish?(channel: string, message: string): Promise<number>;
+  /** Optional native cross-instance subscribe (e.g., Redis SUBSCRIBE); returns unsubscribe callback. */
+  nativeSubscribe?(channel: string, onMessage: (message: string) => void): Promise<() => Promise<void>>;
 
   /** Native handle escape hatch (node:sqlite DatabaseSync, pg Pool, Mongo Db, etc.). */
   raw(): unknown;

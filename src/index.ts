@@ -47,6 +47,7 @@ export type {
   CompareOp,
   FindOptions,
   SortSpec,
+  SortValueType,
 } from "./query/ast.js";
 
 // Cache subsystem — usable standalone (docs/SPEC.md §8).

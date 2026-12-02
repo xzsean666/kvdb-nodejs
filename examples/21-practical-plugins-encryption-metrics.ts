@@ -146,7 +146,7 @@ await accounts.set("acc_42", {
 
 // 1. What does the raw underlying database physically store?
 console.log("\n▶ Checking raw underlying storage (proof of encryption):");
-const rawSqlite = (await db.raw()) as import("better-sqlite3").Database;
+const rawSqlite = (await db.raw()) as import("node:sqlite").DatabaseSync;
 const rawRow = rawSqlite.prepare("SELECT value FROM kvdb_kv WHERE key = ?").get("accounts:acc_42") as { value: string };
 console.log("Raw Stored JSON in Database:");
 console.log(rawRow.value);

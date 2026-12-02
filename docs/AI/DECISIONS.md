@@ -258,3 +258,12 @@
   2. **NULL-safe 单列排序复合 Keyset 游标**：PG/MySQL 对单字段 `sort` + 主键 tiebreaker 生成 NULL 语义严格一致的逻辑析取谓词（考虑 PG `NULLS LAST/FIRST` 与 MySQL 默认空序），消除深分页 `OFFSET`；多字段复合排序回退 `OFFSET` 保证通用准确。
   3. **可选 `adaptive` 微批与 Blob 流式管道**：`WriteBatcher` 新增 `adaptive?: boolean`（默认 `false` 保持零破坏兼容），开启后空闲首写走 `queueMicrotask` 实现 ~0ms 延迟与同 tick 合并；`putBlobStream` / `getBlobStream` 引入有界并发写与双缓冲预取读。
   4. **查询 `$all`/`$size` 与 Redis 原生 Lua 快路径**：统一跨引擎 `$all`/`$size` 数组能力并暴露 `table.explain(query)`；通过可选驱动接口让 `LockManager`/`RateLimiter` 在 Redis 上自动切换单 RTT Lua 快路径。
+
+### KD-26. Milestone 7 全面审计修复、模块拆分、热路径消除与子路径工程化 (`TASK-055` ~ `TASK-058`)
+- **背景与理由**：
+  项目自评发现若干隐患：`table.ts` (2273 行) 与四大驱动单文件过于庞大违背 `AGENTS.md` §2；PG/MySQL 对 JSON 数值路径排序及单列 Keyset 游标按文本比较导致 `"10" < "2"`；Redis 下 `PubSubManager` 走 50ms `SCAN` 轮询；`SchemaTable` / `softDelete` 的 `getMany` 退化为 N+1；Plugin Hooks 在 `setMany`/`getMany`/`find`/SchemaTable 覆盖不对称；`softDelete` `delete()` 缺少更新锁；`README.md` 与 `package.json` 存在工具链及示例漂移。
+- **决策内容**：
+  1. **类型感知 JSON 排序与游标**：`SqlDialect.sortTarget` 在 PG 上采用 `NULLIF(jsonb_target, 'null'::jsonb)` 与 `::jsonb` 参数绑定、在 MySQL 上采用 `NULLIF(JSON_EXTRACT(...), CAST('null' AS JSON))` 与 `CAST(? AS JSON)` 绑定（并支持显式 `SortSpec.type`），确保数值排序与 Keyset 分页完全对齐 SQLite/Mongo/Redis。
+  2. **热路径与原生 Redis Pub/Sub**：`Driver` 扩展可选 `nativePublish`/`nativeSubscribe`，`RedisDriver` 通过懒创建独立 `duplicate()` 订阅连接消除 50ms `SCAN` 轮询；`SchemaTableDriver` 新增 `getRecords(keys)` 并在 `Table.getMany()`、`flushSchemaBatch`、`softDelete deleteMany()` 全面批量化。
+  3. **Hook 一致性与原子软删除**：`softDelete` `delete()` 与 `restore()` 纳入 `runWithActiveUpdateLock` 与原子 `update`/`updateRecord`；`beforeWrite`/`afterRead`/`beforeQuery`/`afterQuery` 在批读写与 Schema 表路径完整对齐（通过内部 `streamRawCursor` 避免 `QueryCache` 二次解密）。
+  4. **认知驱动拆分与子路径导出**：拆出 `table-query.ts`、`table-mutations.ts` 与四引擎 `*-schema-table.ts`，配置 `kvdb-sdk/cache`、`kvdb-sdk/sqlite` 等 9 个子路径导出，修正 `README.md`、`BUILD.md`、`examples/21` 及 `package.json`。

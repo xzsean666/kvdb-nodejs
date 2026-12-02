@@ -29,30 +29,22 @@ export interface QueueColumns extends Record<string, unknown> {
   updatedAt: number;
 }
 
+const QUEUE_COLUMNS = {
+  state: { type: "string", index: true },
+  priority: { type: "integer", index: true, default: 0 },
+  runAt: { type: "integer", index: true, default: 0 },
+  attempts: { type: "integer", default: 0 },
+  maxAttempts: { type: "integer", default: 3 },
+  lockToken: { type: "string", nullable: true },
+  lockExpiresAt: { type: "integer", nullable: true, index: true },
+  createdAt: { type: "integer" },
+  updatedAt: { type: "integer" },
+} as const;
+
 export const QUEUE_TABLE_SCHEMA: TableSchema<QueueColumns> = {
   primaryKey: { name: "id", type: "string" },
-  columns: {
-    state: { type: "string", index: true },
-    priority: { type: "integer", index: true, default: 0 },
-    runAt: { type: "integer", index: true, default: 0 },
-    attempts: { type: "integer", default: 0 },
-    maxAttempts: { type: "integer", default: 3 },
-    lockToken: { type: "string", nullable: true },
-    lockExpiresAt: { type: "integer", nullable: true, index: true },
-    createdAt: { type: "integer" },
-    updatedAt: { type: "integer" },
-  },
-  keys: {
-    state: { type: "string", index: true },
-    priority: { type: "integer", index: true, default: 0 },
-    runAt: { type: "integer", index: true, default: 0 },
-    attempts: { type: "integer", default: 0 },
-    maxAttempts: { type: "integer", default: 3 },
-    lockToken: { type: "string", nullable: true },
-    lockExpiresAt: { type: "integer", nullable: true, index: true },
-    createdAt: { type: "integer" },
-    updatedAt: { type: "integer" },
-  },
+  columns: QUEUE_COLUMNS,
+  keys: QUEUE_COLUMNS,
   indexes: [
     { name: "queue_poll_idx", columns: ["state", "runAt", "priority"] },
   ],
@@ -508,17 +500,25 @@ export class Queue<Payload = unknown, Result = unknown> {
    */
   async retryFailed(jobId?: string, options: { limit?: number } = {}): Promise<number> {
     const now = Date.now();
+    const buildRetryReset = (
+      currentValue: JobData<Payload, Result>,
+      currentColumns: Partial<QueueColumns>,
+    ) => ({
+      value: { ...currentValue, error: undefined, stack: undefined },
+      keys: {
+        ...currentColumns,
+        state: "waiting" as JobState,
+        runAt: now,
+        attempts: 0,
+        updatedAt: now,
+      },
+    });
+
     if (jobId) {
       const record = await this.table.getRecord(jobId);
       if (record && record.columns.state === "failed") {
-        await this.table.update(jobId, (c) => ({ ...c, error: undefined, stack: undefined }), {
-          keys: {
-            state: "waiting",
-            runAt: now,
-            attempts: 0,
-            updatedAt: now,
-          },
-        });
+        const next = buildRetryReset(record.value, record.columns);
+        await this.table.update(jobId, () => next.value, { keys: next.keys });
         return 1;
       }
       return 0;
@@ -526,16 +526,14 @@ export class Queue<Payload = unknown, Result = unknown> {
 
     const limit = options.limit ?? 500;
     const failedRecords = await this.table.findRecords({ where: { state: "failed" }, limit });
-    for (const r of failedRecords) {
-      await this.table.update(String(r.key), (c) => ({ ...c, error: undefined, stack: undefined }), {
-        keys: {
-          state: "waiting",
-          runAt: now,
-          attempts: 0,
-          updatedAt: now,
-        },
-      });
-    }
+    if (failedRecords.length === 0) return 0;
+
+    await this.table.setMany(
+      failedRecords.map((r) => {
+        const next = buildRetryReset(r.value, r.columns);
+        return { key: String(r.key), value: next.value, keys: next.keys };
+      }),
+    );
 
     return failedRecords.length;
   }

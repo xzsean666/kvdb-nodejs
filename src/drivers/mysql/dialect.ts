@@ -6,8 +6,8 @@
 //   to ensure numeric sorting and range semantics rather than lexical.
 // - Presence is tested via `JSON_CONTAINS_PATH(col, 'one', '$.path')`.
 
-import type { SqlDialect } from "../../query/compiler.js";
-import type { FieldPath } from "../../query/ast.js";
+import type { SqlDialect, SortTargetExpr } from "../../query/compiler.js";
+import type { FieldPath, SortValueType } from "../../query/ast.js";
 import type { JsonValue } from "../../types/json.js";
 
 export class MysqlDialect implements SqlDialect {
@@ -98,6 +98,27 @@ export class MysqlDialect implements SqlDialect {
       parts.push(`JSON_EXTRACT(${col}, '${jp}')`);
     }
     return `JSON_ARRAY(${parts.join(", ")})`;
+  }
+
+  sortTarget(path: FieldPath, sortType?: SortValueType): SortTargetExpr {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return { expr: quoteIdentifier(path.source) };
+    }
+    if (sortType === "number") {
+      return { expr: this.scalarAt(path, 0) };
+    }
+    if (sortType === "boolean") {
+      return { expr: this.scalarAt(path, true) };
+    }
+    if (sortType === "string") {
+      return { expr: this.scalarAt(path, "") };
+    }
+    const target = this.jsonTarget(path);
+    return {
+      expr: `NULLIF(${target}, CAST('null' AS JSON))`,
+      wrapParam: (p) => `CAST(${p} AS JSON)`,
+      formatParam: (v) => JSON.stringify(v),
+    };
   }
 }
 

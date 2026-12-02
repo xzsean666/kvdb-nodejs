@@ -65,9 +65,8 @@ const tokens = db.table("tokens", {
 });
 
 // Multi-key write and fast O(1) point lookup via secondary index
-await tokens.set({
-  keys: { address: "0x123", symbol: "ETH", chainId: "ethereum" },
-  value: { name: "Ether", decimals: 18 },
+await tokens.set("0x123", { name: "Ether", decimals: 18 }, {
+  keys: { symbol: "ETH", chainId: "ethereum" },
 });
 const eth = await tokens.getBy("symbol", "ETH");
 
@@ -92,11 +91,11 @@ await emailQueue.push(
 );
 
 // Consumer: managed worker runner with concurrency & auto-heartbeat
-const worker = emailQueue.process(async (job) => {
+const worker = db.worker(emailQueue, async (job) => {
   await sendEmail(job.payload.to, job.payload.subject);
-}, { concurrency: 4 });
+}, { concurrency: 4 }).start();
 
-await worker.stop();
+await worker.close();
 ```
 
 ### 2. Distributed Locks & Mutex
@@ -113,9 +112,9 @@ Sub-millisecond sliding window traffic estimation with $O(1)$ memory complexity:
 
 ```ts
 const limiter = db.rateLimiter({ windowMs: 60_000, limit: 100 });
-const allowed = await limiter.consume("ip:192.168.1.1");
-if (!allowed.allowed) {
-  throw new Error(`Rate limit exceeded. Retry in ${allowed.retryAfterMs}ms`);
+const result = await limiter.consume("ip:192.168.1.1");
+if (!result.allowed) {
+  throw new Error(`Rate limit exceeded. Retry in ${result.resetMs}ms`);
 }
 ```
 
@@ -149,9 +148,10 @@ await posts.restore("post-1"); // Restores data
 Cross-process and local event bus for real-time change notifications:
 
 ```ts
-const unsub = users.watch("u1", (event) => {
+const sub = await users.watch("u1", (event) => {
   console.log(`User u1 changed: ${event.type}`);
 });
+// Later: await sub.unsubscribe();
 ```
 
 ### 8. Chunked Blob Storage
@@ -199,8 +199,9 @@ const keyvAdapter = createKeyvAdapter(users);
 
 ## Quality & Status
 
-- **Node.js Compatibility**: Certified for Node.js 22, 24, and 26 (Node 22.13+ / 24+ / 26+ native `node:sqlite` fully supported with zero C++ compilation steps).
-- **Test Suite**: 311 unit tests running across all core logic, multi-key engines, and extensions.
+- **Node.js Compatibility**: Certified for Node.js 22.13+, 24, and 26 (native `node:sqlite` built-in with zero C++ compilation steps).
+- **Subpath Imports**: Tree-shakeable entrypoints for `kvdb-sdk`, `kvdb-sdk/cache`, `kvdb-sdk/sqlite`, `kvdb-sdk/postgres`, `kvdb-sdk/mysql`, `kvdb-sdk/mongodb`, `kvdb-sdk/redis`, `kvdb-sdk/queue`, and `kvdb-sdk/decorators`.
+- **Test Suite**: 49 test files covering core logic, multi-key engines, security/concurrency hardening, transactions, streaming cursors, and extensions (560+ tests under the full 5-engine Docker compliance environment).
 - **Full-Database Compliance Suite**: Dockerized end-to-end tests covering SQLite, PostgreSQL, MongoDB, Redis, and MySQL (`scripts/run-docker-compliance.sh`).
 - **Examples**: 26 real-world runnable examples (`pnpm examples`).
 

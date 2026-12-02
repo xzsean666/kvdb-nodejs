@@ -86,7 +86,7 @@ const adults = await users.find({
     $or: [{ vip: true }, { credits: { $gte: 100 } }],
   },
   limit: 50,
-  sort: [{ path: "profile.age", dir: "desc" }],
+  sort: [{ path: "profile.age", direction: "desc", type: "number" }],
 });
 ```
 
@@ -101,8 +101,9 @@ const adults = await users.find({
 
 ### 6.3 跨后端语义保证(必须在合规测试中验证)
 - **缺失 vs NULL**:`$exists:false` 与 `$ne` 在 SQLite/Postgres 用显式 `IS [NOT] NULL` 翻译,语义对齐 Mongo。
-- **数值比较**:JSON 取出的文本在比较前强制类型转换。
+- **数值比较**:JSON 取出的文本在比较前强制类型转换；PostgreSQL / MySQL 排序与单列 Keyset 游标支持类型感知 JSON 排序（默认区分数值与文本，且支持 `sort[].type` 显式声明）。
 - **结果形状**:所有后端返回 `{ key, value }[]`,`value` 已还原为原始 JSON 值。
+- **插件钩子一致性**:`beforeWrite`/`afterWrite` 在 `set`/`setMany` 生效，`beforeRead`/`afterRead` 在 `get`/`getMany`/`find`/`findCursor`/`findRecords`/`findRecordsCursor`/`getRecord`/`getBy` 生效，`beforeQuery`/`afterQuery` 在 KV 表与 Schema 表一致触发。
 
 ---
 

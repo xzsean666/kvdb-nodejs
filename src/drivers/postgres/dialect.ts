@@ -14,8 +14,8 @@
 // bracketing — and never raises. ensureIndex builds an index on this exact
 // expression, so range/eq queries stay index-backed.
 
-import type { SqlDialect } from "../../query/compiler.js";
-import type { FieldPath } from "../../query/ast.js";
+import type { SqlDialect, SortTargetExpr } from "../../query/compiler.js";
+import type { FieldPath, SortValueType } from "../../query/ast.js";
 import type { JsonValue } from "../../types/json.js";
 
 export class PostgresDialect implements SqlDialect {
@@ -119,6 +119,27 @@ export class PostgresDialect implements SqlDialect {
       parts.push(target);
     }
     return `jsonb_build_array(${parts.join(", ")})`;
+  }
+
+  sortTarget(path: FieldPath, sortType?: SortValueType): SortTargetExpr {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return { expr: quoteIdentifier(path.source) };
+    }
+    if (sortType === "number") {
+      return { expr: this.scalarAt(path, 0) };
+    }
+    if (sortType === "boolean") {
+      return { expr: this.scalarAt(path, true) };
+    }
+    if (sortType === "string") {
+      return { expr: this.scalarAt(path, "") };
+    }
+    const target = this.jsonbTarget(path);
+    return {
+      expr: `NULLIF(${target}, 'null'::jsonb)`,
+      wrapParam: (p) => `(${p})::jsonb`,
+      formatParam: (v) => JSON.stringify(v),
+    };
   }
 }
 

@@ -44,6 +44,9 @@ src/
 ├── core/                    # 核心门面与业务逻辑（无具体数据库原生驱动调用）
 │   ├── kvdb.ts              # KVDB 主实例：管理驱动生命周期、Table 单例缓存、TTL 清理
 │   ├── table.ts             # Table 门面：CRUD、点查、多键检索、批处理打通、RYW 读己之写拦截
+│   ├── table-batch.ts       # Table 微批刷盘协调与 RYW 内存直通助手
+│   ├── table-query.ts       # Table 查询准备、软删除投影与 explain 诊断助手
+│   ├── table-mutations.ts   # Table 补丁合并、深拷贝、TTL 换算与键校验助手
 │   ├── table-schema.ts      # 物理列/多键定义、类型检查、动态演进校验、保留字保护
 │   ├── batcher.ts           # WriteBatcher 微批聚合引擎：同 Key 折叠、操作保序、主键排序防死锁
 │   ├── key.ts               # 前缀、命名空间与用户 key 的组合与解析
@@ -54,11 +57,12 @@ src/
 │
 ├── drivers/                 # 底层驱动适配层
 │   ├── types.ts             # Driver, DriverCapabilities, SchemaTableDriver 核心契约
-│   ├── sqlite/              # SQLite 实现（基于 Node.js 原生 node:sqlite，Prepared Statement 缓存与立即事务）
-│   ├── postgres/            # PostgreSQL 实现（基于 pg，行锁升序防死锁、Keyset 分页拉取）
-│   ├── mongodb/             # MongoDB 实现（基于 mongodb 驱动，CAS 原子更新与 bulkWrite）
-│   ├── redis/               # Redis 实现（基于 ioredis，服务端原子 Lua CAS、PX TTL 与 SCAN 游标）
-│   └── mysql/               # MySQL 实现（基于 mysql2，InnoDB 行级排他锁、动态 Schema Table）
+│   ├── shared/              # 跨 SQL 驱动共享的标识符、LIKE 转义与 Keyset 游标助手
+│   ├── sqlite/              # SQLite 实现（sqlite-driver.ts + sqlite-schema-table.ts + dialect）
+│   ├── postgres/            # PostgreSQL 实现（postgres-driver.ts + postgres-schema-table.ts + dialect）
+│   ├── mongodb/             # MongoDB 实现（mongodb-driver.ts + mongo-schema-table.ts + compiler）
+│   ├── redis/               # Redis 实现（基于 ioredis，Lua CAS、原生 PubSub 与 SCAN 游标）
+│   └── mysql/               # MySQL 实现（mysql-driver.ts + mysql-schema-table.ts + dialect）
 │
 ├── query/                   # 统一查询编译器与求值引擎
 │   ├── ast.ts               # 跨后端统一抽象语法树节点定义（QueryNode）

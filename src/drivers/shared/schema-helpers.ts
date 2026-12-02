@@ -100,11 +100,28 @@ export function buildSingleSortKeysetClause(options: {
   lastSortVal: unknown;
   lastPk: string | number;
   params: unknown[];
+  wrapSortParam?: (placeholder: string) => string;
+  formatSortParam?: (value: unknown) => unknown;
 }): string {
-  const { dialect, sortExpr, pkExpr, direction, lastSortVal, lastPk, params } = options;
+  const {
+    dialect,
+    sortExpr,
+    pkExpr,
+    direction,
+    lastSortVal,
+    lastPk,
+    params,
+    wrapSortParam,
+    formatSortParam,
+  } = options;
   const bind = (val: unknown): string => {
     const idx = params.push(val);
     return dialect === "postgres" ? `$${idx}` : "?";
+  };
+  const bindSort = (val: unknown): string => {
+    const formatted = formatSortParam ? formatSortParam(val) : val;
+    const p = bind(formatted);
+    return wrapSortParam ? wrapSortParam(p) : p;
   };
   const isNull = lastSortVal === null || lastSortVal === undefined;
   const isAsc = direction === "asc";
@@ -115,14 +132,14 @@ export function buildSingleSortKeysetClause(options: {
       if (isNull) {
         return `((${sortExpr}) IS NULL AND ${pkExpr} > ${bind(lastPk)})`;
       }
-      const pSort = bind(lastSortVal);
+      const pSort = bindSort(lastSortVal);
       const pPk = bind(lastPk);
       return `((${sortExpr}) > ${pSort} OR (${sortExpr}) IS NULL OR ((${sortExpr}) = ${pSort} AND ${pkExpr} > ${pPk}))`;
     }
     if (isNull) {
       return `(((${sortExpr}) IS NULL AND ${pkExpr} > ${bind(lastPk)}) OR (${sortExpr}) IS NOT NULL)`;
     }
-    const pSort = bind(lastSortVal);
+    const pSort = bindSort(lastSortVal);
     const pPk = bind(lastPk);
     return `((${sortExpr}) < ${pSort} OR ((${sortExpr}) = ${pSort} AND ${pkExpr} > ${pPk}))`;
   }
@@ -132,16 +149,16 @@ export function buildSingleSortKeysetClause(options: {
     if (isNull) {
       return `(((${sortExpr}) IS NULL AND ${pkExpr} > ${bind(lastPk)}) OR (${sortExpr}) IS NOT NULL)`;
     }
-    const pGt = bind(lastSortVal);
-    const pEq = bind(lastSortVal);
+    const pGt = bindSort(lastSortVal);
+    const pEq = bindSort(lastSortVal);
     const pPk = bind(lastPk);
     return `((${sortExpr}) > ${pGt} OR ((${sortExpr}) = ${pEq} AND ${pkExpr} > ${pPk}))`;
   }
   if (isNull) {
     return `((${sortExpr}) IS NULL AND ${pkExpr} > ${bind(lastPk)})`;
   }
-  const pLt = bind(lastSortVal);
-  const pEq = bind(lastSortVal);
+  const pLt = bindSort(lastSortVal);
+  const pEq = bindSort(lastSortVal);
   const pPk = bind(lastPk);
   return `((${sortExpr}) < ${pLt} OR (${sortExpr}) IS NULL OR ((${sortExpr}) = ${pEq} AND ${pkExpr} > ${pPk}))`;
 }

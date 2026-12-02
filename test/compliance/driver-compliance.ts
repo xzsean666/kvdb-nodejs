@@ -275,9 +275,9 @@ export function describeDriverCompliance(label: string, makeDriver: MakeDriver):
       });
 
       it("supports select pushdown and sorted keyset findCursor cleanly", async () => {
-        await driver.set("s1", JSON.stringify({ score: 10, keep: "a", drop: "big".repeat(20) }));
+        await driver.set("s1", JSON.stringify({ score: 2, keep: "a", drop: "big".repeat(20) }));
         await driver.set("s2", JSON.stringify({ score: 30, keep: "b", drop: "big".repeat(20) }));
-        await driver.set("s3", JSON.stringify({ score: 20, keep: "c", drop: "big".repeat(20) }));
+        await driver.set("s3", JSON.stringify({ score: 10, keep: "c", drop: "big".repeat(20) }));
         await driver.set("s4", JSON.stringify({ keep: "d" })); // score null/absent
 
         const projected = await driver.find(
@@ -294,6 +294,14 @@ export function describeDriverCompliance(label: string, makeDriver: MakeDriver):
           { keep: "d" },
         ]);
 
+        const ascSorted = await driver.find(
+          parseWhere({ score: { $exists: true } }),
+          parseFindOptions({
+            sort: [{ path: "score", direction: "asc" }],
+          }),
+        );
+        expect(ascSorted.map((e) => e.key)).toEqual(["s1", "s3", "s2"]);
+
         if (driver.findCursor) {
           const streamed: string[] = [];
           for await (const e of driver.findCursor(
@@ -306,6 +314,9 @@ export function describeDriverCompliance(label: string, makeDriver: MakeDriver):
           }
           expect(streamed).toHaveLength(4);
           expect(new Set(streamed)).toEqual(new Set(["s1", "s2", "s3", "s4"]));
+          // Non-null numeric descending order must be 30 -> 10 -> 2 (not lexical "30" -> "2" -> "10")
+          const nonNullKeys = streamed.filter((k) => k !== "s4");
+          expect(nonNullKeys).toEqual(["s2", "s3", "s1"]);
         }
       });
     });

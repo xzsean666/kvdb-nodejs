@@ -6,7 +6,7 @@
 // delegated to a `SqlDialect`. SQLite and Postgres each provide one; the walker
 // is shared. This is the "per-backend visitor" from the architecture.
 
-import type { CompareOp, FieldPath, QueryNode, SortSpec } from "./ast.js";
+import type { CompareOp, FieldPath, QueryNode, SortSpec, SortValueType } from "./ast.js";
 import type { JsonValue } from "../types/json.js";
 import { KvdbQueryError } from "../core/errors.js";
 import { escapeSqlLike } from "../drivers/shared/schema-helpers.js";
@@ -14,6 +14,12 @@ import { escapeSqlLike } from "../drivers/shared/schema-helpers.js";
 export interface SqlFragment {
   sql: string;
   params: unknown[];
+}
+
+export interface SortTargetExpr {
+  expr: string;
+  wrapParam?: (placeholder: string) => string;
+  formatParam?: (value: unknown) => unknown;
 }
 
 /**
@@ -42,6 +48,8 @@ export interface SqlDialect {
   arrayAll?(path: FieldPath, values: JsonValue[], params: unknown[]): string;
   /** Optional SQL expression returning projected JSON array `[isObj, rawIfNotObj, exists0, val0, ...]`. */
   selectValueExpr?(paths: FieldPath[], valueCol?: string): string;
+  /** Optional type-aware sort expression & parameter wrapper for ORDER BY / Keyset cursors. */
+  sortTarget?(path: FieldPath, sortType?: SortValueType): SortTargetExpr;
 }
 
 /** Compile a WHERE AST into an SQL fragment with positional params. */
@@ -54,7 +62,12 @@ export function compileWhere(node: QueryNode, dialect: SqlDialect): SqlFragment 
 /** Compile sort specs into an ORDER BY clause (without the keyword). */
 export function compileOrderBy(sort: SortSpec[], dialect: SqlDialect): string {
   return sort
-    .map((spec) => `${dialect.scalarAt(spec.path)} ${spec.direction === "desc" ? "DESC" : "ASC"}`)
+    .map((spec) => {
+      const expr = dialect.sortTarget
+        ? dialect.sortTarget(spec.path, spec.type).expr
+        : dialect.scalarAt(spec.path);
+      return `${expr} ${spec.direction === "desc" ? "DESC" : "ASC"}`;
+    })
     .join(", ");
 }
 

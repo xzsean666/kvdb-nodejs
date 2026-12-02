@@ -49,10 +49,14 @@ export type QueryNode =
   /** Matches everything; produced by an empty `where`. */
   | { kind: "true" };
 
+/** Expected scalar type hint for JSON field sorting on SQL backends. */
+export type SortValueType = "string" | "number" | "boolean";
+
 /** Sort direction for a single field. */
 export interface SortSpec {
   path: FieldPath;
   direction: "asc" | "desc";
+  type?: SortValueType;
 }
 
 /** Options accompanying a `find` (already parsed from the user query document). */

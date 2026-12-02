@@ -97,6 +97,28 @@ runIntegration("Redis Driver and KVDB Integration (set KVDB_TEST_REDIS_URL to ru
     const finalVal = await counter.get("counter");
     expect(finalVal?.count).toBe(20);
   });
+
+  it("delivers cross-instance PubSub messages over native Redis PUBLISH/SUBSCRIBE", async () => {
+    const db2 = new KVDB({
+      driver: "redis",
+      url: REDIS_URL!,
+      tablePrefix: "test_kvdb",
+    });
+    try {
+      const receivedByDb2: unknown[] = [];
+      const sub = await db2.pubsub().subscribe("orders", (payload) => {
+        receivedByDb2.push(payload);
+      });
+
+      await db.pubsub().publish("orders", { orderId: "ord_123", amount: 99 });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(receivedByDb2).toEqual([{ orderId: "ord_123", amount: 99 }]);
+      await sub.unsubscribe();
+    } finally {
+      await db2.close();
+    }
+  });
 });
 
 runIntegration("RedisStore standalone Cache subsystem (set KVDB_TEST_REDIS_URL to run)", () => {

@@ -20,6 +20,7 @@ import type {
   QueryNode,
   FindOptions,
   SortSpec,
+  SortValueType,
 } from "./ast.js";
 import type { JsonValue } from "../types/json.js";
 import { KvdbQueryError } from "../core/errors.js";
@@ -327,7 +328,7 @@ function asObject(op: string, value: unknown): Record<string, unknown> {
 
 /** Parse sort specs from the user query into AST SortSpecs. */
 export function parseSort(
-  sort: { path: string; direction?: "asc" | "desc" }[] | undefined,
+  sort: { path: string; direction?: "asc" | "desc"; type?: SortValueType }[] | undefined,
   knownSchema?: TableSchema | MultiKeySchema | Set<string>,
 ): SortSpec[] | undefined {
   if (sort === undefined) return undefined;
@@ -341,6 +342,14 @@ export function parseSort(
     }
     if (spec.direction !== undefined && spec.direction !== "asc" && spec.direction !== "desc") {
       throw new KvdbQueryError(`Invalid sort direction: ${JSON.stringify(spec.direction)}`);
+    }
+    if (
+      spec.type !== undefined &&
+      spec.type !== "string" &&
+      spec.type !== "number" &&
+      spec.type !== "boolean"
+    ) {
+      throw new KvdbQueryError(`Invalid sort type: ${JSON.stringify(spec.type)}`);
     }
     const root = spec.path.split(".")[0]!;
     let path: FieldPath;
@@ -375,10 +384,9 @@ export function parseSort(
     } else {
       path = parsePath(spec.path);
     }
-    return {
-      path,
-      direction: spec.direction ?? "asc",
-    };
+    return spec.type !== undefined
+      ? { path, direction: spec.direction ?? "asc", type: spec.type }
+      : { path, direction: spec.direction ?? "asc" };
   });
 }
 
@@ -387,7 +395,7 @@ export function parseFindOptions(
   query: {
     limit?: number;
     offset?: number;
-    sort?: { path: string; direction?: "asc" | "desc" }[];
+    sort?: { path: string; direction?: "asc" | "desc"; type?: SortValueType }[];
     select?: string[];
     yieldEvery?: number;
   },

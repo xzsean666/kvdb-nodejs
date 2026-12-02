@@ -172,6 +172,10 @@ export class RedisDriver implements Driver {
     supportsPrefixScan: true,
   };
 
+  private subClient: Redis | undefined;
+  private subConnectPromise: Promise<Redis> | undefined;
+  private readonly subChannels = new Map<string, Set<(message: string) => void>>();
+
   constructor(
     private readonly client: Redis,
     private readonly prefix: string,
@@ -243,19 +247,32 @@ export class RedisDriver implements Driver {
     const now = Date.now();
     for (let i = 0; i < physicalKeys.length; i += CHUNK_SIZE) {
       const chunk = physicalKeys.slice(i, i + CHUNK_SIZE);
-      const values = await this.client.mget(chunk);
-      const pttlPipe = this.client.pipeline();
-      for (const k of chunk) {
-        pttlPipe.pttl(k);
+      const pipe = this.client.pipeline() as any;
+      let values: (string | null)[];
+      let pttlOffset = 0;
+      let results: [Error | null, unknown][] | null;
+
+      if (typeof pipe.mget === "function") {
+        pipe.mget(chunk);
+        for (const k of chunk) pipe.pttl(k);
+        results = await pipe.exec();
+        const mgetEntry = results?.[0];
+        if (mgetEntry?.[0]) throw mgetEntry[0];
+        values = (mgetEntry?.[1] as (string | null)[] | undefined) ?? [];
+        pttlOffset = 1;
+      } else {
+        values = await this.client.mget(chunk);
+        for (const k of chunk) pipe.pttl(k);
+        results = await pipe.exec();
       }
-      const pttlResults = await pttlPipe.exec();
+
       for (let j = 0; j < chunk.length; j++) {
         const val = values[j];
         if (val === null || val === undefined) {
           out.push(undefined);
           continue;
         }
-        const pttlEntry = pttlResults?.[j];
+        const pttlEntry = results?.[j + pttlOffset];
         const pttl = pttlEntry && !pttlEntry[0] ? Number(pttlEntry[1]) : -1;
         out.push({
           value: val,
@@ -587,11 +604,87 @@ export class RedisDriver implements Driver {
     };
   }
 
+  private async ensureSubClient(): Promise<Redis> {
+    if (this.subClient) return this.subClient;
+    if (!this.subConnectPromise) {
+      this.subConnectPromise = (async () => {
+        const sub = this.client.duplicate({
+          enableOfflineQueue: true,
+        });
+        sub.on("error", () => {
+          // Suppress unhandled error event on subscriber client
+        });
+        sub.on("message", (channel: string, message: string) => {
+          const handlers = this.subChannels.get(channel);
+          if (!handlers || handlers.size === 0) return;
+          for (const h of [...handlers]) {
+            try {
+              h(message);
+            } catch {
+              // Isolate subscriber errors
+            }
+          }
+        });
+        if (sub.status === "wait") {
+          await sub.connect();
+        }
+        this.subClient = sub;
+        return sub;
+      })().catch((err) => {
+        this.subConnectPromise = undefined;
+        throw err;
+      });
+    }
+    return this.subConnectPromise;
+  }
+
+  async nativePublish(channel: string, message: string): Promise<number> {
+    const fullChan = this.fullKey(`__pubsub:${channel}`);
+    return this.client.publish(fullChan, message);
+  }
+
+  async nativeSubscribe(
+    channel: string,
+    onMessage: (message: string) => void,
+  ): Promise<() => Promise<void>> {
+    const fullChan = this.fullKey(`__pubsub:${channel}`);
+    const sub = await this.ensureSubClient();
+    let handlers = this.subChannels.get(fullChan);
+    const isFirst = !handlers || handlers.size === 0;
+    if (!handlers) {
+      handlers = new Set();
+      this.subChannels.set(fullChan, handlers);
+    }
+    handlers.add(onMessage);
+    if (isFirst) {
+      await sub.subscribe(fullChan);
+    }
+
+    return async () => {
+      const current = this.subChannels.get(fullChan);
+      if (!current) return;
+      current.delete(onMessage);
+      if (current.size === 0) {
+        this.subChannels.delete(fullChan);
+        await this.subClient?.unsubscribe(fullChan).catch(() => {});
+      }
+    };
+  }
+
   raw(): Redis {
     return this.client;
   }
 
   async close(): Promise<void> {
+    this.subChannels.clear();
+    if (this.subClient) {
+      const sub = this.subClient;
+      this.subClient = undefined;
+      this.subConnectPromise = undefined;
+      await sub.quit().catch(() => {
+        sub.disconnect();
+      });
+    }
     if (this.ownsClient) {
       await this.client.quit().catch(() => {
         this.client.disconnect();
