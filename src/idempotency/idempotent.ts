@@ -11,14 +11,35 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_RETRY_INTERVAL_MS = 100;
 
 export class IdempotencyManager {
+  private readonly db: KVDB;
+  private readonly defaultTableName: string;
   private readonly table: Table<IdempotencyRecord>;
+  private readonly customTables = new Map<string, Table<IdempotencyRecord>>();
 
   constructor(db: KVDB, tableName: string = DEFAULT_IDEMPOTENCY_TABLE) {
+    this.db = db;
+    this.defaultTableName = tableName;
     this.table = db.table<IdempotencyRecord>(tableName, {
       autoBatch: false,
       cache: false,
       internal: true,
     });
+  }
+
+  private getTable(tableName?: string): Table<IdempotencyRecord> {
+    if (!tableName || tableName === this.defaultTableName) {
+      return this.table;
+    }
+    let custom = this.customTables.get(tableName);
+    if (!custom) {
+      custom = this.db.table<IdempotencyRecord>(tableName, {
+        autoBatch: false,
+        cache: false,
+        internal: true,
+      });
+      this.customTables.set(tableName, custom);
+    }
+    return custom;
   }
 
   /**
@@ -43,11 +64,13 @@ export class IdempotencyManager {
     if (!Number.isFinite(retryIntervalMs) || retryIntervalMs <= 0) {
       throw new KvdbIdempotencyError("Idempotency retryIntervalMs must be a positive finite number");
     }
+    const targetTable = this.getTable(options.tableName);
+    const pendingTtlMs = Math.max(ttlMs, timeoutMs + 5000);
     const startTime = Date.now();
 
     while (true) {
       // 1. Fast read path: if already resolved, return immediately without write contention
-      const cached = await this.table.get(key);
+      const cached = await targetTable.get(key);
       if (cached?.status === "resolved") {
         return cached.result as T;
       }
@@ -58,7 +81,7 @@ export class IdempotencyManager {
       let existingRecord: IdempotencyRecord | undefined;
 
       try {
-        await this.table.update(
+        await targetTable.update(
           key,
           (curr) => {
             const now = Date.now();
@@ -72,7 +95,7 @@ export class IdempotencyManager {
             existingRecord = curr;
             throw new Error("__KVDB_IDEMPOTENT_BUSY__");
           },
-          { upsert: true, ttlMs },
+          { upsert: true, ttlMs: pendingTtlMs },
         );
         claimed = true;
       } catch (err: any) {
@@ -86,32 +109,14 @@ export class IdempotencyManager {
       }
 
       if (claimed) {
+        let result: T;
         try {
-          const result = await fn();
-          await this.table
-            .update(
-              key,
-              (curr) => {
-                if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
-                  throw new Error("__KVDB_CLAIM_LOST__");
-                }
-                return {
-                  status: "resolved",
-                  result,
-                  createdAt: Date.now(),
-                };
-              },
-              { ttlMs },
-            )
-            .catch((err: any) => {
-              if (err?.message !== "__KVDB_CLAIM_LOST__") throw err;
-            });
-          return result;
+          result = await fn();
         } catch (err: any) {
           const errMsg = err?.message ?? String(err);
           const rejectedTtl = Math.min(ttlMs, 10_000);
           // Mark as rejected only if we still own the pending claim
-          await this.table
+          await targetTable
             .update(
               key,
               (curr) => {
@@ -129,6 +134,27 @@ export class IdempotencyManager {
             .catch(() => {});
           throw err;
         }
+
+        // Persist resolved result outside fn() error handler so a storage failure never marks a succeeded execution as rejected
+        await targetTable
+          .update(
+            key,
+            (curr) => {
+              if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
+                throw new Error("__KVDB_CLAIM_LOST__");
+              }
+              return {
+                status: "resolved",
+                result,
+                createdAt: Date.now(),
+              };
+            },
+            { ttlMs },
+          )
+          .catch((err: any) => {
+            if (err?.message !== "__KVDB_CLAIM_LOST__") throw err;
+          });
+        return result;
       }
 
       // 3. Competing caller path: if existing execution was resolved, return result
@@ -143,7 +169,7 @@ export class IdempotencyManager {
           await new Promise((resolve) => setTimeout(resolve, nextSleep));
         }
 
-        const pollRec = await this.table.get(key);
+        const pollRec = await targetTable.get(key);
         if (pollRec?.status === "resolved") {
           return pollRec.result as T;
         }

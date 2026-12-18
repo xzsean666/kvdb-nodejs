@@ -3,17 +3,17 @@
 export const SOFT_DELETE_WRAPPER_KEY = "__kvdb_soft_deleted_wrapper";
 
 export function isSoftDeletedValue(value: unknown): boolean {
-  return (
-    value !== undefined &&
-    value !== null &&
-    typeof value === "object" &&
-    (value as Record<string, unknown>)._deletedAt !== undefined
-  );
+  if (value === undefined || value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  if (!Object.hasOwn(value, "_deletedAt")) return false;
+  const deletedAt = (value as Record<string, unknown>)._deletedAt;
+  return deletedAt !== undefined && deletedAt !== null;
 }
 
 /**
  * Wrap or mark a stored value with `_deletedAt`.
- * - Plain objects (not arrays, not already carrying `_value` wrapper ambiguity) receive `_deletedAt` in-place.
+ * - Plain objects (not arrays, not already carrying `_value` or `_deletedAt` ambiguity) receive `_deletedAt` in-place.
  * - Primitives, arrays, and objects that already contain `_value` or `_deletedAt` use an explicit wrapper flag.
  */
 export function markSoftDeleted<T>(value: T, deletedAt = Date.now()): T {
@@ -22,6 +22,7 @@ export function markSoftDeleted<T>(value: T, deletedAt = Date.now()): T {
     typeof value === "object" &&
     !Array.isArray(value) &&
     !Object.hasOwn(value, "_value") &&
+    !Object.hasOwn(value, "_deletedAt") &&
     !Object.hasOwn(value, SOFT_DELETE_WRAPPER_KEY)
   ) {
     return { ...(value as Record<string, unknown>), _deletedAt: deletedAt } as T;

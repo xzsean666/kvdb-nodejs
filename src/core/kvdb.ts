@@ -9,7 +9,7 @@
 // factory, connection, and cache.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Driver, DriverFactory } from "../drivers/types.js";
+import type { Driver, DriverCapabilities, DriverFactory, ProviderName } from "../drivers/types.js";
 import { SqliteDriverFactory } from "../drivers/sqlite/sqlite-driver.js";
 import { PostgresDriverFactory } from "../drivers/postgres/postgres-driver.js";
 import { MongoDriverFactory } from "../drivers/mongodb/mongodb-driver.js";
@@ -29,6 +29,7 @@ import type {
   KeyDefinition,
   TableIndexDefinition,
   MultiKeyIndexDefinition,
+  InferSchemaColumns,
 } from "./table-schema.js";
 import { schemasEqual } from "./table-schema.js";
 import { resolveAutoBatchOptions } from "./batcher.js";
@@ -45,15 +46,39 @@ import type { IdempotentOptions } from "../idempotency/types.js";
 import { PubSubManager } from "../pubsub/pubsub.js";
 import type { PubSubOptions } from "../pubsub/types.js";
 import { MetricsCollector } from "../metrics/metrics.js";
-import type { DatabaseMetrics } from "../metrics/types.js";
+import type { DatabaseMetrics, SlowQueryHandler } from "../metrics/types.js";
 
 
 /** Driver names accepted in config (mirrors docs/SPEC.md and the README). */
 export type KVDBDriverName = "sqlite" | "postgresql" | "mongodb" | "redis" | "mysql";
 
+/** Unified connection pool shortcuts mapped across SQL/Mongo/Redis drivers. */
+export interface KVDBPoolConfig {
+  maxConnections?: number;
+  connectTimeoutMs?: number;
+  idleTimeoutMs?: number;
+}
+
+export interface KvdbStatsSnapshot {
+  provider: ProviderName;
+  closed: boolean;
+  capabilities: DriverCapabilities;
+  tables: Array<{
+    name: string;
+    isInternal: boolean;
+    softDelete: boolean;
+    pendingWrites: number;
+    hasSchema: boolean;
+  }>;
+  pendingWrites: number;
+  activeWorkers: number;
+  metrics: DatabaseMetrics;
+}
+
 export interface KVDBOptions {
-  driver: KVDBDriverName;
-  /** Connection string (Postgres/Mongo) or file path (SQLite). */
+  /** Driver backend. Optional when `url` is provided (inferred from URL scheme; defaults to "sqlite"). */
+  driver?: KVDBDriverName;
+  /** Connection string (Postgres/Mongo/MySQL/Redis) or file path / ":memory:" (SQLite). */
   url?: string;
   /** Prefix applied to every physical key/table. Default "". */
   tablePrefix?: string;
@@ -87,6 +112,12 @@ export interface KVDBOptions {
    * Passed through to the underlying pool or client.
    */
   pool?: Record<string, unknown>;
+  /** Unified cross-driver pool sizing & timeout shortcuts (overridden by `pool` if duplicated). */
+  poolConfig?: KVDBPoolConfig;
+  /** Threshold in milliseconds above which slow operations invoke `onSlowQuery`. */
+  slowQueryMs?: number;
+  /** Callback invoked when read/write/delete operations exceed `slowQueryMs`. */
+  onSlowQuery?: SlowQueryHandler;
   /**
    * Automatically register process exit hooks (SIGTERM, SIGINT, beforeExit)
    * to guarantee in-memory batches are flushed and connections cleanly closed.
@@ -135,20 +166,32 @@ export class KVDB {
   private driverPromise: Promise<Driver> | undefined;
   private cleanupTimer: ReturnType<typeof setInterval> | undefined;
   private exitHookRegistered = false;
+  private closing = false;
   private closed = false;
   private closePromise: Promise<void> | undefined;
   private readonly boundShutdown = () => {
     void this.close();
   };
 
-  constructor(options: KVDBOptions) {
+  constructor(options: KVDBOptions = {}) {
     if (
       options.ttlCleanupIntervalMs !== undefined &&
       (!Number.isFinite(options.ttlCleanupIntervalMs) || options.ttlCleanupIntervalMs <= 0)
     ) {
       throw new KvdbConfigError("ttlCleanupIntervalMs must be a positive finite number");
     }
-    this.factory = createDriverFactory(options);
+    if (
+      options.slowQueryMs !== undefined &&
+      (!Number.isFinite(options.slowQueryMs) || options.slowQueryMs < 0)
+    ) {
+      throw new KvdbConfigError("slowQueryMs must be a non-negative finite number");
+    }
+    const resolvedDriver = options.driver ?? (options.url ? detectDriverFromUrl(options.url) : "sqlite");
+    const resolvedOptions: KVDBOptions & { driver: KVDBDriverName } = {
+      ...options,
+      driver: resolvedDriver,
+    };
+    this.factory = createDriverFactory(resolvedOptions);
     this.tablePrefix = options.tablePrefix ?? "";
     this.cache = options.cache ? toCache(options.cache) : undefined;
     this.hooks = new HookRuntime();
@@ -156,9 +199,26 @@ export class KVDB {
     this.autoIndex = resolveAutoIndex(options.autoIndex);
     this.ttlCleanupIntervalMs = options.ttlCleanupIntervalMs;
     this.autoBatch = options.autoBatch;
+    if (options.onSlowQuery) {
+      this.metrics.configureSlowQuery(options.slowQueryMs ?? 100, options.onSlowQuery);
+    }
     if (options.gracefulShutdown) {
       this.registerShutdownHooks();
     }
+  }
+
+  /**
+   * Convenience factory that opens a KVDB instance directly from a connection URL,
+   * file path (e.g. "./app.db"), ":memory:", or full KVDBOptions object.
+   */
+  static open(
+    urlOrOptions: string | KVDBOptions = ":memory:",
+    overrides: Omit<KVDBOptions, "url"> = {},
+  ): KVDB {
+    if (typeof urlOrOptions === "string") {
+      return new KVDB({ ...overrides, url: urlOrOptions });
+    }
+    return new KVDB({ ...urlOrOptions, ...overrides });
   }
 
   /** Register OS process signal listeners (SIGTERM, SIGINT, beforeExit) for clean shutdown. */
@@ -184,11 +244,18 @@ export class KVDB {
     namespace: string,
     options: TableOptions<Columns> = {},
   ): Table<Value, Columns> {
+    if (this.closed || this.closing) {
+      throw new KvdbConnectionError("KVDB instance is closed");
+    }
     const isInternal = Boolean(options.internal) || namespace.startsWith("_kvdb_") || namespace.startsWith("__kvdb_");
     const cached = this.tableCache.get(namespace);
     if (cached) {
-      if (isInternal && !cached.isInternal) {
-        throw new KvdbConfigError(`Table "${namespace}" cannot be reopened as an internal table.`);
+      if (isInternal !== cached.isInternal) {
+        throw new KvdbConfigError(
+          isInternal
+            ? `Table "${namespace}" cannot be reopened as an internal table.`
+            : `Table "${namespace}" is an internal coordination table and cannot be opened as a user table.`,
+        );
       }
       if (options.schema) {
         if (!cached.schema) {
@@ -235,6 +302,24 @@ export class KVDB {
     });
     this.tableCache.set(namespace, tbl);
     return tbl;
+  }
+
+  /**
+   * Open a strongly-typed table bound to a `defineSchema()` or schema definition,
+   * automatically inferring physical column types in TypeScript.
+   */
+  schemaTable<
+    Value = JsonValue,
+    S extends MultiKeySchema<any, any> | TableSchema<any> = MultiKeySchema<any, any>,
+  >(
+    namespace: string,
+    schema: S,
+    options: Omit<TableOptions<InferSchemaColumns<S>>, "schema"> = {},
+  ): Table<Value, InferSchemaColumns<S>> {
+    return this.table<Value, InferSchemaColumns<S>>(namespace, {
+      ...options,
+      schema,
+    });
   }
 
   /** Dynamically alter an existing schema table: add keys and/or indexes. */
@@ -285,6 +370,9 @@ export class KVDB {
     name: string,
     options?: QueueOptions,
   ): Queue<Payload, Result> {
+    if (this.closed || this.closing) {
+      throw new KvdbConnectionError("KVDB instance is closed");
+    }
     const existing = this.queueCache.get(name);
     if (existing) {
       return existing as Queue<Payload, Result>;
@@ -386,21 +474,22 @@ export class KVDB {
     const effectiveName = this.tablePrefix ? `${this.tablePrefix}${name}` : name;
     if (table) {
       await table.flush().catch(() => {});
+    }
+    const driver = await this.getDriver();
+    const dropped = driver.dropSchemaTable
+      ? (await driver.dropSchemaTable(effectiveName), true)
+      : false;
+    if (dropped && table) {
       if (table.cache && table.cache !== this.cache) {
         await table.cache.close().catch(() => {});
       }
       this.tableCache.delete(name);
     }
-    if (this.cache) {
+    if (dropped && this.cache) {
       await this.cache.deleteByPrefix(`schema:${this.tablePrefix}${effectiveName}:`).catch(() => {});
       await this.cache.delete(`_qce:${this.tablePrefix}${name}`).catch(() => {});
     }
-    const driver = await this.getDriver();
-    if (driver.dropSchemaTable) {
-      await driver.dropSchemaTable(effectiveName);
-      return true;
-    }
-    return false;
+    return dropped;
   }
 
   /** Delete all currently-expired entries across the backend; returns the count. */
@@ -427,10 +516,42 @@ export class KVDB {
     );
   }
 
+  /** Inspect static & negotiated capabilities of the configured storage driver. */
+  capabilities(): DriverCapabilities {
+    return { ...this.factory.capabilities };
+  }
+
+  /** Snapshot current runtime statistics across active tables, queues, and metrics. */
+  stats(): KvdbStatsSnapshot {
+    const tables = Array.from(this.tableCache.entries()).map(([name, table]) => ({
+      name,
+      isInternal: table.isInternal,
+      softDelete: table.softDeleteEnabled,
+      pendingWrites: table.pendingBatchCount,
+      hasSchema: Boolean(table.schema),
+    }));
+    const pendingWrites = tables.reduce((sum, item) => sum + item.pendingWrites, 0);
+    return {
+      provider: this.factory.provider,
+      closed: this.closed || this.closing,
+      capabilities: this.capabilities(),
+      tables,
+      pendingWrites,
+      activeWorkers: this.activeWorkers.size,
+      metrics: this.metrics.getMetrics(),
+    };
+  }
+
+  /** Native `await using db = KVDB.open(...)` cleanup support. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
   async close(): Promise<void> {
     if (this.closePromise) {
       return this.closePromise;
     }
+    this.closing = true;
     this.closePromise = (async () => {
       this.unregisterShutdownHooks();
       if (this.cleanupTimer !== undefined) {
@@ -452,8 +573,9 @@ export class KVDB {
       );
       this.closed = true;
 
-      // Close any table-level caches
+      // Discard any lingering batch timers/entries before clearing tables
       for (const table of this.tableCache.values()) {
+        table.discardPendingBatch(new KvdbConnectionError("KVDB instance is closed"));
         if (table.cache && table.cache !== this.cache) {
           await table.cache.close().catch(() => {});
         }
@@ -546,11 +668,12 @@ export class KVDB {
   }
 }
 
-function createDriverFactory(options: KVDBOptions): DriverFactory {
+function createDriverFactory(options: KVDBOptions & { driver: KVDBDriverName }): DriverFactory {
+  const mergedPool = mergePoolConfig(options.driver, options.poolConfig, options.pool);
   switch (options.driver) {
     case "sqlite":
       return new SqliteDriverFactory({
-        url: options.url,
+        url: options.url ? normalizeSqliteUrl(options.url) : undefined,
         table: options.table,
         indexes: options.indexes,
       });
@@ -562,7 +685,7 @@ function createDriverFactory(options: KVDBOptions): DriverFactory {
         url: options.url,
         table: options.table,
         indexes: options.indexes,
-        poolOptions: options.pool,
+        poolOptions: mergedPool,
       });
     case "mongodb":
       if (options.url === undefined) {
@@ -572,12 +695,12 @@ function createDriverFactory(options: KVDBOptions): DriverFactory {
         url: options.url,
         collection: options.table,
         indexes: options.indexes,
-        clientOptions: options.pool,
+        clientOptions: mergedPool,
       });
     case "redis":
       return new RedisDriverFactory({
         url: options.url,
-        redisOptions: options.pool,
+        redisOptions: mergedPool,
       });
     case "mysql":
       if (options.url === undefined) {
@@ -587,13 +710,71 @@ function createDriverFactory(options: KVDBOptions): DriverFactory {
         url: options.url,
         table: options.table,
         indexes: options.indexes,
-        poolOptions: options.pool as any,
+        poolOptions: mergedPool as any,
       });
     default: {
       const unknown: never = options.driver;
       throw new KvdbConfigError(`Unknown driver: ${JSON.stringify(unknown)}`);
     }
   }
+}
+
+export function detectDriverFromUrl(url: string): KVDBDriverName {
+  const trimmed = url.trim().toLowerCase();
+  if (trimmed.startsWith("postgres://") || trimmed.startsWith("postgresql://")) {
+    return "postgresql";
+  }
+  if (trimmed.startsWith("mysql://") || trimmed.startsWith("mysql2://") || trimmed.startsWith("mariadb://")) {
+    return "mysql";
+  }
+  if (trimmed.startsWith("mongodb://") || trimmed.startsWith("mongodb+srv://")) {
+    return "mongodb";
+  }
+  if (trimmed.startsWith("redis://") || trimmed.startsWith("rediss://")) {
+    return "redis";
+  }
+  return "sqlite";
+}
+
+function normalizeSqliteUrl(url: string): string {
+  const trimmed = url.trim();
+  if (trimmed === "sqlite::memory:" || trimmed === "sqlite://:memory:") {
+    return ":memory:";
+  }
+  if (trimmed.startsWith("sqlite://")) {
+    return trimmed.slice("sqlite://".length);
+  }
+  if (trimmed.startsWith("sqlite:")) {
+    return trimmed.slice("sqlite:".length);
+  }
+  return url;
+}
+
+function mergePoolConfig(
+  driver: KVDBDriverName,
+  shortcut?: KVDBPoolConfig,
+  rawPool?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!shortcut && !rawPool) return undefined;
+  const mapped: Record<string, unknown> = {};
+  if (shortcut) {
+    if (driver === "postgresql") {
+      if (shortcut.maxConnections !== undefined) mapped.max = shortcut.maxConnections;
+      if (shortcut.connectTimeoutMs !== undefined) mapped.connectionTimeoutMillis = shortcut.connectTimeoutMs;
+      if (shortcut.idleTimeoutMs !== undefined) mapped.idleTimeoutMillis = shortcut.idleTimeoutMs;
+    } else if (driver === "mysql") {
+      if (shortcut.maxConnections !== undefined) mapped.connectionLimit = shortcut.maxConnections;
+      if (shortcut.connectTimeoutMs !== undefined) mapped.connectTimeout = shortcut.connectTimeoutMs;
+      if (shortcut.idleTimeoutMs !== undefined) mapped.idleTimeout = shortcut.idleTimeoutMs;
+    } else if (driver === "mongodb") {
+      if (shortcut.maxConnections !== undefined) mapped.maxPoolSize = shortcut.maxConnections;
+      if (shortcut.connectTimeoutMs !== undefined) mapped.connectTimeoutMS = shortcut.connectTimeoutMs;
+      if (shortcut.idleTimeoutMs !== undefined) mapped.maxIdleTimeMS = shortcut.idleTimeoutMs;
+    } else if (driver === "redis") {
+      if (shortcut.connectTimeoutMs !== undefined) mapped.connectTimeout = shortcut.connectTimeoutMs;
+    }
+  }
+  return { ...mapped, ...rawPool };
 }
 
 function toCache(value: CacheOptions | Cache): Cache {
@@ -605,13 +786,20 @@ function resolveAutoIndex(
 ): AutoIndexManager | undefined {
   if (!option) return undefined;
   const threshold = option === true ? 25 : option.threshold;
+  if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0) {
+    throw new KvdbConfigError("autoIndex.threshold must be a positive finite number");
+  }
   return new AutoIndexManager(threshold);
 }
 
 function redactConnectionCredentials(message: string): string {
   return message
-    // URL userinfo: scheme://[user]:password@host (handles empty user and special chars in password)
-    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\s/@]*:)[^\s@]*@/g, "$1***@")
+    // URL userinfo: scheme://[user:password|token]@host (preserves user: or : prefix)
+    .replace(
+      /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:\s/@]*:)?[^\s]+@([^\s/@]+)/g,
+      (_, scheme: string, userPart: string | undefined, host: string) =>
+        `${scheme}${userPart ?? ""}***@${host}`,
+    )
     // Query parameters or key=value credentials (password=, pass=, token=, secret=, auth=)
-    .replace(/([?&;\s](?:password|pass|pwd|token|secret|auth)=)[^\s&;]+/gi, "$1***");
+    .replace(/((?:^|[?&;\s"'])(?:password|pass|pwd|token|secret|auth)\s*[=:]\s*["']?)[^\s&;"']+/gi, "$1***");
 }

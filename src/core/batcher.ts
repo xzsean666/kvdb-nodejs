@@ -85,8 +85,10 @@ export interface BatchSetItem<V = unknown> {
   key: string | number;
   value: V;
   keys?: Record<string, unknown>;
+  autoSyncKeys?: boolean;
   ttlMs?: number;
   enqueuedAt?: number;
+  skipCache?: boolean;
 }
 
 export interface BatchOpItem<V = unknown> {
@@ -116,6 +118,10 @@ export interface BatchFlushResult {
    * Set of keys that actually existed and were deleted in the database.
    */
   deletedKeys?: Set<string | number>;
+  /**
+   * Per-operation deleted indices (used in sequential `coalesce: false` mode).
+   */
+  deletedOpIndices?: Set<number>;
 }
 
 export type FlushHandler<V = unknown> = (
@@ -213,15 +219,18 @@ export class WriteBatcher<V = unknown> {
         const existing = this.pendingMap.get(strKey);
         if (existing) {
           if (existing.type === "delete") {
-            // Prior delete in the same window is superseded by this set; resolve pending deletes as false.
-            for (const prevResolve of existing.resolves) {
-              prevResolve(false);
-            }
+            // Prior delete in the same window is superseded by this set; resolve prior handlers
+            // only once this batch actually commits (and propagate errors if flush fails).
+            const priorResolves = existing.resolves;
+            const priorHadSet = Boolean(existing.hadPriorSetInSameWindow);
             existing.type = "set";
             existing.hadPriorSetInSameWindow = false;
             existing.item = cleanItem;
-            existing.resolves = [resolve];
-            existing.rejects = [reject];
+            existing.resolves = [
+              ...priorResolves.map((prevResolve) => () => prevResolve(priorHadSet)),
+              resolve,
+            ];
+            existing.rejects.push(reject);
           } else {
             existing.type = "set";
             // Incremental shallow merge for multi-key columns
@@ -232,8 +241,9 @@ export class WriteBatcher<V = unknown> {
             existing.item = {
               ...cleanItem,
               keys: mergedKeys,
-              ttlMs: cleanItem.ttlMs !== undefined ? cleanItem.ttlMs : existing.item?.ttlMs,
+              ttlMs: cleanItem.ttlMs,
               enqueuedAt: cleanItem.enqueuedAt,
+              skipCache: Boolean(existing.item?.skipCache && cleanItem.skipCache),
             };
             existing.resolves.push(resolve);
             existing.rejects.push(reject);
@@ -490,23 +500,29 @@ export class WriteBatcher<V = unknown> {
         result && typeof result === "object" && result.deletedKeys
           ? result.deletedKeys
           : undefined;
+      const deletedIndices =
+        result && typeof result === "object" && result.deletedOpIndices
+          ? result.deletedOpIndices
+          : undefined;
 
-      for (const op of snapshot) {
+      for (let i = 0; i < snapshot.length; i++) {
+        const op = snapshot[i]!;
         if (op.type === "set") {
           for (const resolve of op.resolves) resolve();
         } else if (op.type === "delete") {
           const wasDeleted =
-            op.hadPriorSetInSameWindow || (deletedSet ? deletedSet.has(op.key) : true);
+            op.hadPriorSetInSameWindow ||
+            (deletedIndices ? deletedIndices.has(i) : deletedSet ? deletedSet.has(op.key) : true);
           for (const resolve of op.resolves) resolve(wasDeleted);
         }
       }
-      this.completedSeq = batchSeq;
+      this.completedSeq = Math.max(this.completedSeq, batchSeq);
     } catch (err) {
       // Zero Error Swallowing: propagate error to every single caller in this batch
       for (const op of snapshot) {
         for (const reject of op.rejects) reject(err);
       }
-      this.completedSeq = batchSeq;
+      this.completedSeq = Math.max(this.completedSeq, batchSeq);
       // Re-throw so callers awaiting table.flush() will never silently swallow errors!
       throw err;
     } finally {
@@ -515,14 +531,7 @@ export class WriteBatcher<V = unknown> {
 
       // If more items accumulated during execution, schedule follow-up flush
       if (this.pendingCount > 0) {
-        if (this.pendingCount >= this.maxBatchSize) {
-          void this.triggerFlush();
-        } else if (!this.timer) {
-          this.timer = setTimeout(() => {
-            this.timer = null;
-            void this.triggerFlush();
-          }, this.maxWaitMs);
-        }
+        this.checkFlushConditions();
       }
     }
   }

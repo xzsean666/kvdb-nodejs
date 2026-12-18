@@ -48,6 +48,8 @@ export interface QueryExplainResult {
     paramsCount?: number;
     mongoFilter?: Record<string, unknown>;
   };
+  /** Actionable optimization hints derived from backend capabilities and query shape. */
+  hints?: string[];
 }
 
 export interface QueryCacheOptions {
@@ -81,13 +83,21 @@ export async function prepareSchemaQuery(
   namespace: string,
   hooks: HookRuntime,
 ): Promise<{ whereNode: QueryNode; findOpts: FindOptions }> {
-  const effective = withSoftDeleteSelect(query, softDeleteEnabled);
+  const mergedColumns =
+    query.where?.columns && typeof query.where.columns === "object" && !Array.isArray(query.where.columns) && query.columns
+      ? { ...(query.where.columns as Record<string, unknown>), ...query.columns }
+      : (query.columns ?? (query.where?.columns as Record<string, unknown> | undefined));
   const mergedWhere = {
-    ...(effective.where ?? {}),
-    ...(effective.columns ? { columns: effective.columns } : {}),
+    ...(query.where ?? {}),
+    ...(mergedColumns ? { columns: mergedColumns } : {}),
   };
   const whereParsed = parseSchemaWhere(mergedWhere, schema);
-  const findOpts = parseFindOptions(effective, schema);
+  const baseOpts = parseFindOptions(query, schema);
+  const effective = withSoftDeleteSelect(query, softDeleteEnabled);
+  const findOpts =
+    effective.select && effective.select !== query.select
+      ? { ...baseOpts, select: [...effective.select] }
+      : baseOpts;
   if (!hooks.has("beforeQuery")) {
     return { whereNode: whereParsed, findOpts };
   }
@@ -108,9 +118,13 @@ export async function prepareKvQuery(
   namespace: string,
   hooks: HookRuntime,
 ): Promise<{ namespace: string; where: QueryNode; options?: FindOptions }> {
+  const whereParsed = parseWhere(query.where);
+  const baseOpts = parseFindOptions(query);
   const effective = withSoftDeleteSelect(query, softDeleteEnabled);
-  const whereParsed = parseWhere(effective.where);
-  const findOpts = parseFindOptions(effective);
+  const findOpts =
+    effective.select && effective.select !== query.select
+      ? { ...baseOpts, select: [...effective.select] }
+      : baseOpts;
   if (!hooks.has("beforeQuery")) {
     return {
       namespace,
@@ -179,15 +193,27 @@ export function buildExplainResult(options: {
   let whereAst: QueryNode;
   let findOpts: FindOptions;
   if (schema) {
+    const mergedColumns =
+      effective.where?.columns && typeof effective.where.columns === "object" && !Array.isArray(effective.where.columns) && effective.columns
+        ? { ...(effective.where.columns as Record<string, unknown>), ...effective.columns }
+        : (effective.columns ?? (effective.where?.columns as Record<string, unknown> | undefined));
     const mergedWhere = {
       ...(effective.where ?? {}),
-      ...(effective.columns ? { columns: effective.columns } : {}),
+      ...(mergedColumns ? { columns: mergedColumns } : {}),
     };
     whereAst = parseSchemaWhere(mergedWhere, schema);
-    findOpts = parseFindOptions(effective, schema);
+    const baseOpts = parseFindOptions(query, schema);
+    findOpts =
+      effective.select && effective.select !== query.select
+        ? { ...baseOpts, select: [...effective.select] }
+        : baseOpts;
   } else {
     whereAst = parseWhere(effective.where);
-    findOpts = parseFindOptions(effective);
+    const baseOpts = parseFindOptions(query);
+    findOpts =
+      effective.select && effective.select !== query.select
+        ? { ...baseOpts, select: [...effective.select] }
+        : baseOpts;
   }
 
   const usedCols = new Set<string>();
@@ -206,6 +232,8 @@ export function buildExplainResult(options: {
 
   let compiled: QueryExplainResult["compiled"];
   if (driver.provider === "sqlite" || driver.provider === "postgres" || driver.provider === "mysql") {
+    const isMysql = driver.provider === "mysql";
+    const q = (ident: string) => (isMysql ? `\`${ident}\`` : `"${ident}"`);
     const dialect: SqlDialect =
       driver.provider === "sqlite"
         ? new SqliteDialect("value", schema ? schemaTableName(schemaName ?? namespace) : undefined)
@@ -214,12 +242,12 @@ export function buildExplainResult(options: {
           : new MysqlDialect("value");
     const frag = compileWhere(whereAst, dialect);
     const clauses = [
-      `("expires_at" IS NULL OR "expires_at" > ${dialect.placeholder(frag.params.length)})`,
+      `(${q("expires_at")} IS NULL OR ${q("expires_at")} > ${dialect.placeholder(frag.params.length)})`,
       `(${frag.sql})`,
     ];
     let paramsCount = frag.params.length + 1;
     if (!schema) {
-      clauses.push(`"key" LIKE ${dialect.placeholder(paramsCount)} ESCAPE '|'`);
+      clauses.push(`${q("key")} LIKE ${dialect.placeholder(paramsCount)} ESCAPE '|'`);
       paramsCount++;
     }
     let sql = `WHERE ${clauses.join(" AND ")}`;
@@ -245,6 +273,26 @@ export function buildExplainResult(options: {
       !isFlushingNow,
   );
 
+  const hints: string[] = [];
+  if (schema && usedCols.size === 0 && whereAst.kind !== "true") {
+    hints.push(
+      "Query filters JSON payload instead of physical schema keys; consider adding a secondary key for frequent filters.",
+    );
+  }
+  if (!schema && driver.capabilities.jsonQuery === "none" && whereAst.kind !== "true") {
+    hints.push(
+      `Provider "${driver.provider}" evaluates JSON filters in-memory over scanned keys; consider SchemaTable or prefix lookups for large datasets.`,
+    );
+  }
+  if (isPgOrMysql && hasCustomSort && !willUseKeysetCursor) {
+    hints.push(
+      "Multi-column sort or non-zero offset disables keyset cursor optimization and falls back to OFFSET pagination.",
+    );
+  }
+  if (pendingBatchCount > 0 || isFlushingNow) {
+    hints.push("Pending micro-batch writes exist and will be flushed automatically before running this query.");
+  }
+
   return {
     provider: driver.provider,
     namespace,
@@ -259,5 +307,6 @@ export function buildExplainResult(options: {
     willUseKeysetCursor,
     whereAst,
     compiled,
+    hints,
   };
 }

@@ -42,6 +42,9 @@ export interface LockHandle {
    * by verifying the owner token.
    */
   release(): Promise<boolean>;
+
+  /** Automatic release hook for `await using lock = ...`. */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 export interface LockRecord {

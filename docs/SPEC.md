@@ -721,6 +721,47 @@ const metrics = db.getMetrics();
 db.resetMetrics();
 ```
 
+---
+
+## 28. Milestone 9: 生产级开发者体验与实用原语（Production DX & Ergonomics）
+
+### 28.1 零配置连接工厂 (`KVDB.open`) 与 `Symbol.asyncDispose`
+- 支持通过 URL 自动识别后端（`postgres://` / `postgresql://`、`mysql://` / `mariadb://`、`mongodb://` / `mongodb+srv://`、`redis://` / `rediss://`、`sqlite:` / `:memory:` / `.db` 文件路径）：
+  ```ts
+  await using db = KVDB.open(process.env.DATABASE_URL ?? ":memory:");
+  ```
+- 同时支持 `poolConfig: { maxConnections, connectTimeoutMs, idleTimeoutMs }` 统一连接池捷径参数（自动映射各驱动），以及 `KVDB`、`LockHandle`、`Subscription` 原生 `[Symbol.asyncDispose]()`。
+
+### 28.2 单一事实来源强类型 Schema (`defineSchema` & `db.schemaTable`)
+- 使用 `defineSchema({ primaryKey?, keys, indexes? })` 配合 `db.schemaTable<Value>(name, schema, options?)` 自动推导列类型 `Columns`，避免重复手写泛型参数与运行时结构。
+
+### 28.3 高频业务原语 (`Table` / `KVDB` 扩展)
+- `table.findOne(query)` / `table.findOneRecord(query)`：直接返回首条匹配项。
+- `table.getOrSet(key, factory, options?)`：内置进程内 Singleflight 防击穿并自动回填缓存/数据库。
+- `table.getOrThrow(key, errorOrMessage?)`：不存在时抛出带 `detailCode: "NOT_FOUND"` 的 `KvdbNotFoundError`。
+- `table.setIfAbsent(key, value, options?)`：原子“不存在才写入”，返回 `boolean`。
+- `table.patch(key, partialValue, options?)`：对象浅合并局部更新。
+- `table.updateMany(updates, options?)`：批量读写更新多条记录。
+- `table.updateWhere(where, mutator, options?)` / `table.deleteWhere(where, options?)`：游标流式分批安全更新或删除。
+- `table.paginate(query)`：标准分页对象 `{ items, total, page, pageSize, totalPages, hasNext, hasPrev }`。
+- `table.scan(prefix?, options?)` / `table.keys(prefix?)`：跨 KV 与 Schema 表的流式前缀遍历迭代器。
+- `table.getBlobStream(key)`：补齐 `Table` 流式读取入口。
+
+### 28.4 生产自省、慢查询与结构化错误守卫
+- `isKvdbError(err, code?)`、`detailCode` 细粒度错误分类与 `KvdbNotFoundError` / `KvdbTimeoutError` / `KvdbConflictError`。
+- `db.capabilities()` 与 `db.stats()`：运行时驱动能力、活跃表统计、待刷微批计数与指标汇总。
+- `slowQueryMs` & `onSlowQuery`：慢操作诊断回调（仅暴露脱敏操作上下文与耗时）。
+
+---
+
+## 29. Milestone 10: Multi-Key 搜索键零样板自动同步与 `insert`
+
+针对「按搜索需求挑出少数字段设为物理索引 Key」的高性能使用模式：
+- `KeyDefinition` 新增可选 `path?: string`（默认同名映射 `keyName`，也支持 `"address.city"` 点分路径）。
+- **读写自动同步**：调用 `set`、`setMany`、`setIfAbsent`、`insert`、`patch`、`update`、`updateMany`、`updateWhere` 时，未在 `options.keys` 显式指定的搜索键会自动从 `value` 中 O(1) 提取并校验写入物理列（显式 `options.keys` 永远优先，传入 `{ autoSyncKeys: false }` 可关闭）。
+- **无主键写入 `table.insert(value, options?)`**：自动从 `value[primaryKey.name]` 提取主键或为字符串主键生成 `UUID`，防重防覆盖后返回 `{ key, value, columns }`。
+
+
 
 
 

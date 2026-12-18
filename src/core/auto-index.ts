@@ -25,6 +25,8 @@ export class AutoIndexManager {
       if (this.indexed.has(path)) continue;
       if (this.indexed.size >= this.maxIndexed) continue;
       const next = (this.counts.get(path) ?? 0) + 1;
+      // Refresh insertion order on update so eviction approximates LRU instead of FIFO
+      this.counts.delete(path);
       this.counts.set(path, next);
       if (next >= this.threshold) {
         this.indexed.add(path);

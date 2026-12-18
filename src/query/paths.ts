@@ -25,7 +25,6 @@ function walk(node: QueryNode, out: Set<string>): void {
       return;
     case "elemMatch":
       out.add(node.path.source);
-      walk(node.child, out);
       return;
     case "cmp":
     case "exists":

@@ -128,8 +128,7 @@ function jsonPath(path: FieldPath): string {
       } else {
         const safeKey = segment.key
           .replace(/\\/g, "\\\\")
-          .replace(/"/g, '\\"')
-          .replace(/'/g, "''");
+          .replace(/"/g, '\\"');
         result += `."${safeKey}"`;
       }
     }

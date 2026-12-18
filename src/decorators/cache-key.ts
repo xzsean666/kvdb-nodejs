@@ -36,6 +36,7 @@ export function resolveKey(
   thisArg: unknown,
   methodName: string,
   args: unknown[],
+  isStatic = false,
 ): string {
   if (typeof override === "string") return override;
   if (typeof override === "function") return override(args, thisArg);
@@ -43,5 +44,6 @@ export function resolveKey(
     typeof thisArg === "function"
       ? (thisArg.name || "Static")
       : ((thisArg as { constructor?: { name?: string } } | null)?.constructor?.name ?? "fn");
-  return defaultKey(className, methodName, args);
+  const scopedClass = isStatic ? `static:${className}` : className;
+  return defaultKey(scopedClass, methodName, args);
 }

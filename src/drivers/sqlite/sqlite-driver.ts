@@ -18,6 +18,7 @@ import type {
   UpdateMutator,
   SchemaTableDriver,
 } from "../types.js";
+import type { MaybePromise } from "../../types/json.js";
 import type { KVEntry, RawEntry } from "../../cache/types.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileWhere, compileOrderBy } from "../../query/compiler.js";
@@ -112,6 +113,8 @@ class SqliteDriver implements Driver {
   private readonly queryStatements = new Map<string, StatementSync>();
   private readonly txContext = new AsyncLocalStorage<boolean>();
   private txChain: Promise<void> = Promise.resolve();
+  private nestedTxChain: Promise<void> = Promise.resolve();
+  private activeAsyncTx = false;
   private savepointSeq = 0;
 
   constructor(
@@ -158,69 +161,107 @@ class SqliteDriver implements Driver {
     };
   }
 
-  get(key: string): RawEntry | undefined {
-    const row = this.statements.get.get(key) as
-      | { value: string; expires_at: number | null }
-      | undefined;
-    if (row === undefined) return undefined;
-    if (row.expires_at !== null && row.expires_at <= Date.now()) {
-      this.statements.delete.run(key);
-      return undefined;
+  private withTxIsolation<T>(fn: () => T): MaybePromise<T> {
+    if (this.activeAsyncTx && !this.txContext.getStore()) {
+      return this.txChain.then(() => {
+        if (this.activeAsyncTx && !this.txContext.getStore()) {
+          return this.withTxIsolation(fn);
+        }
+        return fn();
+      });
     }
-    return { value: row.value, expiresAt: row.expires_at ?? undefined };
+    return fn();
   }
 
-  set(key: string, value: string, ttlMs?: number): void {
-    const now = Date.now();
-    this.statements.upsert.run({
-      key,
-      value,
-      expiresAt: expiresAtFromTtl(ttlMs, now) ?? null,
-      now,
+  get(key: string): MaybePromise<RawEntry | undefined> {
+    return this.withTxIsolation(() => {
+      const row = this.statements.get.get(key) as
+        | { value: string; expires_at: number | null }
+        | undefined;
+      if (row === undefined) return undefined;
+      if (row.expires_at !== null && row.expires_at <= Date.now()) {
+        this.statements.delete.run(key);
+        return undefined;
+      }
+      return { value: row.value, expiresAt: row.expires_at ?? undefined };
     });
   }
 
-  delete(key: string): boolean {
-    return Number(this.statements.delete.run(key).changes) > 0;
-  }
-
-  update(key: string, mutate: UpdateMutator): void {
-    // BEGIN IMMEDIATE takes the write lock up front, so a concurrent updater on
-    // another connection waits rather than reading a stale value (lost update).
-    runTransaction(this.database, () => {
-      const result = mutate(this.get(key));
+  set(key: string, value: string, ttlMs?: number): MaybePromise<void> {
+    return this.withTxIsolation(() => {
       const now = Date.now();
       this.statements.upsert.run({
         key,
-        value: result.value,
-        expiresAt: expiresAtFromTtl(result.ttlMs, now) ?? null,
+        value,
+        expiresAt: expiresAtFromTtl(ttlMs, now) ?? null,
         now,
       });
-    }, "IMMEDIATE");
+    });
+  }
+
+  delete(key: string): MaybePromise<boolean> {
+    return this.withTxIsolation(() => Number(this.statements.delete.run(key).changes) > 0);
+  }
+
+  update(key: string, mutate: UpdateMutator): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      // BEGIN IMMEDIATE takes the write lock up front, so a concurrent updater on
+      // another connection waits rather than reading a stale value (lost update).
+      runTransaction(this.database, () => {
+        const row = this.statements.get.get(key) as
+          | { value: string; expires_at: number | null }
+          | undefined;
+        let current: RawEntry | undefined;
+        const now = Date.now();
+        if (row !== undefined) {
+          if (row.expires_at !== null && row.expires_at <= now) {
+            this.statements.delete.run(key);
+          } else {
+            current = { value: row.value, expiresAt: row.expires_at ?? undefined };
+          }
+        }
+        const result = mutate(current);
+        this.statements.upsert.run({
+          key,
+          value: result.value,
+          expiresAt: expiresAtFromTtl(result.ttlMs, now) ?? null,
+          now,
+        });
+      }, "IMMEDIATE");
+    });
   }
 
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
     if (this.txContext.getStore()) {
-      const sp = `kvdb_async_sp_${++this.savepointSeq}`;
-      this.database.exec(`SAVEPOINT ${sp}`);
-      try {
-        const res = await fn();
-        this.database.exec(`RELEASE ${sp}`);
-        return res;
-      } catch (err) {
+      const runNested = async (): Promise<T> => {
+        const sp = `kvdb_async_sp_${++this.savepointSeq}`;
+        this.database.exec(`SAVEPOINT ${sp}`);
         try {
-          if (this.database.isTransaction) {
-            this.database.exec(`ROLLBACK TO ${sp}`);
-            this.database.exec(`RELEASE ${sp}`);
+          const res = await fn();
+          this.database.exec(`RELEASE ${sp}`);
+          return res;
+        } catch (err) {
+          try {
+            if (this.database.isTransaction) {
+              this.database.exec(`ROLLBACK TO ${sp}`);
+              this.database.exec(`RELEASE ${sp}`);
+            }
+          } catch {
+            // Transaction already aborted
           }
-        } catch {
-          // Transaction already aborted
+          throw err;
         }
-        throw err;
-      }
+      };
+      const nextNested = this.nestedTxChain.then(runNested, runNested);
+      this.nestedTxChain = nextNested.then(
+        () => undefined,
+        () => undefined,
+      );
+      return nextNested;
     }
 
     const execute = async (): Promise<T> => {
+      this.activeAsyncTx = true;
       this.database.exec("BEGIN IMMEDIATE");
       try {
         const res = await this.txContext.run(true, fn);
@@ -235,6 +276,8 @@ class SqliteDriver implements Driver {
           // Ignore secondary rollback error
         }
         throw err;
+      } finally {
+        this.activeAsyncTx = false;
       }
     };
 
@@ -246,30 +289,111 @@ class SqliteDriver implements Driver {
     return next;
   }
 
-  has(key: string): boolean {
-    return this.get(key) !== undefined;
+  has(key: string): MaybePromise<boolean> {
+    return this.withTxIsolation(() => {
+      const row = this.statements.get.get(key) as
+        | { value: string; expires_at: number | null }
+        | undefined;
+      if (row === undefined) return false;
+      if (row.expires_at !== null && row.expires_at <= Date.now()) {
+        this.statements.delete.run(key);
+        return false;
+      }
+      return true;
+    });
   }
 
-  clear(): void {
-    this.database.exec(`DELETE FROM ${quoteIdent(this.table)}`);
+  clear(): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      this.database.exec(`DELETE FROM ${quoteIdent(this.table)}`);
+    });
   }
 
-  getMany(keys: string[]): (RawEntry | undefined)[] {
-    return keys.map((key) => this.get(key));
+  getMany(keys: string[]): MaybePromise<(RawEntry | undefined)[]> {
+    return this.withTxIsolation(() => {
+      if (keys.length === 0) return [];
+      const now = Date.now();
+      const byKey = new Map<string, RawEntry>();
+      const expiredKeys: string[] = [];
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const stmt = this.database.prepare(
+          `SELECT "key", "value", "expires_at" FROM ${quoteIdent(this.table)} WHERE "key" IN (${placeholders})`,
+        );
+        try {
+          const rows = stmt.all(...chunk) as {
+            key: string;
+            value: string;
+            expires_at: number | null;
+          }[];
+          for (const row of rows) {
+            if (row.expires_at !== null && row.expires_at <= now) {
+              expiredKeys.push(row.key);
+              continue;
+            }
+            byKey.set(row.key, { value: row.value, expiresAt: row.expires_at ?? undefined });
+          }
+        } finally {
+          closeStatement(stmt);
+        }
+      }
+      if (expiredKeys.length > 0) {
+        for (let i = 0; i < expiredKeys.length; i += CHUNK_SIZE) {
+          const chunk = expiredKeys.slice(i, i + CHUNK_SIZE);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const delStmt = this.database.prepare(
+            `DELETE FROM ${quoteIdent(this.table)} WHERE "key" IN (${placeholders})`,
+          );
+          try {
+            delStmt.run(...chunk);
+          } finally {
+            closeStatement(delStmt);
+          }
+        }
+      }
+      return keys.map((key) => byKey.get(key));
+    });
   }
 
-  setMany(entries: KVEntry[]): void {
-    runTransaction(this.database, () => {
-      for (const entry of entries) this.set(entry.key, entry.value, entry.ttlMs);
-    }, "IMMEDIATE");
+  setMany(entries: KVEntry[]): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      runTransaction(this.database, () => {
+        const now = Date.now();
+        for (const entry of entries) {
+          this.statements.upsert.run({
+            key: entry.key,
+            value: entry.value,
+            expiresAt: expiresAtFromTtl(entry.ttlMs, now) ?? null,
+            now,
+          });
+        }
+      }, "IMMEDIATE");
+    });
   }
 
-  deleteMany(keys: string[]): number {
-    return runTransaction(this.database, () => {
-      let count = 0;
-      for (const key of keys) if (this.delete(key)) count++;
-      return count;
-    }, "IMMEDIATE");
+  deleteMany(keys: string[]): MaybePromise<number> {
+    return this.withTxIsolation(() => {
+      if (keys.length === 0) return 0;
+      return runTransaction(this.database, () => {
+        let count = 0;
+        const CHUNK_SIZE = 500;
+        for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+          const chunk = keys.slice(i, i + CHUNK_SIZE);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const stmt = this.database.prepare(
+            `DELETE FROM ${quoteIdent(this.table)} WHERE "key" IN (${placeholders})`,
+          );
+          try {
+            count += Number(stmt.run(...chunk).changes);
+          } finally {
+            closeStatement(stmt);
+          }
+        }
+        return count;
+      }, "IMMEDIATE");
+    });
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
@@ -466,7 +590,13 @@ class SqliteDriver implements Driver {
       }
       for (const index of norm.indexes) this.createCompositeIndex(physical, index);
     }
-    const tbl = new SqliteSchemaTable(this.database, physical, name, resolved);
+    const tbl = new SqliteSchemaTable(
+      this.database,
+      physical,
+      name,
+      resolved,
+      <T>(fn: () => T) => this.withTxIsolation(fn),
+    );
     this.schemaTables.add(tbl);
     return tbl;
   }
@@ -542,7 +672,13 @@ class SqliteDriver implements Driver {
 
   dropSchemaTable(name: string): void {
     const physical = schemaTableName(name);
-    this.database.exec(`DROP TABLE IF EXISTS "${physical}"`);
+    for (const tbl of this.schemaTables) {
+      if (tbl.logicalTableName === name || tbl.physicalTableName === physical) {
+        tbl.dispose();
+        this.schemaTables.delete(tbl);
+      }
+    }
+    this.database.exec(`DROP TABLE IF EXISTS ${quoteIdent(physical)}`);
     try {
       this.database.prepare("DELETE FROM kvdb_schema_registry WHERE logical_name = ?").run(name);
     } catch {

@@ -6,15 +6,26 @@ import { serializeFast } from "../core/serializer.js";
 import { KvdbQueryError } from "../core/errors.js";
 
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_SELECT_PATHS = 64;
+const MAX_SELECT_PATHS = 65;
 
 /** Parse and validate an array of dotted field paths for query projection (`select`). */
 export function parseSelectPaths(select?: string[]): FieldPath[] | undefined {
   if (!select || select.length === 0) return undefined;
   if (select.length > MAX_SELECT_PATHS) {
-    throw new KvdbQueryError(`Too many select paths (${select.length}); maximum allowed is ${MAX_SELECT_PATHS}`);
+    throw new KvdbQueryError(`Too many select paths (${select.length}); maximum allowed is 64`);
   }
   return select.map((field) => parsePath(field));
+}
+
+function cloneProjectedContainer(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(cloneProjectedContainer);
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (DANGEROUS_KEYS.has(k)) continue;
+    copy[k] = cloneProjectedContainer(v);
+  }
+  return copy;
 }
 
 /** Insert a value at `path` into an output plain object while blocking prototype pollution. */
@@ -30,11 +41,25 @@ export function setProjectedValue(
     const k = seg.key;
     if (DANGEROUS_KEYS.has(k)) break;
     if (i === path.segments.length - 1) {
-      dst[k] = value;
+      dst[k] = cloneProjectedContainer(value);
     } else {
       const nextSeg = path.segments[i + 1]!;
       if (!("key" in nextSeg)) {
-        dst[k] = value;
+        // Array element projection: place at requested index or preserve existing array slot
+        if (!Array.isArray(dst[k])) {
+          dst[k] = [];
+        }
+        const arr = dst[k] as unknown[];
+        if (i + 1 === path.segments.length - 1) {
+          arr[nextSeg.index] = cloneProjectedContainer(value);
+        } else {
+          if (typeof arr[nextSeg.index] !== "object" || arr[nextSeg.index] === null) {
+            arr[nextSeg.index] = {};
+          }
+          dst = arr[nextSeg.index] as Record<string, unknown>;
+          i++;
+          continue;
+        }
         break;
       }
       if (
@@ -71,11 +96,16 @@ export function projectValue<T>(val: T, selectPaths?: FieldPath[]): T {
         }
         src = (src as Record<string, unknown>)[seg.key];
       } else {
-        if (!Array.isArray(src) || seg.index < 0 || seg.index >= src.length) {
+        if (!Array.isArray(src)) {
           found = false;
           break;
         }
-        src = src[seg.index];
+        const idx = seg.index < 0 ? src.length + seg.index : seg.index;
+        if (idx < 0 || idx >= src.length) {
+          found = false;
+          break;
+        }
+        src = src[idx];
       }
     }
     if (found) {
@@ -125,13 +155,22 @@ export function buildMongoDocProjection(
   if (extraFields) {
     for (const f of extraFields) projection[f] = 1;
   }
-  for (const p of paths) {
-    const dotted = p.segments
-      .map((s) => ("index" in s ? String(s.index) : s.key))
-      .join(".");
-    if (dotted.length > 0) {
-      projection[`doc.${dotted}`] = 1;
+  const dottedPaths = paths
+    .map((p) =>
+      p.segments
+        .map((s) => ("index" in s ? String(s.index) : s.key))
+        .join("."),
+    )
+    .filter((d) => d.length > 0)
+    .sort((a, b) => a.length - b.length);
+
+  const kept: string[] = [];
+  for (const dotted of dottedPaths) {
+    if (kept.some((parent) => dotted === parent || dotted.startsWith(`${parent}.`))) {
+      continue;
     }
+    kept.push(dotted);
+    projection[`doc.${dotted}`] = 1;
   }
   return projection;
 }

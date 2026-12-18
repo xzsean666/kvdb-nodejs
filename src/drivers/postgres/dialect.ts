@@ -123,7 +123,10 @@ export class PostgresDialect implements SqlDialect {
 
   sortTarget(path: FieldPath, sortType?: SortValueType): SortTargetExpr {
     if (path.sourceKind === "column" && path.segments.length === 0) {
-      return { expr: quoteIdentifier(path.source) };
+      return {
+        expr: quoteIdentifier(path.source),
+        formatParam: (v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : v),
+      };
     }
     if (sortType === "number") {
       return { expr: this.scalarAt(path, 0) };

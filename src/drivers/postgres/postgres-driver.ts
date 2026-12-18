@@ -107,11 +107,11 @@ export class PostgresDriverFactory implements DriverFactory {
           "created_at" bigint NOT NULL,
           "updated_at" bigint NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS "${table}_expires_at" ON "${table}" ("expires_at");
+        CREATE INDEX IF NOT EXISTS "${safeIndexName(`${table}_expires_at`)}" ON "${table}" ("expires_at");
         -- text_pattern_ops so prefix/namespace scans (key LIKE 'ns:%') use an
         -- index: the default PK btree is unusable for LIKE under non-C collations
         -- (e.g. en_US.UTF-8). See docs — verified via EXPLAIN against real PG.
-        CREATE INDEX IF NOT EXISTS "${table}_key_prefix" ON "${table}" ("key" text_pattern_ops);
+        CREATE INDEX IF NOT EXISTS "${safeIndexName(`${table}_key_prefix`)}" ON "${table}" ("key" text_pattern_ops);
       `);
       const driver = new PostgresDriver(pool, table);
       for (const path of this.options.indexes ?? []) await driver.ensureIndex(path);
@@ -129,6 +129,7 @@ export class PostgresDriver implements Driver {
   readonly capabilities = CAPABILITIES;
   private readonly dialect = new PostgresDialect("value");
   private readonly txContext = new AsyncLocalStorage<PoolClient>();
+  private readonly nestedTxChains = new WeakMap<PoolClient, Promise<void>>();
   private savepointSeq = 0;
 
   constructor(
@@ -147,16 +148,28 @@ export class PostgresDriver implements Driver {
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
     const existing = this.txContext.getStore();
     if (existing) {
-      const sp = `kvdb_sp_${++this.savepointSeq}`;
-      await existing.query(`SAVEPOINT ${sp}`);
-      try {
-        const res = await fn();
-        await existing.query(`RELEASE SAVEPOINT ${sp}`);
-        return res;
-      } catch (err) {
-        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-        throw err;
-      }
+      const runNested = async (): Promise<T> => {
+        const sp = `kvdb_sp_${++this.savepointSeq}`;
+        await existing.query(`SAVEPOINT ${sp}`);
+        try {
+          const res = await fn();
+          await existing.query(`RELEASE SAVEPOINT ${sp}`);
+          return res;
+        } catch (err) {
+          await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+          throw err;
+        }
+      };
+      const prevChain = this.nestedTxChains.get(existing) ?? Promise.resolve();
+      const nextChain = prevChain.then(runNested, runNested);
+      this.nestedTxChains.set(
+        existing,
+        nextChain.then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+      return nextChain;
     }
     const client = await this.pool.connect();
     try {
@@ -208,8 +221,12 @@ export class PostgresDriver implements Driver {
     const row = result.rows[0];
     if (row === undefined) return undefined;
     const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-    if (expiresAt !== undefined && expiresAt <= Date.now()) {
-      await this.delete(key);
+    const now = Date.now();
+    if (expiresAt !== undefined && expiresAt <= now) {
+      await this.queryable.query(
+        `DELETE FROM "${this.table}" WHERE "key" = $1 AND "expires_at" IS NOT NULL AND "expires_at" <= $2`,
+        [key, now],
+      );
       return undefined;
     }
     return { value: row.value, expiresAt };
@@ -232,33 +249,48 @@ export class PostgresDriver implements Driver {
   }
 
   async update(key: string, mutate: UpdateMutator): Promise<void> {
-    await this.runWithTxClient(async (client) => {
-      // FOR UPDATE locks the row for the txn, so a concurrent updater blocks here
-      // until we COMMIT — they then read our write instead of clobbering it.
-      const result = await client.query<{ value: string; expires_at: string | null }>(
-        `SELECT "value", "expires_at" FROM "${this.table}" WHERE "key" = $1 FOR UPDATE`,
-        [key],
-      );
-      const now = Date.now();
-      let current: RawEntry | undefined;
-      const row = result.rows[0];
-      if (row !== undefined) {
-        const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-        if (expiresAt !== undefined && expiresAt <= now) {
-          await client.query(`DELETE FROM "${this.table}" WHERE "key" = $1`, [key]);
-        } else {
-          current = { value: row.value, expiresAt };
+    const MAX_INSERT_RACE_ATTEMPTS = 25;
+    for (let attempt = 0; attempt < MAX_INSERT_RACE_ATTEMPTS; attempt++) {
+      const done = await this.runWithTxClient(async (client) => {
+        // FOR UPDATE locks the row for the txn, so a concurrent updater blocks here
+        // until we COMMIT — they then read our write instead of clobbering it.
+        const result = await client.query<{ value: string; expires_at: string | null }>(
+          `SELECT "value", "expires_at" FROM "${this.table}" WHERE "key" = $1 FOR UPDATE`,
+          [key],
+        );
+        const now = Date.now();
+        let current: RawEntry | undefined;
+        const row = result.rows[0];
+        if (row !== undefined) {
+          const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
+          if (expiresAt !== undefined && expiresAt <= now) {
+            await client.query(`DELETE FROM "${this.table}" WHERE "key" = $1`, [key]);
+          } else {
+            current = { value: row.value, expiresAt };
+          }
         }
-      }
-      const next = mutate(current);
-      await client.query(
-        `INSERT INTO "${this.table}" ("key", "value", "expires_at", "created_at", "updated_at")
-         VALUES ($1, $2, $3, $4, $4)
-         ON CONFLICT ("key") DO UPDATE SET
-           "value" = excluded."value", "expires_at" = excluded."expires_at", "updated_at" = excluded."updated_at"`,
-        [key, next.value, expiresAtFromTtl(next.ttlMs, now) ?? null, now],
-      );
-    });
+        const next = mutate(current);
+        const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now) ?? null;
+
+        if (current !== undefined) {
+          await client.query(
+            `UPDATE "${this.table}" SET "value" = $2, "expires_at" = $3, "updated_at" = $4 WHERE "key" = $1`,
+            [key, next.value, nextExpiresAt, now],
+          );
+          return true;
+        }
+
+        const insertRes = await client.query(
+          `INSERT INTO "${this.table}" ("key", "value", "expires_at", "created_at", "updated_at")
+           VALUES ($1, $2, $3, $4, $4)
+           ON CONFLICT ("key") DO NOTHING`,
+          [key, next.value, nextExpiresAt, now],
+        );
+        return (insertRes.rowCount ?? 0) > 0;
+      });
+      if (done) return;
+    }
+    throw new KvdbConnectionError(`update("${key}") exceeded ${MAX_INSERT_RACE_ATTEMPTS} insert contention retries`);
   }
 
   async has(key: string): Promise<boolean> {
@@ -287,9 +319,15 @@ export class PostgresDriver implements Driver {
 
   async setMany(entries: KVEntry[]): Promise<void> {
     if (entries.length === 0) return;
-    const sortedEntries = entries.length > 1
-      ? entries.slice().sort((a, b) => compareKeysDeterministic(a.key, b.key))
-      : entries;
+    // Deduplicate by key (last write wins) to avoid Postgres 21000 ON CONFLICT error
+    const deduped = new Map<string, KVEntry>();
+    for (const entry of entries) {
+      deduped.set(entry.key, entry);
+    }
+    const uniqueEntries = Array.from(deduped.values());
+    const sortedEntries = uniqueEntries.length > 1
+      ? uniqueEntries.sort((a, b) => compareKeysDeterministic(a.key, b.key))
+      : uniqueEntries;
     await this.runWithTxClient(async (client) => {
       const now = Date.now();
       const CHUNK_SIZE = 200;
@@ -349,7 +387,7 @@ export class PostgresDriver implements Driver {
         ORDER BY "key" ASC
         LIMIT $${params.length}`;
 
-      const result = await this.pool.query<{ key: string; value: string; expires_at: string | null }>(
+      const result = await this.queryable.query<{ key: string; value: string; expires_at: string | null }>(
         sql,
         params,
       );
@@ -369,7 +407,7 @@ export class PostgresDriver implements Driver {
   }
 
   async getByPrefix(prefix: string): Promise<KVEntry[]> {
-    const result = await this.pool.query<{ key: string; value: string }>(
+    const result = await this.queryable.query<{ key: string; value: string }>(
       `SELECT "key", "value" FROM "${this.table}"
        WHERE "key" LIKE $1 ESCAPE '|' AND ("expires_at" IS NULL OR "expires_at" > $2)`,
       [`${escapeLike(prefix, "|")}%`, Date.now()],
@@ -378,7 +416,7 @@ export class PostgresDriver implements Driver {
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
-    const result = await this.pool.query(`DELETE FROM "${this.table}" WHERE "key" LIKE $1 ESCAPE '|'`, [
+    const result = await this.queryable.query(`DELETE FROM "${this.table}" WHERE "key" LIKE $1 ESCAPE '|'`, [
       `${escapeLike(prefix, "|")}%`,
     ]);
     return result.rowCount ?? 0;

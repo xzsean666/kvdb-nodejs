@@ -5,13 +5,23 @@
 // decision (AGENTS.md §2.8, docs/ARCHITECTURE.md).
 
 // Core — the main entry objects (docs/SPEC.md §2-6).
-export { KVDB } from "./core/kvdb.js";
-export type { KVDBOptions, KVDBDriverName, TableOptions, AlterTableOptions } from "./core/kvdb.js";
+export { KVDB, detectDriverFromUrl } from "./core/kvdb.js";
+export type {
+  KVDBOptions,
+  KVDBDriverName,
+  KVDBPoolConfig,
+  KvdbStatsSnapshot,
+  TableOptions,
+  AlterTableOptions,
+} from "./core/kvdb.js";
 
 export { Table } from "./core/table.js";
 export type {
   FindQuery,
+  PaginateQuery,
+  PaginatedResult,
   QueryExplainResult,
+  InsertOptions,
   SetOptions,
   UpdateOptions,
   QueryCacheOptions,
@@ -97,8 +107,12 @@ export {
   KvdbLockError,
   KvdbRateLimitError,
   KvdbIdempotencyError,
+  KvdbNotFoundError,
+  KvdbConflictError,
+  KvdbTimeoutError,
+  isKvdbError,
 } from "./core/errors.js";
-export type { KvdbErrorCode } from "./core/errors.js";
+export type { KvdbErrorCode, KvdbDetailCode } from "./core/errors.js";
 
 // Shared value and schema types.
 export type { JsonValue, JsonObject, JsonPrimitive, MaybePromise } from "./types/json.js";
@@ -119,14 +133,18 @@ export type {
   InferKeyType,
   InferPrimaryKeyType,
   InferKeysRecord,
+  InferSchemaColumns,
   NormalizedSchema,
 } from "./core/table-schema.js";
 export {
+  defineSchema,
   normalizeTableSchema,
   validateMultiKeySchema,
   validateTableSchema,
   validateKeyValues,
   validateColumnValues,
+  resolveSchemaKeysForSet,
+  resolveSchemaKeysForUpdate,
   schemasEqual,
   evolveSchemaAddKey,
   evolveSchemaAddIndex,
@@ -207,6 +225,8 @@ export type {
   MetricEvent,
   MetricEventType,
   MetricHook,
+  SlowOperationInfo,
+  SlowQueryHandler,
 } from "./metrics/types.js";
 
 // Canonical & High-Speed Serialization

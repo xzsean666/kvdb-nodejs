@@ -2,6 +2,7 @@
 
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { SchemaTableDriver, UpdateResult } from "../types.js";
+import type { MaybePromise } from "../../types/json.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
@@ -53,9 +54,18 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     private readonly table: string,
     private readonly logicalName: string,
     schema: TableSchema<Columns>,
+    private readonly withTxIsolation: <T>(fn: () => T) => MaybePromise<T> = (fn) => fn(),
   ) {
     this.schema = schema;
     this.buildStatements();
+  }
+
+  get physicalTableName(): string {
+    return this.table;
+  }
+
+  get logicalTableName(): string {
+    return this.logicalName;
   }
 
   dispose(): void {
@@ -111,132 +121,204 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     value: string,
     columns: Record<string, unknown>,
     ttlMs?: number,
-  ): void {
-    const pk = this.pkName;
-    const names = Object.keys(this.secondaryKeys);
-    const now = Date.now();
-    const params: Record<string, unknown> = {
-      [pk]: key,
-      value,
-      expires_at: expiresAtFromTtl(ttlMs, now) ?? null,
-    };
-    if (this.hasTimestamps) {
-      params.created_at = now;
-      params.updated_at = now;
-    }
-    for (const name of names) {
-      const def = this.secondaryKeys[name]!;
-      const val =
-        columns[name] !== undefined
-          ? columns[name]
-          : def.default !== undefined
-            ? def.default
-            : null;
-      if (val === null || val === undefined) {
-        params[name] = null;
-      } else if (def.type === "boolean") {
-        params[name] = val ? 1 : 0;
-      } else if (def.type === "json") {
-        params[name] = serialize(val as any);
-      } else {
-        params[name] = val;
+  ): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      const pk = this.pkName;
+      const names = Object.keys(this.secondaryKeys);
+      const now = Date.now();
+      const params: Record<string, unknown> = {
+        [pk]: key,
+        value,
+        expires_at: expiresAtFromTtl(ttlMs, now) ?? null,
+      };
+      if (this.hasTimestamps) {
+        params.created_at = now;
+        params.updated_at = now;
       }
-    }
-    this.statements.upsert.run(params as any);
-  }
-
-  getRecord(key: string | number): SchemaRowRecord | undefined {
-    const row = this.statements.get.get(key) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    const expiry = row.expires_at as number | null;
-    if (expiry !== null && expiry <= Date.now()) {
-      this.delete(key);
-      return undefined;
-    }
-    return this.mapSchemaRow(row);
-  }
-
-  getRecords(keys: (string | number)[]): (SchemaRowRecord | undefined)[] {
-    if (keys.length === 0) return [];
-    const pk = this.pkName;
-    const now = Date.now();
-    const byKey = new Map<string | number, SchemaRowRecord>();
-    const CHUNK_SIZE = 500;
-    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-      const chunk = keys.slice(i, i + CHUNK_SIZE);
-      const placeholders = chunk.map(() => "?").join(", ");
-      const sql = `SELECT * FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`;
-      const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
-      const rows = stmt.all(...(chunk as any[])) as Record<string, unknown>[];
-      for (const row of rows) {
-        const mapped = this.mapSchemaRow(row);
-        if (mapped.expiresAt !== undefined && mapped.expiresAt <= now) {
-          this.delete(mapped.key);
-          continue;
+      for (const name of names) {
+        const def = this.secondaryKeys[name]!;
+        const val =
+          columns[name] !== undefined
+            ? columns[name]
+            : def.default !== undefined
+              ? def.default
+              : null;
+        if (val === null || val === undefined) {
+          params[name] = null;
+        } else if (def.type === "boolean") {
+          params[name] = val ? 1 : 0;
+        } else if (def.type === "json") {
+          params[name] = serialize(val as any);
+        } else {
+          params[name] = val;
         }
-        byKey.set(mapped.key, mapped);
       }
-    }
-    return keys.map((k) => byKey.get(k));
+      this.statements.upsert.run(params as any);
+    });
   }
 
-  getRecordByKey(keyName: string, keyValue: unknown): SchemaRowRecord | undefined {
-    const pk = this.pkName;
-    if (keyName === pk) {
-      return this.getRecord(keyValue as string | number);
-    }
-    const def = Object.hasOwn(this.secondaryKeys, keyName) ? this.secondaryKeys[keyName] : undefined;
-    if (!def) {
-      throw new KvdbConfigError(`Unknown key: ${keyName}`);
-    }
-    const param =
-      keyValue === null || keyValue === undefined
-        ? null
-        : def.type === "json"
-          ? serialize(keyValue as any)
-          : def.type === "boolean"
-            ? keyValue
-              ? 1
-              : 0
-            : keyValue;
+  getRecord(key: string | number): MaybePromise<SchemaRowRecord | undefined> {
+    return this.withTxIsolation(() => {
+      const row = this.statements.get.get(key) as Record<string, unknown> | undefined;
+      if (!row) return undefined;
+      const expiry = row.expires_at as number | null;
+      if (expiry !== null && expiry <= Date.now()) {
+        this.statements.delete.run(key);
+        return undefined;
+      }
+      return this.mapSchemaRow(row);
+    });
+  }
 
-    let stmt = this.statements.getBy.get(keyName);
-    if (!stmt) {
-      stmt = this.database.prepare(
-        `SELECT * FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(keyName)} = ?`,
-      );
-      this.statements.getBy.set(keyName, stmt);
-    }
+  getRecords(keys: (string | number)[]): MaybePromise<(SchemaRowRecord | undefined)[]> {
+    return this.withTxIsolation(() => {
+      if (keys.length === 0) return [];
+      const pk = this.pkName;
+      const now = Date.now();
+      const byKey = new Map<string | number, SchemaRowRecord>();
+      const expiredKeys: (string | number)[] = [];
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const sql = `SELECT * FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`;
+        const stmt = this.database.prepare(sql);
+        try {
+          const rows = stmt.all(...(chunk as any[])) as Record<string, unknown>[];
+          for (const row of rows) {
+            const mapped = this.mapSchemaRow(row);
+            if (mapped.expiresAt !== undefined && mapped.expiresAt <= now) {
+              expiredKeys.push(mapped.key);
+              continue;
+            }
+            byKey.set(mapped.key, mapped);
+          }
+        } finally {
+          closeStatement(stmt);
+        }
+      }
+      if (expiredKeys.length > 0) {
+        for (let i = 0; i < expiredKeys.length; i += CHUNK_SIZE) {
+          const chunk = expiredKeys.slice(i, i + CHUNK_SIZE);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const delStmt = this.database.prepare(
+            `DELETE FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`,
+          );
+          try {
+            delStmt.run(...(chunk as any[]));
+          } finally {
+            closeStatement(delStmt);
+          }
+        }
+      }
+      return keys.map((k) => byKey.get(k));
+    });
+  }
 
-    const row = stmt.get(param as any) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    const expiry = row.expires_at as number | null;
-    if (expiry !== null && expiry <= Date.now()) {
-      this.delete(row[pk] as string | number);
-      return undefined;
-    }
-    return this.mapSchemaRow(row);
+  getRecordByKey(keyName: string, keyValue: unknown): MaybePromise<SchemaRowRecord | undefined> {
+    return this.withTxIsolation(() => {
+      const pk = this.pkName;
+      if (keyName === pk) {
+        const row = this.statements.get.get(keyValue as string | number) as
+          | Record<string, unknown>
+          | undefined;
+        if (!row) return undefined;
+        const expiry = row.expires_at as number | null;
+        if (expiry !== null && expiry <= Date.now()) {
+          this.statements.delete.run(keyValue as string | number);
+          return undefined;
+        }
+        return this.mapSchemaRow(row);
+      }
+      const def = Object.hasOwn(this.secondaryKeys, keyName) ? this.secondaryKeys[keyName] : undefined;
+      if (!def) {
+        throw new KvdbConfigError(`Unknown key: ${keyName}`);
+      }
+      const param =
+        keyValue === null || keyValue === undefined
+          ? null
+          : def.type === "json"
+            ? serialize(keyValue as any)
+            : def.type === "boolean"
+              ? keyValue
+                ? 1
+                : 0
+              : keyValue;
+
+      let stmt = this.statements.getBy.get(keyName);
+      if (!stmt) {
+        stmt = this.database.prepare(
+          `SELECT * FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(keyName)} = ? AND ("expires_at" IS NULL OR "expires_at" > ?) LIMIT 1`,
+        );
+        this.statements.getBy.set(keyName, stmt);
+      }
+
+      const row = stmt.get(param as any, Date.now()) as Record<string, unknown> | undefined;
+      if (!row) return undefined;
+      return this.mapSchemaRow(row);
+    });
   }
 
   updateRecord(
     key: string | number,
     mutate: (current: SchemaRowRecord | undefined) => UpdateResult,
-  ): void {
-    runTransaction(this.database, () => {
-      const current = this.getRecord(key);
-      const result = mutate(current);
-      const cols =
-        result.columns !== undefined
-          ? { ...(current ? current.columns : {}), ...result.columns }
-          : current
-            ? current.columns
-            : {};
-      this.setRecord(key, result.value, cols, result.ttlMs);
-    }, "IMMEDIATE");
+  ): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      runTransaction(this.database, () => {
+        const row = this.statements.get.get(key) as Record<string, unknown> | undefined;
+        let current: SchemaRowRecord | undefined;
+        const now = Date.now();
+        if (row) {
+          const expiry = row.expires_at as number | null;
+          if (expiry !== null && expiry <= now) {
+            this.statements.delete.run(key);
+          } else {
+            current = this.mapSchemaRow(row);
+          }
+        }
+        const result = mutate(current);
+        const cols =
+          result.columns !== undefined
+            ? { ...(current ? current.columns : {}), ...result.columns }
+            : current
+              ? current.columns
+              : {};
+        const pk = this.pkName;
+        const names = Object.keys(this.secondaryKeys);
+        const params: Record<string, unknown> = {
+          [pk]: key,
+          value: result.value,
+          expires_at: expiresAtFromTtl(result.ttlMs, now) ?? null,
+        };
+        if (this.hasTimestamps) {
+          params.created_at = now;
+          params.updated_at = now;
+        }
+        for (const name of names) {
+          const def = this.secondaryKeys[name]!;
+          const val =
+            cols[name] !== undefined
+              ? cols[name]
+              : def.default !== undefined
+                ? def.default
+                : null;
+          if (val === null || val === undefined) {
+            params[name] = null;
+          } else if (def.type === "boolean") {
+            params[name] = val ? 1 : 0;
+          } else if (def.type === "json") {
+            params[name] = serialize(val as any);
+          } else {
+            params[name] = val;
+          }
+        }
+        this.statements.upsert.run(params as any);
+      }, "IMMEDIATE");
+    });
   }
 
-  delete(key: string | number): boolean {
-    return Number(this.statements.delete.run(key).changes) > 0;
+  delete(key: string | number): MaybePromise<boolean> {
+    return this.withTxIsolation(() => Number(this.statements.delete.run(key).changes) > 0);
   }
 
   setRecords(
@@ -246,26 +328,74 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       columns: Record<string, unknown>;
       ttlMs?: number;
     }>,
-  ): void {
-    runTransaction(this.database, () => {
-      for (const item of items) {
-        this.setRecord(item.key, item.value, item.columns, item.ttlMs);
-      }
-    }, "IMMEDIATE");
+  ): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      runTransaction(this.database, () => {
+        const pk = this.pkName;
+        const names = Object.keys(this.secondaryKeys);
+        const now = Date.now();
+        for (const item of items) {
+          const params: Record<string, unknown> = {
+            [pk]: item.key,
+            value: item.value,
+            expires_at: expiresAtFromTtl(item.ttlMs, now) ?? null,
+          };
+          if (this.hasTimestamps) {
+            params.created_at = now;
+            params.updated_at = now;
+          }
+          for (const name of names) {
+            const def = this.secondaryKeys[name]!;
+            const val =
+              item.columns[name] !== undefined
+                ? item.columns[name]
+                : def.default !== undefined
+                  ? def.default
+                  : null;
+            if (val === null || val === undefined) {
+              params[name] = null;
+            } else if (def.type === "boolean") {
+              params[name] = val ? 1 : 0;
+            } else if (def.type === "json") {
+              params[name] = serialize(val as any);
+            } else {
+              params[name] = val;
+            }
+          }
+          this.statements.upsert.run(params as any);
+        }
+      }, "IMMEDIATE");
+    });
   }
 
-  deleteRecords(keys: (string | number)[]): number {
-    return runTransaction(this.database, () => {
-      let count = 0;
-      for (const key of keys) {
-        if (this.delete(key)) count++;
-      }
-      return count;
-    }, "IMMEDIATE");
+  deleteRecords(keys: (string | number)[]): MaybePromise<number> {
+    return this.withTxIsolation(() => {
+      if (keys.length === 0) return 0;
+      const pk = this.pkName;
+      return runTransaction(this.database, () => {
+        let count = 0;
+        const CHUNK_SIZE = 500;
+        for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+          const chunk = keys.slice(i, i + CHUNK_SIZE);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const stmt = this.database.prepare(
+            `DELETE FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`,
+          );
+          try {
+            count += Number(stmt.run(...(chunk as any[])).changes);
+          } finally {
+            closeStatement(stmt);
+          }
+        }
+        return count;
+      }, "IMMEDIATE");
+    });
   }
 
-  clear(): void {
-    this.database.exec(`DELETE FROM ${quoteIdent(this.table)}`);
+  clear(): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      this.database.exec(`DELETE FROM ${quoteIdent(this.table)}`);
+    });
   }
 
   private buildFindSql(

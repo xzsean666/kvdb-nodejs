@@ -10,6 +10,16 @@ export interface SetOptions<Columns = Record<string, unknown>> {
   keys?: Partial<Columns> | Record<string, unknown>;
   /** Skip populating point cache for large/ephemeral entries (e.g. blob chunks). */
   skipCache?: boolean;
+  /**
+   * Automatically extract declared secondary keys from `value` when omitted from `options.keys`.
+   * Default: `true` on Schema Tables. Set `false` to disable automatic sync per call.
+   */
+  autoSyncKeys?: boolean;
+}
+
+export interface InsertOptions<Columns = Record<string, unknown>> extends SetOptions<Columns> {
+  /** Explicit primary key; if omitted, extracted from `value[primaryKey]` or auto-generated (UUID). */
+  key?: string | number;
 }
 
 export interface UpdateOptions<Columns = Record<string, unknown>, Value = unknown>

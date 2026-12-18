@@ -29,10 +29,13 @@ function compile(node: QueryNode, prefix: string): Record<string, unknown> {
     case "true":
       return {};
     case "and":
+      if (node.children.length === 0) return {};
       return { $and: node.children.map((child) => compile(child, prefix)) };
     case "or":
+      if (node.children.length === 0) return { _id: { $exists: false } };
       return { $or: node.children.map((child) => compile(child, prefix)) };
     case "nor":
+      if (node.children.length === 0) return {};
       return { $nor: node.children.map((child) => compile(child, prefix)) };
     case "not":
       return { $nor: [compile(node.child, prefix)] };
@@ -54,13 +57,23 @@ function resolveField(path: FieldPath, prefix: string): string {
   return prefix + renderPath(path);
 }
 
-function containsOperatorKeys(value: unknown): boolean {
-  if (value === null || typeof value !== "object") return false;
-  if (Array.isArray(value)) return value.some(containsOperatorKeys);
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (k.startsWith("$") || containsOperatorKeys(v)) return true;
+function containsOperatorKeys(
+  value: unknown,
+  seen = new WeakSet<object>(),
+  depth = 0,
+): boolean {
+  if (depth > 64 || value === null || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.some((item) => containsOperatorKeys(item, seen, depth + 1));
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k.startsWith("$") || containsOperatorKeys(v, seen, depth + 1)) return true;
+    }
+    return false;
+  } finally {
+    seen.delete(value);
   }
-  return false;
 }
 
 function compileCompare(op: string, field: string, value: JsonValue): Record<string, unknown> {
@@ -70,20 +83,21 @@ function compileCompare(op: string, field: string, value: JsonValue): Record<str
     return containsOperatorKeys(value) ? { [field]: { $eq: value } } : { [field]: value };
   }
   if (op === "$startsWith") {
-    return { [field]: { $regex: `^${escapeMongoRegex(String(value))}` } };
+    return { [field]: { $type: "string", $regex: `^${escapeMongoRegex(String(value))}` } };
   }
   if (op === "$contains") {
-    return { [field]: { $regex: escapeMongoRegex(String(value)) } };
+    return { [field]: { $type: "string", $regex: escapeMongoRegex(String(value)) } };
   }
   if (op === "$like") {
+    const collapsed = String(value).replace(/%+/g, "%");
     let regexStr = "^";
-    for (const ch of String(value)) {
+    for (const ch of collapsed) {
       if (ch === "%") regexStr += ".*";
       else if (ch === "_") regexStr += ".";
       else regexStr += escapeMongoRegex(ch);
     }
     regexStr += "$";
-    return { [field]: { $regex: regexStr, $options: "s" } };
+    return { [field]: { $type: "string", $regex: regexStr, $options: "s" } };
   }
   if (op === "$size") {
     return { [field]: { $size: value } };

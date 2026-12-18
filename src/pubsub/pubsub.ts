@@ -14,10 +14,15 @@ const DEFAULT_PUBSUB_TABLE = "_kvdb_pubsub_events";
 const DEFAULT_POLL_INTERVAL_MS = 50;
 const MESSAGE_TTL_MS = 60_000; // 60 seconds event retention
 
+interface SubscriberEntry {
+  handler: MessageHandler<any>;
+  busListener: (payload: any, msg: PubSubMessage<any>) => void;
+}
+
 export class PubSubManager {
   private readonly eventTable: Table<PubSubMessage>;
   private readonly localBus = new EventEmitter();
-  private readonly channelSubscribers = new Map<string, Set<MessageHandler<any>>>();
+  private readonly channelSubscribers = new Map<string, Set<SubscriberEntry>>();
   private readonly nativeChannelUnsubs = new Map<string, () => Promise<void>>();
   private readonly nativePendingSub = new Map<string, Promise<void>>();
   private readonly instanceId = randomUUID();
@@ -93,28 +98,35 @@ export class PubSubManager {
       throw new Error("PubSubManager has been closed");
     }
 
+    const busListener = (payload: T, msg: PubSubMessage<T>) => {
+      try {
+        void Promise.resolve(handler(payload, msg)).catch(() => {});
+      } catch {}
+    };
+    const entry: SubscriberEntry = { handler, busListener };
+
     let subs = this.channelSubscribers.get(channel);
     if (!subs) {
       subs = new Set();
       this.channelSubscribers.set(channel, subs);
     }
-    subs.add(handler);
-
-    const busListener = (payload: T, msg: PubSubMessage<T>) => {
-      try {
-        void handler(payload, msg);
-      } catch {}
-    };
-
+    subs.add(entry);
     this.localBus.on(`channel:${channel}`, busListener);
 
-    await this.ensureCrossInstanceTransport(channel);
+    try {
+      await this.ensureCrossInstanceTransport(channel);
+    } catch (err) {
+      this.localBus.off(`channel:${channel}`, busListener);
+      subs.delete(entry);
+      if (subs.size === 0) this.channelSubscribers.delete(channel);
+      throw err;
+    }
 
     const unsubscribe = async (): Promise<void> => {
       this.localBus.off(`channel:${channel}`, busListener);
       const set = this.channelSubscribers.get(channel);
       if (set) {
-        set.delete(handler);
+        set.delete(entry);
         if (set.size === 0) {
           this.channelSubscribers.delete(channel);
           const nativeUnsub = this.nativeChannelUnsubs.get(channel);
@@ -129,9 +141,17 @@ export class PubSubManager {
       }
     };
 
+    if (this.isClosed) {
+      await unsubscribe();
+      throw new Error("PubSubManager has been closed");
+    }
+
     return {
       channel,
       unsubscribe,
+      async [Symbol.asyncDispose]() {
+        await unsubscribe().catch(() => {});
+      },
     };
   }
 
@@ -141,6 +161,10 @@ export class PubSubManager {
   async close(): Promise<void> {
     this.isClosed = true;
     this.stopPolling();
+    const pendingSubs = Array.from(this.nativePendingSub.values());
+    if (pendingSubs.length > 0) {
+      await Promise.allSettled(pendingSubs);
+    }
     const unsubs = Array.from(this.nativeChannelUnsubs.values());
     this.nativeChannelUnsubs.clear();
     this.nativePendingSub.clear();
@@ -169,7 +193,7 @@ export class PubSubManager {
                 if (handlers && handlers.size > 0) {
                   for (const h of [...handlers]) {
                     Promise.resolve()
-                      .then(() => h(msg.payload, msg))
+                      .then(() => h.handler(msg.payload, msg))
                       .catch(() => {});
                   }
                 }
@@ -291,7 +315,7 @@ export class PubSubManager {
           if (handlers && handlers.size > 0) {
             for (const h of [...handlers]) {
               Promise.resolve()
-                .then(() => h(msg.payload, msg))
+                .then(() => h.handler(msg.payload, msg))
                 .catch(() => {});
             }
           }

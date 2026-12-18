@@ -153,10 +153,41 @@ export class Queue<Payload = unknown, Result = unknown> {
   async pushMany(
     items: Array<{ payload: Payload; options?: JobOptions }>,
   ): Promise<Job<Payload, Result>[]> {
+    if (items.length === 0) return [];
     const now = Date.now();
-    const records = items.map((item) => {
+    const candidates = items.map((item) => {
       const opts = item.options ?? {};
       const id = opts.jobId ?? randomUUID();
+      return { item, opts, id, explicitId: opts.jobId !== undefined };
+    });
+
+    const explicitIds = Array.from(
+      new Set(candidates.filter((c) => c.explicitId).map((c) => c.id)),
+    );
+    const existingByKey = new Map<string, Job<Payload, Result>>();
+    if (explicitIds.length > 0) {
+      const existingRecords = await Promise.all(
+        explicitIds.map((id) => this.table.getRecord(id)),
+      );
+      for (const rec of existingRecords) {
+        if (rec) {
+          existingByKey.set(String(rec.key), this.toJob(rec));
+        }
+      }
+    }
+
+    const toWrite: Array<{ key: string; value: JobData<Payload, Result>; keys: QueueColumns }> = [];
+    const results: Job<Payload, Result>[] = [];
+
+    for (const { item, opts, id, explicitId } of candidates) {
+      if (explicitId) {
+        const existing = existingByKey.get(id);
+        if (existing) {
+          results.push(existing);
+          continue;
+        }
+      }
+
       const priority = opts.priority ?? 0;
       const delayMs = opts.delayMs ?? 0;
       const runAt = now + delayMs;
@@ -183,29 +214,30 @@ export class Queue<Payload = unknown, Result = unknown> {
         updatedAt: now,
       };
 
-      return {
-        key: id,
-        value: data,
-        keys: columns,
-        job: {
-          id,
-          state,
-          priority,
-          runAt,
-          attempts: 0,
-          maxAttempts,
-          createdAt: now,
-          updatedAt: now,
-          payload: item.payload,
-        },
+      const job: Job<Payload, Result> = {
+        id,
+        state,
+        priority,
+        runAt,
+        attempts: 0,
+        maxAttempts,
+        createdAt: now,
+        updatedAt: now,
+        payload: item.payload,
       };
-    });
 
-    await this.table.setMany(
-      records.map((r) => ({ key: r.key, value: r.value, keys: r.keys })),
-    );
+      toWrite.push({ key: id, value: data, keys: columns });
+      results.push(job);
+      if (explicitId) {
+        existingByKey.set(id, job);
+      }
+    }
 
-    return records.map((r) => r.job);
+    if (toWrite.length > 0) {
+      await this.table.setMany(toWrite);
+    }
+
+    return results;
   }
 
   /**
@@ -229,13 +261,12 @@ export class Queue<Payload = unknown, Result = unknown> {
         { path: "runAt", direction: "asc" },
         { path: "createdAt", direction: "asc" },
       ],
-      limit: 10,
+      limit: 25,
     });
 
     for (const record of candidates) {
       const jobId = String(record.key);
       const lockToken = randomUUID();
-      const lockExpiresAt = now + visibilityMs;
       let deadLettered = false;
 
       try {
@@ -243,9 +274,11 @@ export class Queue<Payload = unknown, Result = unknown> {
           if (!current) {
             throw new Error("Job not found");
           }
+          const updateNow = Date.now();
+          const lockExpiresAt = updateNow + visibilityMs;
           const rec = current.columns;
           const isExpiredLease =
-            rec.state === "active" && typeof rec.lockExpiresAt === "number" && rec.lockExpiresAt <= now;
+            rec.state === "active" && typeof rec.lockExpiresAt === "number" && rec.lockExpiresAt <= updateNow;
           const isClaimable =
             rec.state === "waiting" ||
             rec.state === "delayed" ||
@@ -268,7 +301,7 @@ export class Queue<Payload = unknown, Result = unknown> {
                 state: "failed",
                 lockToken: null,
                 lockExpiresAt: null,
-                updatedAt: now,
+                updatedAt: updateNow,
               },
             };
           }
@@ -280,7 +313,7 @@ export class Queue<Payload = unknown, Result = unknown> {
               lockToken,
               lockExpiresAt,
               attempts: currentAttempts + 1,
-              updatedAt: now,
+              updatedAt: updateNow,
             },
           };
         });
@@ -348,11 +381,37 @@ export class Queue<Payload = unknown, Result = unknown> {
 
     if (!found) return false;
 
-    await this.triggerNextSchedule(jobId);
     if (shouldDelete) {
       return this.table.delete(jobId);
     }
     return true;
+  }
+
+  /**
+   * Release a claimed job back to waiting state without consuming an attempt (e.g., on worker shutdown).
+   */
+  async releaseLease(jobId: string, lockToken: string): Promise<boolean> {
+    const now = Date.now();
+    try {
+      await this.table.updateRecord(jobId, (current) => {
+        if (!current || current.columns.lockToken !== lockToken || current.columns.state !== "active") {
+          throw new Error("__KVDB_LEASE_RELEASE_SKIP__");
+        }
+        return {
+          value: current.value,
+          columns: {
+            state: "waiting",
+            attempts: Math.max(0, (current.columns.attempts ?? 1) - 1),
+            lockToken: null,
+            lockExpiresAt: null,
+            updatedAt: now,
+          },
+        };
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -420,9 +479,6 @@ export class Queue<Payload = unknown, Result = unknown> {
     });
 
     if (!found) return false;
-    if (!willRetry) {
-      await this.triggerNextSchedule(jobId);
-    }
     return willRetry;
   }
 
@@ -510,6 +566,8 @@ export class Queue<Payload = unknown, Result = unknown> {
         state: "waiting" as JobState,
         runAt: now,
         attempts: 0,
+        lockToken: null,
+        lockExpiresAt: null,
         updatedAt: now,
       },
     });
@@ -640,7 +698,22 @@ export class Queue<Payload = unknown, Result = unknown> {
       cache: false,
       internal: true,
     });
-    return scheduleTable.delete(`${this.name}:${name}`);
+    const deleted = await scheduleTable.delete(`${this.name}:${name}`);
+    try {
+      const schedPrefix = `sched:${this.name}:${name}:`;
+      const candidates = await this.table.findRecords({
+        where: { state: { $in: ["delayed", "waiting"] } },
+      });
+      const toCancel = candidates
+        .filter((r) => String(r.key).startsWith(schedPrefix))
+        .map((r) => r.key);
+      if (toCancel.length > 0) {
+        await this.table.deleteMany(toCancel);
+      }
+    } catch {
+      // Best-effort cancellation of future queued occurrences
+    }
+    return deleted;
   }
 
   /**
@@ -666,26 +739,40 @@ export class Queue<Payload = unknown, Result = unknown> {
     if (!scheduleName) return;
 
     try {
-      const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", {
-        autoBatch: false,
-        cache: false,
-        internal: true,
-      });
-      const sched = await scheduleTable.get(`${this.name}:${scheduleName}`);
-      if (!sched) return;
+      const scheduleTable = this.db.table<ScheduledJob<Payload> & { lastTriggeredJobId?: string }>(
+        "_kvdb_schedules",
+        {
+          autoBatch: false,
+          cache: false,
+          internal: true,
+        },
+      );
+      let claimedSched: ScheduledJob<Payload> | undefined;
+      await scheduleTable
+        .update(`${this.name}:${scheduleName}`, (curr) => {
+          if (!curr || curr.lastTriggeredJobId === jobId) {
+            throw new Error("__KVDB_SCHED_SKIP__");
+          }
+          claimedSched = curr;
+          return { ...curr, lastTriggeredJobId: jobId };
+        })
+        .catch(() => {
+          claimedSched = undefined;
+        });
+      if (!claimedSched) return;
 
       const now = Date.now();
       let nextRunAt = 0;
-      if (sched.cron) {
-        nextRunAt = getNextCronTime(sched.cron, now);
-      } else if (sched.everyMs) {
-        nextRunAt = now + sched.everyMs;
+      if (claimedSched.cron) {
+        nextRunAt = getNextCronTime(claimedSched.cron, now);
+      } else if (claimedSched.everyMs) {
+        nextRunAt = now + claimedSched.everyMs;
       }
 
       if (nextRunAt > 0) {
         const nextJobId = `sched:${this.name}:${scheduleName}:${nextRunAt}`;
-        await this.push(sched.payload, {
-          ...sched.options,
+        await this.push(claimedSched.payload, {
+          ...claimedSched.options,
           jobId: nextJobId,
           delayMs: Math.max(0, nextRunAt - now),
         });
@@ -714,9 +801,13 @@ export class Queue<Payload = unknown, Result = unknown> {
   }
 }
 
+const MAX_BACKOFF_DELAY_MS = 24 * 60 * 60 * 1000;
+
 function calculateBackoff(backoff: BackoffOptions, attempts: number): number {
+  const base = Number.isFinite(backoff.delayMs) && backoff.delayMs > 0 ? backoff.delayMs : 1000;
   if (backoff.type === "fixed") {
-    return backoff.delayMs;
+    return Math.min(MAX_BACKOFF_DELAY_MS, base);
   }
-  return backoff.delayMs * Math.pow(2, Math.max(0, attempts - 1));
+  const exp = Math.min(30, Math.max(0, attempts - 1));
+  return Math.min(MAX_BACKOFF_DELAY_MS, base * Math.pow(2, exp));
 }

@@ -36,10 +36,16 @@ function escapeRedisGlob(value: string): string {
 
 const CAS_UPDATE_LUA = `
 local current = redis.call('GET', KEYS[1])
-local expected = ARGV[1]
-if (expected == '__KVDB_NIL__' and current ~= false) or (expected ~= '__KVDB_NIL__' and current ~= expected) then
-  local pttl = redis.call('PTTL', KEYS[1])
-  return { 0, current or '__KVDB_NIL__', tostring(pttl) }
+local expectNil = ARGV[4] == '1'
+if expectNil then
+  if current ~= false then
+    local pttl = redis.call('PTTL', KEYS[1])
+    return { 0, 0, current, tostring(pttl) }
+  end
+elseif current == false or current ~= ARGV[1] then
+  local isNil = current == false and 1 or 0
+  local pttl = current == false and -2 or redis.call('PTTL', KEYS[1])
+  return { 0, isNil, current or '', tostring(pttl) }
 end
 local ttl = tonumber(ARGV[3])
 if ttl and ttl >= 0 then
@@ -51,7 +57,7 @@ if ttl and ttl >= 0 then
 else
   redis.call('SET', KEYS[1], ARGV[2])
 end
-return { 1, '', '0' }
+return { 1, 0, '', '0' }
 `;
 
 const EXTEND_LOCK_LUA = `
@@ -124,7 +130,7 @@ export class RedisDriverFactory implements DriverFactory {
     nativeTtl: true,
     jsonQuery: "none",
     managesOwnPool: true,
-    supportsTransactions: true,
+    supportsTransactions: false,
     supportsPrefixScan: true,
   };
 
@@ -168,13 +174,14 @@ export class RedisDriver implements Driver {
     nativeTtl: true,
     jsonQuery: "none",
     managesOwnPool: true,
-    supportsTransactions: true,
+    supportsTransactions: false,
     supportsPrefixScan: true,
   };
 
+  private closed = false;
   private subClient: Redis | undefined;
   private subConnectPromise: Promise<Redis> | undefined;
-  private readonly subChannels = new Map<string, Set<(message: string) => void>>();
+  private readonly subChannels = new Map<string, Set<{ fn: (message: string) => void }>>();
 
   constructor(
     private readonly client: Redis,
@@ -244,7 +251,6 @@ export class RedisDriver implements Driver {
     if (physicalKeys.length === 0) return [];
     const CHUNK_SIZE = 500;
     const out: (RawEntry | undefined)[] = [];
-    const now = Date.now();
     for (let i = 0; i < physicalKeys.length; i += CHUNK_SIZE) {
       const chunk = physicalKeys.slice(i, i + CHUNK_SIZE);
       const pipe = this.client.pipeline() as any;
@@ -265,6 +271,7 @@ export class RedisDriver implements Driver {
         for (const k of chunk) pipe.pttl(k);
         results = await pipe.exec();
       }
+      const chunkNow = Date.now();
 
       for (let j = 0; j < chunk.length; j++) {
         const val = values[j];
@@ -276,7 +283,7 @@ export class RedisDriver implements Driver {
         const pttl = pttlEntry && !pttlEntry[0] ? Number(pttlEntry[1]) : -1;
         out.push({
           value: val,
-          expiresAt: pttl > 0 ? now + pttl : undefined,
+          expiresAt: pttl > 0 ? chunkNow + pttl : undefined,
         });
       }
     }
@@ -378,8 +385,12 @@ export class RedisDriver implements Driver {
   async deleteByPrefix(prefix: string): Promise<number> {
     const pattern = `${escapeRedisGlob(this.fullKey(prefix))}*`;
     let deleted = 0;
+    const CHUNK_SIZE = 500;
     for await (const batch of this.scanKeyBatches(pattern)) {
-      deleted += await this.client.del(...batch);
+      for (let i = 0; i < batch.length; i += CHUNK_SIZE) {
+        const chunk = batch.slice(i, i + CHUNK_SIZE);
+        deleted += await this.client.del(...chunk);
+      }
     }
     return deleted;
   }
@@ -389,6 +400,9 @@ export class RedisDriver implements Driver {
     options: FindOptions = {},
     keyPrefix?: string,
   ): AsyncGenerator<KVEntry> {
+    if (options.limit !== undefined && options.limit <= 0) {
+      return;
+    }
     const pattern = keyPrefix
       ? `${escapeRedisGlob(this.fullKey(keyPrefix))}*`
       : `${escapeRedisGlob(this.prefix)}*`;
@@ -514,7 +528,8 @@ export class RedisDriver implements Driver {
       // Compute mutation in Node.js
       const next = mutate(current);
 
-      const expectedArg = expectedRaw === null ? "__KVDB_NIL__" : expectedRaw;
+      const expectedArg = expectedRaw ?? "";
+      const expectNilArg = expectedRaw === null ? "1" : "0";
       let ttlArg = -1;
       if (typeof next.ttlMs === "number") {
         if (Number.isNaN(next.ttlMs) || next.ttlMs <= 0) {
@@ -524,21 +539,22 @@ export class RedisDriver implements Driver {
         }
       }
 
-      const [success, actualVal, actualPttl] = (await this.client.eval(
+      const [success, isNil, actualVal, actualPttl] = (await this.client.eval(
         CAS_UPDATE_LUA,
         1,
         p,
         expectedArg,
         next.value,
         String(ttlArg),
-      )) as [number, string, string];
+        expectNilArg,
+      )) as [number, number, string, string];
 
       if (success === 1) {
         return;
       }
 
       // CAS conflict: update expected and retry immediately
-      expectedRaw = actualVal === "__KVDB_NIL__" ? null : actualVal;
+      expectedRaw = Number(isNil) === 1 ? null : actualVal;
       expectedTtl = Number(actualPttl);
     }
 
@@ -557,6 +573,7 @@ export class RedisDriver implements Driver {
   }
 
   async nativeAcquireLock(key: string, token: string, ttlMs: number): Promise<boolean> {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return false;
     const p = this.fullKey(key);
     const ttl = Math.max(1, Math.floor(ttlMs));
     const res = await this.client.set(p, token, "PX", ttl, "NX");
@@ -564,6 +581,7 @@ export class RedisDriver implements Driver {
   }
 
   async nativeExtendLock(key: string, token: string, ttlMs: number): Promise<boolean> {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return false;
     const p = this.fullKey(key);
     const ttl = Math.max(1, Math.floor(ttlMs));
     const res = await this.client.eval(EXTEND_LOCK_LUA, 1, p, token, String(ttl));
@@ -605,6 +623,9 @@ export class RedisDriver implements Driver {
   }
 
   private async ensureSubClient(): Promise<Redis> {
+    if (this.closed) {
+      throw new KvdbConnectionError("RedisDriver is closed");
+    }
     if (this.subClient) return this.subClient;
     if (!this.subConnectPromise) {
       this.subConnectPromise = (async () => {
@@ -619,7 +640,7 @@ export class RedisDriver implements Driver {
           if (!handlers || handlers.size === 0) return;
           for (const h of [...handlers]) {
             try {
-              h(message);
+              h.fn(message);
             } catch {
               // Isolate subscriber errors
             }
@@ -627,6 +648,12 @@ export class RedisDriver implements Driver {
         });
         if (sub.status === "wait") {
           await sub.connect();
+        }
+        if (this.closed) {
+          await sub.quit().catch(() => {
+            sub.disconnect();
+          });
+          throw new KvdbConnectionError("RedisDriver closed while establishing subscriber client");
         }
         this.subClient = sub;
         return sub;
@@ -647,15 +674,22 @@ export class RedisDriver implements Driver {
     channel: string,
     onMessage: (message: string) => void,
   ): Promise<() => Promise<void>> {
+    if (this.closed) {
+      throw new KvdbConnectionError("RedisDriver is closed");
+    }
     const fullChan = this.fullKey(`__pubsub:${channel}`);
     const sub = await this.ensureSubClient();
+    if (this.closed) {
+      throw new KvdbConnectionError("RedisDriver is closed");
+    }
+    const entry = { fn: onMessage };
     let handlers = this.subChannels.get(fullChan);
     const isFirst = !handlers || handlers.size === 0;
     if (!handlers) {
       handlers = new Set();
       this.subChannels.set(fullChan, handlers);
     }
-    handlers.add(onMessage);
+    handlers.add(entry);
     if (isFirst) {
       await sub.subscribe(fullChan);
     }
@@ -663,7 +697,7 @@ export class RedisDriver implements Driver {
     return async () => {
       const current = this.subChannels.get(fullChan);
       if (!current) return;
-      current.delete(onMessage);
+      current.delete(entry);
       if (current.size === 0) {
         this.subChannels.delete(fullChan);
         await this.subClient?.unsubscribe(fullChan).catch(() => {});
@@ -676,7 +710,11 @@ export class RedisDriver implements Driver {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     this.subChannels.clear();
+    if (this.subConnectPromise && !this.subClient) {
+      await this.subConnectPromise.catch(() => undefined);
+    }
     if (this.subClient) {
       const sub = this.subClient;
       this.subClient = undefined;

@@ -83,7 +83,14 @@ export class SqliteCacheStore implements KVStore {
     }
   }
 
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new KvdbConnectionError("SqliteCacheStore is closed");
+    }
+  }
+
   get(key: string): RawEntry | undefined {
+    this.assertOpen();
     const row = this.statements.get.get(key) as
       | { value: string; expires_at: number | null }
       | undefined;
@@ -96,6 +103,7 @@ export class SqliteCacheStore implements KVStore {
   }
 
   set(key: string, value: string, ttlMs?: number): void {
+    this.assertOpen();
     if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
       this.statements.delete.run(key);
       return;
@@ -108,6 +116,7 @@ export class SqliteCacheStore implements KVStore {
   }
 
   delete(key: string): boolean {
+    this.assertOpen();
     return Number(this.statements.delete.run(key).changes) > 0;
   }
 
@@ -116,34 +125,80 @@ export class SqliteCacheStore implements KVStore {
   }
 
   clear(): void {
+    this.assertOpen();
     this.database.exec(`DELETE FROM "${this.table}"`);
   }
 
   getMany(keys: string[]): (RawEntry | undefined)[] {
-    return keys.map((key) => this.get(key));
+    this.assertOpen();
+    if (keys.length === 0) return [];
+    const now = Date.now();
+    const byKey = new Map<string, RawEntry>();
+    const expiredKeys: string[] = [];
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const stmt = this.database.prepare(
+        `SELECT key, value, expires_at FROM "${this.table}" WHERE key IN (${placeholders})`,
+      );
+      try {
+        const rows = stmt.all(...chunk) as { key: string; value: string; expires_at: number | null }[];
+        for (const row of rows) {
+          if (row.expires_at !== null && row.expires_at <= now) {
+            expiredKeys.push(row.key);
+            continue;
+          }
+          byKey.set(row.key, { value: row.value, expiresAt: row.expires_at ?? undefined });
+        }
+      } finally {
+        closeStatement(stmt);
+      }
+    }
+    if (expiredKeys.length > 0) {
+      this.deleteMany(expiredKeys);
+    }
+    return keys.map((k) => byKey.get(k));
   }
 
   setMany(entries: KVEntry[]): void {
+    this.assertOpen();
     runSqliteTransaction(this.database, () => {
       for (const entry of entries) this.set(entry.key, entry.value, entry.ttlMs);
     }, "IMMEDIATE");
   }
 
   deleteMany(keys: string[]): number {
+    this.assertOpen();
+    if (keys.length === 0) return 0;
     return runSqliteTransaction(this.database, () => {
       let count = 0;
-      for (const key of keys) if (this.delete(key)) count++;
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const stmt = this.database.prepare(
+          `DELETE FROM "${this.table}" WHERE key IN (${placeholders})`,
+        );
+        try {
+          count += Number(stmt.run(...chunk).changes);
+        } finally {
+          closeStatement(stmt);
+        }
+      }
       return count;
     }, "IMMEDIATE");
   }
 
   deleteByPrefix(prefix: string): number {
+    this.assertOpen();
     const escaped = `${escapeSqlLike(prefix)}%`;
     return Number(this.statements.deleteByPrefix.run(escaped).changes);
   }
 
   /** Remove all expired cache entries from disk/memory and return the removed count. */
   purgeExpired(): number {
+    this.assertOpen();
     const stmt = this.database.prepare(
       `DELETE FROM "${this.table}" WHERE expires_at IS NOT NULL AND expires_at <= ?`,
     );
@@ -155,6 +210,7 @@ export class SqliteCacheStore implements KVStore {
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
+    this.assertOpen();
     const now = Date.now();
     const where =
       prefix === undefined

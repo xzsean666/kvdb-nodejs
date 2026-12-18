@@ -77,8 +77,11 @@ export function formatSqlDefault(
   }
   if (value === null) return "NULL";
   if (typeof value === "object") {
-    const json = escapeStr(JSON.stringify(value));
-    return `'${json}'${options.jsonCast ?? ""}`;
+    const json = JSON.stringify(value);
+    if (json === undefined) {
+      throw new KvdbConfigError("Object default value serialized to undefined");
+    }
+    return `'${escapeStr(json)}'${options.jsonCast ?? ""}`;
   }
   if (typeof value === "number" && !Number.isFinite(value)) {
     throw new KvdbConfigError(`Non-finite numeric default is not supported: ${String(value)}`);

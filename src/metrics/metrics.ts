@@ -4,6 +4,7 @@ import type {
   LatencyPercentiles,
   MetricEvent,
   MetricHook,
+  SlowQueryHandler,
 } from "./types.js";
 
 const MAX_LATENCY_SAMPLES = 1000;
@@ -21,23 +22,33 @@ export class MetricsCollector {
   private latencyCount = 0;
   private latencyCursor = 0;
   private readonly hooks = new Set<MetricHook>();
+  private slowQueryThresholdMs: number | undefined;
+  private slowQueryHandler: SlowQueryHandler | undefined;
 
-  recordRead(durationMs: number, success = true, key?: string): void {
+  configureSlowQuery(thresholdMs?: number, handler?: SlowQueryHandler): void {
+    this.slowQueryThresholdMs =
+      thresholdMs !== undefined && Number.isFinite(thresholdMs) && thresholdMs >= 0
+        ? thresholdMs
+        : undefined;
+    this.slowQueryHandler = handler;
+  }
+
+  recordRead(durationMs: number, success = true, key?: string, namespace?: string, operation = "read"): void {
     this.reads++;
     this.addSample(durationMs);
-    this.emit({ type: "read", durationMs, success, key });
+    this.emit({ type: "read", durationMs, success, key, namespace, operation });
   }
 
-  recordWrite(durationMs: number, success = true, key?: string): void {
+  recordWrite(durationMs: number, success = true, key?: string, namespace?: string, operation = "write"): void {
     this.writes++;
     this.addSample(durationMs);
-    this.emit({ type: "write", durationMs, success, key });
+    this.emit({ type: "write", durationMs, success, key, namespace, operation });
   }
 
-  recordDelete(durationMs: number, success = true, key?: string): void {
+  recordDelete(durationMs: number, success = true, key?: string, namespace?: string, operation = "delete"): void {
     this.deletes++;
     this.addSample(durationMs);
-    this.emit({ type: "delete", durationMs, success, key });
+    this.emit({ type: "delete", durationMs, success, key, namespace, operation });
   }
 
   recordCache(hit: boolean): void {
@@ -130,6 +141,25 @@ export class MetricsCollector {
   }
 
   private emit(event: MetricEvent): void {
+    if (
+      this.slowQueryHandler &&
+      this.slowQueryThresholdMs !== undefined &&
+      event.durationMs >= this.slowQueryThresholdMs
+    ) {
+      try {
+        this.slowQueryHandler({
+          operation: event.operation ?? event.type,
+          type: event.type,
+          namespace: event.namespace,
+          key: event.key,
+          durationMs: Number(event.durationMs.toFixed(3)),
+          thresholdMs: this.slowQueryThresholdMs,
+          success: event.success,
+        });
+      } catch {
+        // Isolate slow-query logger errors from data path
+      }
+    }
     if (this.hooks.size === 0) return;
     for (const hook of this.hooks) {
       try {

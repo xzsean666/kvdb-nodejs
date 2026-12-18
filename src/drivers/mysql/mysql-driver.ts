@@ -18,7 +18,7 @@ import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
 import { MysqlDialect } from "./dialect.js";
-import { KvdbConfigError } from "../../core/errors.js";
+import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import type {
   TableSchema,
   MultiKeySchema,
@@ -135,7 +135,7 @@ export class MysqlDriverFactory implements DriverFactory {
           \`expires_at\` BIGINT NULL,
           \`created_at\` BIGINT NOT NULL,
           \`updated_at\` BIGINT NOT NULL,
-          INDEX \`idx_${table}_expires\` (\`expires_at\`)
+          INDEX \`${safeIndexName(`idx_${table}_expires`)}\` (\`expires_at\`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
       `);
 
@@ -164,6 +164,7 @@ export class MysqlDriver implements Driver {
   };
   private readonly dialect = new MysqlDialect("value");
   private readonly txContext = new AsyncLocalStorage<PoolConnection>();
+  private readonly nestedTxChains = new WeakMap<PoolConnection, Promise<void>>();
   private savepointSeq = 0;
 
   constructor(
@@ -184,16 +185,28 @@ export class MysqlDriver implements Driver {
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
     const existing = this.txContext.getStore();
     if (existing) {
-      const sp = `kvdb_sp_${++this.savepointSeq}`;
-      await existing.query(`SAVEPOINT ${sp}`);
-      try {
-        const res = await fn();
-        await existing.query(`RELEASE SAVEPOINT ${sp}`);
-        return res;
-      } catch (err) {
-        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-        throw err;
-      }
+      const runNested = async (): Promise<T> => {
+        const sp = `kvdb_sp_${++this.savepointSeq}`;
+        await existing.query(`SAVEPOINT ${sp}`);
+        try {
+          const res = await fn();
+          await existing.query(`RELEASE SAVEPOINT ${sp}`);
+          return res;
+        } catch (err) {
+          await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+          throw err;
+        }
+      };
+      const prevChain = this.nestedTxChains.get(existing) ?? Promise.resolve();
+      const nextChain = prevChain.then(runNested, runNested);
+      this.nestedTxChains.set(
+        existing,
+        nextChain.then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+      return nextChain;
     }
     const conn = await this.pool.getConnection();
     try {
@@ -245,8 +258,12 @@ export class MysqlDriver implements Driver {
     const row = rows[0];
     if (!row) return undefined;
     const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-    if (expiresAt !== undefined && expiresAt <= Date.now()) {
-      await this.delete(key);
+    const now = Date.now();
+    if (expiresAt !== undefined && expiresAt <= now) {
+      await this.queryable.query(
+        `DELETE FROM \`${this.table}\` WHERE \`key\` = ? AND \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
+        [key, now],
+      );
       return undefined;
     }
     return {
@@ -293,16 +310,20 @@ export class MysqlDriver implements Driver {
 
   async getMany(keys: string[]): Promise<(RawEntry | undefined)[]> {
     if (keys.length === 0) return [];
-    const [rows] = await this.queryable.query<RowDataPacket[]>(
-      `SELECT \`key\`, \`value\`, \`expires_at\` FROM \`${this.table}\` WHERE \`key\` IN (?)`,
-      [keys],
-    );
     const now = Date.now();
     const byKey = new Map<string, RawEntry>();
-    for (const row of rows) {
-      const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-      if (expiresAt !== undefined && expiresAt <= now) continue;
-      byKey.set(row.key, { value: row.value, expiresAt });
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + CHUNK_SIZE);
+      const [rows] = await this.queryable.query<RowDataPacket[]>(
+        `SELECT \`key\`, \`value\`, \`expires_at\` FROM \`${this.table}\` WHERE \`key\` IN (?)`,
+        [chunk],
+      );
+      for (const row of rows) {
+        const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
+        if (expiresAt !== undefined && expiresAt <= now) continue;
+        byKey.set(row.key, { value: row.value, expiresAt });
+      }
     }
     return keys.map((k) => byKey.get(k));
   }
@@ -324,17 +345,21 @@ export class MysqlDriver implements Driver {
       : liveEntries;
 
     await this.runWithTxConn(async (conn) => {
+      const CHUNK_SIZE = 500;
       if (expiredKeys.length > 0) {
-        await conn.query(`DELETE FROM \`${this.table}\` WHERE \`key\` IN (?)`, [expiredKeys]);
+        for (let i = 0; i < expiredKeys.length; i += CHUNK_SIZE) {
+          const chunk = expiredKeys.slice(i, i + CHUNK_SIZE);
+          await conn.query(`DELETE FROM \`${this.table}\` WHERE \`key\` IN (?)`, [chunk]);
+        }
       }
       if (sortedLive.length > 0) {
         const { aliasClause, updateClause } = buildUpsertUpdate(
           ["value", "expires_at", "updated_at"],
           this.useRowAlias,
         );
-        const CHUNK_SIZE = 200;
-        for (let i = 0; i < sortedLive.length; i += CHUNK_SIZE) {
-          const chunk = sortedLive.slice(i, i + CHUNK_SIZE);
+        const UPSERT_CHUNK = 200;
+        for (let i = 0; i < sortedLive.length; i += UPSERT_CHUNK) {
+          const chunk = sortedLive.slice(i, i + UPSERT_CHUNK);
           const tuples = chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
           const params: unknown[] = [];
           for (const entry of chunk) {
@@ -354,11 +379,17 @@ export class MysqlDriver implements Driver {
 
   async deleteMany(keys: string[]): Promise<number> {
     if (keys.length === 0) return 0;
-    const [result] = await this.queryable.query<ResultSetHeader>(
-      `DELETE FROM \`${this.table}\` WHERE \`key\` IN (?)`,
-      [keys],
-    );
-    return result.affectedRows;
+    let total = 0;
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + CHUNK_SIZE);
+      const [result] = await this.queryable.query<ResultSetHeader>(
+        `DELETE FROM \`${this.table}\` WHERE \`key\` IN (?)`,
+        [chunk],
+      );
+      total += result.affectedRows;
+    }
+    return total;
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
@@ -380,7 +411,7 @@ export class MysqlDriver implements Driver {
 
       const sql = `SELECT \`key\`, \`value\`, \`expires_at\` FROM \`${this.table}\`
         WHERE ${clauses.join(" AND ")} ORDER BY \`key\` ASC LIMIT ${CHUNK_SIZE}`;
-      const [rows] = await this.pool.query<RowDataPacket[]>(sql, params);
+      const [rows] = await this.queryable.query<RowDataPacket[]>(sql, params);
       if (rows.length === 0) break;
 
       for (const row of rows) {
@@ -603,36 +634,58 @@ export class MysqlDriver implements Driver {
   }
 
   async update(key: string, mutate: UpdateMutator): Promise<void> {
-    await this.runWithTxConn(async (conn) => {
-      const now = Date.now();
-      const [rows] = await conn.query<RowDataPacket[]>(
-        `SELECT \`value\`, \`expires_at\` FROM \`${this.table}\` WHERE \`key\` = ? FOR UPDATE`,
-        [key],
-      );
+    const MAX_INSERT_RACE_ATTEMPTS = 25;
+    for (let attempt = 0; attempt < MAX_INSERT_RACE_ATTEMPTS; attempt++) {
+      try {
+        await this.runWithTxConn(async (conn) => {
+          const now = Date.now();
+          const [rows] = await conn.query<RowDataPacket[]>(
+            `SELECT \`value\`, \`expires_at\` FROM \`${this.table}\` WHERE \`key\` = ? FOR UPDATE`,
+            [key],
+          );
 
-      let current: RawEntry | undefined;
-      const row = rows[0];
-      if (row) {
-        const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-        if (expiresAt === undefined || expiresAt > now) {
-          current = { value: row.value, expiresAt };
+          let current: RawEntry | undefined;
+          const row = rows[0];
+          if (row) {
+            const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
+            if (expiresAt !== undefined && expiresAt <= now) {
+              await conn.query(`DELETE FROM \`${this.table}\` WHERE \`key\` = ?`, [key]);
+            } else {
+              current = { value: row.value, expiresAt };
+            }
+          }
+
+          const next = mutate(current);
+          const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now) ?? null;
+
+          if (current !== undefined) {
+            await conn.query(
+              `UPDATE \`${this.table}\` SET \`value\` = ?, \`expires_at\` = ?, \`updated_at\` = ? WHERE \`key\` = ?`,
+              [next.value, nextExpiresAt, now, key],
+            );
+            return;
+          }
+
+          await conn.query(
+            `INSERT INTO \`${this.table}\` (\`key\`, \`value\`, \`expires_at\`, \`created_at\`, \`updated_at\`)
+             VALUES (?, ?, ?, ?, ?)`,
+            [key, next.value, nextExpiresAt, now, now],
+          );
+        });
+        return;
+      } catch (err: any) {
+        const isRetryableConflict =
+          err?.errno === 1062 ||
+          err?.errno === 1213 ||
+          err?.code === "ER_DUP_ENTRY" ||
+          err?.code === "ER_LOCK_DEADLOCK";
+        if (isRetryableConflict && !this.txContext.getStore() && attempt + 1 < MAX_INSERT_RACE_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, 1 + Math.floor(Math.random() * 5)));
+          continue;
         }
+        throw err;
       }
-
-      const next = mutate(current);
-      const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now);
-      const { aliasClause, updateClause } = buildUpsertUpdate(
-        ["value", "expires_at", "updated_at"],
-        this.useRowAlias,
-      );
-
-      await conn.query(
-        `INSERT INTO \`${this.table}\` (\`key\`, \`value\`, \`expires_at\`, \`created_at\`, \`updated_at\`)
-         VALUES (?, ?, ?, ?, ?) ${aliasClause}
-         ON DUPLICATE KEY UPDATE ${updateClause}`,
-        [key, next.value, nextExpiresAt ?? null, now, now],
-      );
-    });
+    }
   }
 
   async ensureIndex(_jsonPath: string): Promise<void> {
@@ -685,6 +738,9 @@ export class MysqlDriver implements Driver {
         [lockName],
       );
       lockHeld = Number((lockRows[0] as any)?.acquired ?? 0) === 1;
+      if (!lockHeld) {
+        throw new KvdbConnectionError(`Timed out waiting for MySQL schema lock "${lockName}"`);
+      }
 
       await conn.query(`
         CREATE TABLE IF NOT EXISTS \`kvdb_schema_registry\` (
@@ -712,7 +768,7 @@ export class MysqlDriver implements Driver {
       if (!existing) {
         const pkSql = `\`${norm.primaryKey.name}\` ${norm.primaryKey.type === "integer" ? "BIGINT PRIMARY KEY" : "VARCHAR(255) PRIMARY KEY"}`;
         const definitions = Object.entries(norm.keys)
-          .map(([column, def]) => `\`${column}\` ${mysqlType(def.type)}${def.nullable === false ? " NOT NULL" : ""}${def.default !== undefined ? ` DEFAULT ${mysqlDefault(def.default)}` : ""}`)
+          .map(([column, def]) => `\`${column}\` ${mysqlType(def.type)}${def.nullable === false ? " NOT NULL" : ""}${def.default !== undefined && def.type !== "json" ? ` DEFAULT ${mysqlDefault(def.default)}` : ""}`)
           .join(",\n");
 
         const tsDefs = norm.timestamps !== false ? ',\n          `created_at` BIGINT NOT NULL,\n          `updated_at` BIGINT NOT NULL' : '';

@@ -58,6 +58,7 @@ interface KvDocument {
   value: string;
   doc: unknown;
   expiresAt: number | null;
+  _v?: number;
 }
 
 export interface MongoDriverOptions {
@@ -96,12 +97,17 @@ export class MongoDriverFactory implements DriverFactory {
     }
     const client = new MongoClientCtor(this.options.url, this.options.clientOptions);
     await client.connect();
-    const db = this.options.database ? client.db(this.options.database) : client.db();
-    const collection = db.collection<KvDocument>(this.options.collection ?? "kvdb_kv");
-    await collection.createIndex({ expiresAt: 1 });
-    const driver = new MongoDriver(client, db, collection);
-    for (const path of this.options.indexes ?? []) await driver.ensureIndex(path);
-    return driver;
+    try {
+      const db = this.options.database ? client.db(this.options.database) : client.db();
+      const collection = db.collection<KvDocument>(this.options.collection ?? "kvdb_kv");
+      await collection.createIndex({ expiresAt: 1 });
+      const driver = new MongoDriver(client, db, collection);
+      for (const path of this.options.indexes ?? []) await driver.ensureIndex(path);
+      return driver;
+    } catch (err) {
+      await client.close().catch(() => {});
+      throw err;
+    }
   }
 }
 
@@ -148,8 +154,11 @@ export class MongoDriver implements Driver {
       : await this.collection.findOne({ _id: key });
     if (doc === null) return undefined;
     const expiresAt = doc.expiresAt ?? undefined;
-    if (expiresAt !== undefined && expiresAt <= Date.now()) {
-      await this.delete(key);
+    const now = Date.now();
+    if (expiresAt !== undefined && expiresAt <= now) {
+      const delFilter = { _id: key, expiresAt: { $ne: null, $lte: now } };
+      if (sOpts) await this.collection.deleteOne(delFilter, sOpts);
+      else await this.collection.deleteOne(delFilter);
       return undefined;
     }
     return { value: doc.value, expiresAt };
@@ -205,11 +214,12 @@ export class MongoDriver implements Driver {
       if (doc === null) {
         if (typeof (this.collection as any).insertOne === "function") {
           try {
-            if (sOpts) await this.collection.insertOne({ _id: key, ...set } as KvDocument, sOpts);
-            else await this.collection.insertOne({ _id: key, ...set } as KvDocument);
+            const payload = { _id: key, ...set, _v: 1 } as KvDocument;
+            if (sOpts) await this.collection.insertOne(payload, sOpts);
+            else await this.collection.insertOne(payload);
             return;
           } catch (err: any) {
-            if (err?.code === 11000) {
+            if (err?.code === 11000 && !sOpts) {
               continue; // Lost insert race; retry CAS loop against inserted document
             }
             throw err;
@@ -217,22 +227,27 @@ export class MongoDriver implements Driver {
         }
         await this.collection.updateOne(
           { _id: key },
-          { $set: set },
+          { $set: set, $inc: { _v: 1 } } as any,
           sOpts ? { upsert: true, ...sOpts } : { upsert: true },
         );
         return;
       }
+      const casFilter: Record<string, unknown> = {
+        _id: key,
+        value: doc.value,
+        expiresAt: doc.expiresAt ?? null,
+      };
+      if (doc._v !== undefined) {
+        casFilter._v = doc._v;
+      }
+      const casUpdate = { $set: set, $inc: { _v: 1 } } as any;
       const result = sOpts
-        ? await this.collection.updateOne(
-            { _id: key, value: doc.value, expiresAt: doc.expiresAt ?? null },
-            { $set: set },
-            sOpts,
-          )
-        : await this.collection.updateOne(
-            { _id: key, value: doc.value, expiresAt: doc.expiresAt ?? null },
-            { $set: set },
-          );
+        ? await this.collection.updateOne(casFilter, casUpdate, sOpts)
+        : await this.collection.updateOne(casFilter, casUpdate);
       if (result.matchedCount === 1) return;
+      if (sOpts) {
+        throw new KvdbConnectionError(`update("${key}") encountered write conflict inside transaction`);
+      }
       // Lost the race: the row changed under us. Loop and merge against the new value.
     }
     throw new KvdbConnectionError(
@@ -328,6 +343,7 @@ export class MongoDriver implements Driver {
   }
 
   async find(where: QueryNode, options: FindOptions = {}, keyPrefix?: string): Promise<KVEntry[]> {
+    if (options.limit === 0) return [];
     const conditions: Record<string, unknown>[] = [
       this.liveFilter(Date.now()),
       compileMongoFilter(where),
@@ -358,6 +374,7 @@ export class MongoDriver implements Driver {
     options: FindOptions = {},
     keyPrefix?: string,
   ): AsyncGenerator<KVEntry> {
+    if (options.limit === 0) return;
     const conditions: Record<string, unknown>[] = [
       this.liveFilter(Date.now()),
       compileMongoFilter(where),
@@ -465,6 +482,14 @@ export class MongoDriver implements Driver {
         { $setOnInsert: { schema_json: JSON.stringify(resolved) } },
         { upsert: true },
       );
+      const afterInsert = await registry.findOne({ _id: name });
+      if (
+        afterInsert &&
+        schema &&
+        !schemasEqual(JSON.parse(afterInsert.schema_json) as TableSchema, schema)
+      ) {
+        throw new KvdbConfigError(`Schema conflict for table ${name}`);
+      }
 
       for (const [column, definition] of Object.entries(norm.keys)) {
         if (definition.index) {

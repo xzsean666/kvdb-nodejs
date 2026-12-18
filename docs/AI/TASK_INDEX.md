@@ -68,12 +68,26 @@
 | **TASK-056** | Redis 原生 Pub/Sub 与 SchemaTable/SoftDelete 批量热路径 | M7 | **DONE** | TASK-055 | `src/drivers/*`, `src/pubsub/pubsub.ts`, `src/core/table.ts` |
 | **TASK-057** | Plugin Hooks 全路径对齐与核心/驱动认知模块化拆分 | M7 | **DONE** | TASK-056 | `src/core/table*.ts`, `src/drivers/*/*-schema-table.ts` |
 | **TASK-058** | 子路径导出、工具链修复、文档/示例同步与全量回归验证 | M7 | **DONE** | TASK-057 | `package.json`, `tsup.config.ts`, `README.md`, `docs/*`, `examples/*`, `test/*` |
+| **TASK-059** | 查询解析/ReDoS/类型比较/投影与序列化软删除安全修复 | M8 | **DONE** | TASK-058 | `src/query/*`, `src/core/soft-delete.ts`, `src/core/expiry.ts`, `src/core/serializer.ts`, `src/drivers/mongodb/compiler.ts` |
+| **TASK-060** | Core、WriteBatcher、Cache、KVDB 与 TC39 Decorators 并发一致性修复 | M8 | **DONE** | TASK-059 | `src/core/*`, `src/cache/*`, `src/decorators/*` |
+| **TASK-061** | 五大驱动与物理 SchemaTable 事务隔离、批处理分块与协议边界修复 | M8 | **DONE** | TASK-060 | `src/drivers/*` |
+| **TASK-062** | Queue、Worker、Blob、Lock、RateLimiter、Idempotency 与 PubSub 子系统修复 | M8 | **DONE** | TASK-061 | `src/queue/*`, `src/blob/*`, `src/lock/*`, `src/limiter/*`, `src/idempotency/*`, `src/pubsub/*` |
+| **TASK-063** | 全面审计修复回归测试、AI 状态交接与 5 引擎实库验证 | M8 | **DONE** | TASK-062 | `test/unit/task059-063-audit-fixes.test.ts`, `docs/AI/*` |
+| **TASK-064** | 零配置连接 `KVDB.open`、`Symbol.asyncDispose`、错误增强、自省与慢查询监控 | M9 | **DONE** | TASK-063 | `src/core/kvdb.ts`, `src/core/errors.ts`, `src/lock/*`, `src/pubsub/*`, `src/metrics/*`, `src/index.ts` |
+| **TASK-065** | `defineSchema` 类型推导、`getOrSet` 单飞防击穿、`findOne`/`setIfAbsent`/`patch`/`getOrThrow` | M9 | **DONE** | TASK-064 | `src/core/table-schema.ts`, `src/core/table.ts`, `src/core/kvdb.ts`, `src/index.ts` |
+| **TASK-066** | 批量/流式与诊断增强 (`paginate`/`scan`/`keys`/`updateMany`/`updateWhere`/`deleteWhere`/`getBlobStream`/`explain`) | M9 | **DONE** | TASK-065 | `src/core/table.ts`, `src/core/table-query.ts` |
+| **TASK-067** | Milestone 9 单元测试、生产示例与 5 引擎全量回归验证 | M9 | **DONE** | TASK-066 | `test/unit/task064-067-production-dx.test.ts`, `examples/27-production-dx-ergonomics.ts`, `docs/AI/*` |
+| **TASK-068** | Multi-Key `KeyDefinition.path` 与预编译 O(1) 自动键提取校验 | M10 | **DONE** | TASK-067 | `src/core/table-schema.ts`, `src/core/table-mutations.ts` |
+| **TASK-069** | `Table` / `autoBatch` 全写入更新链路自动同步与 `insert()` | M10 | **DONE** | TASK-068 | `src/core/table.ts`, `src/core/table-batch.ts`, `src/core/batcher.ts`, `src/index.ts` |
+| **TASK-070** | Multi-Key 自动同步单元测试与多引擎回归验证 | M10 | **DONE** | TASK-069 | `test/unit/task068-070-multikey-autosync.test.ts`, `examples/27-production-dx-ergonomics.ts`, `docs/AI/*` |
 
 ---
 
 ## 2. 状态流转总览
 
-- **已完成 (DONE)**: TASK-001 ~ TASK-058 (共 58 项)
+- **已完成 (DONE)**: TASK-001 ~ TASK-070 (共 70 项)
+- **进行中 (IN_PROGRESS)**: 0 项
+- **后续规划 (TODO)**: 0 项
 - **进行中 (IN_PROGRESS)**: 0 项
 - **后续规划 (TODO)**: 0 项
 - **待审查/验证中 (REVIEW)**: 0 项

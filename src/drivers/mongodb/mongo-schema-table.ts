@@ -10,6 +10,7 @@ import { expiresAtFromTtl } from "../../core/expiry.js";
 import { deserialize, serializeFast } from "../../core/serializer.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { assertPrimitiveKey } from "../../core/table-mutations.js";
+import { validateQueryColumns } from "../shared/schema-helpers.js";
 import type {
   TableSchema,
   KeyDefinition,
@@ -100,13 +101,17 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     }
 
     const sOpts = this.sessionOpts();
+    const hasUserCreatedAt = Object.hasOwn(this.secondaryKeys, "createdAt");
+    const updatePayload: Record<string, unknown> = {
+      $set: docToSet,
+      $inc: { _v: 1 },
+    };
+    if (!hasUserCreatedAt) {
+      updatePayload.$setOnInsert = { createdAt: now };
+    }
     await this.collection.updateOne(
       { _id: key as any },
-      {
-        $set: docToSet,
-        $setOnInsert: { createdAt: now },
-        $inc: { _v: 1 },
-      } as any,
+      updatePayload as any,
       sOpts ? { upsert: true, ...sOpts } : { upsert: true },
     );
   }
@@ -122,6 +127,7 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     if (items.length === 0) return;
     const pk = this.pkName;
     const now = Date.now();
+    const hasUserCreatedAt = Object.hasOwn(this.secondaryKeys, "createdAt");
     const operations = items.map((item) => {
       const docToSet: Record<string, unknown> = {
         _id: item.key,
@@ -137,14 +143,17 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
         const val = item.columns[name];
         docToSet[name] = val === undefined ? (def.default !== undefined ? def.default : null) : val;
       }
+      const update: Record<string, unknown> = {
+        $set: docToSet,
+        $inc: { _v: 1 },
+      };
+      if (!hasUserCreatedAt) {
+        update.$setOnInsert = { createdAt: now };
+      }
       return {
         updateOne: {
           filter: { _id: item.key as any },
-          update: {
-            $set: docToSet,
-            $setOnInsert: { createdAt: now },
-            $inc: { _v: 1 },
-          },
+          update,
           upsert: true,
         },
       };
@@ -162,8 +171,11 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       : await this.collection.findOne({ _id: key as any });
     if (!doc) return undefined;
     const expiresAt = (doc.expiresAt as number | null) ?? undefined;
-    if (expiresAt !== undefined && expiresAt <= Date.now()) {
-      await this.delete(key);
+    const now = Date.now();
+    if (expiresAt !== undefined && expiresAt <= now) {
+      const delFilter = { _id: key as any, expiresAt: { $ne: null, $lte: now } };
+      if (sOpts) await this.collection.deleteOne(delFilter, sOpts);
+      else await this.collection.deleteOne(delFilter);
       return undefined;
     }
     return {
@@ -200,7 +212,9 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       });
     }
     if (expiredKeys.length > 0) {
-      await this.deleteRecords(expiredKeys);
+      const delFilter = { _id: { $in: expiredKeys }, expiresAt: { $ne: null, $lte: now } };
+      if (sOpts) await this.collection.deleteMany(delFilter as any, sOpts);
+      else await this.collection.deleteMany(delFilter as any);
     }
     return keys.map((k) => byKey.get(k));
   }
@@ -226,8 +240,11 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       : await this.collection.findOne({ [keyName]: queryVal } as any);
     if (!doc) return undefined;
     const expiresAt = (doc.expiresAt as number | null) ?? undefined;
-    if (expiresAt !== undefined && expiresAt <= Date.now()) {
-      await this.delete(doc._id as unknown as string | number);
+    const now = Date.now();
+    if (expiresAt !== undefined && expiresAt <= now) {
+      const delFilter = { _id: doc._id as any, expiresAt: { $ne: null, $lte: now } };
+      if (sOpts) await this.collection.deleteOne(delFilter, sOpts);
+      else await this.collection.deleteOne(delFilter);
       const retryFilter = {
         [keyName]: queryVal,
         $or: [{ expiresAt: null }, { expiresAt: { $gt: Date.now() } }],
@@ -305,19 +322,22 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
             }
             return;
           } catch (err: any) {
-            if (err?.code === 11000) {
+            if (err?.code === 11000 && !sOpts) {
               continue;
             }
             throw err;
           }
         }
+        const upsertUpdate: Record<string, unknown> = {
+          $set: docToSet,
+          $inc: { _v: 1 },
+        };
+        if (!Object.hasOwn(this.secondaryKeys, "createdAt")) {
+          upsertUpdate.$setOnInsert = { createdAt: now };
+        }
         await this.collection.updateOne(
           { _id: key as any },
-          {
-            $set: docToSet,
-            $setOnInsert: { createdAt: now },
-            $inc: { _v: 1 },
-          } as any,
+          upsertUpdate as any,
           sOpts ? { upsert: true, ...sOpts } : { upsert: true },
         );
         return;
@@ -330,7 +350,7 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       if ((doc as any)._v !== undefined) {
         filter._v = (doc as any)._v;
       }
-      if (current === undefined) {
+      if (current === undefined && !Object.hasOwn(this.secondaryKeys, "createdAt")) {
         docToSet.createdAt = now;
       }
       const updateDoc = {
@@ -341,6 +361,9 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
         ? await this.collection.updateOne(filter as any, updateDoc, sOpts)
         : await this.collection.updateOne(filter as any, updateDoc);
       if (result.matchedCount === 1) return;
+      if (sOpts) {
+        throw new KvdbConnectionError(`updateRecord("${key}") encountered write conflict inside transaction`);
+      }
     }
     throw new KvdbConnectionError(
       `updateRecord("${key}") exceeded ${MAX_UPDATE_ATTEMPTS} attempts under write contention`,
@@ -377,6 +400,8 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     where: QueryNode,
     options: FindOptions = {},
   ): Promise<Array<{ key: string | number; value: string; columns: Record<string, unknown> }>> {
+    validateQueryColumns(where, this.schema);
+    if (options.limit === 0) return [];
     const now = Date.now();
     const conditions: Record<string, unknown>[] = [
       { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] },
@@ -410,6 +435,8 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     where: QueryNode,
     options: FindOptions = {},
   ): AsyncGenerator<{ key: string | number; value: string; columns: Record<string, unknown> }> {
+    validateQueryColumns(where, this.schema);
+    if (options.limit === 0) return;
     const now = Date.now();
     const conditions: Record<string, unknown>[] = [
       { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] },
@@ -445,6 +472,7 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
   }
 
   async count(where: QueryNode): Promise<number> {
+    validateQueryColumns(where, this.schema);
     const now = Date.now();
     const conditions: Record<string, unknown>[] = [
       { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] },

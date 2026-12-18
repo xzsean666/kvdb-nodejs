@@ -21,6 +21,11 @@ export interface KeyDefinition<T extends KeyType = KeyType> {
   nullable?: boolean;
   default?: unknown;
   index?: boolean | KeyIndexOptions;
+  /**
+   * Optional dotted path into `value` used for automatic key extraction on write/update
+   * (e.g. "address.city"). Defaults to the key's own property name on `value`.
+   */
+  path?: string;
 }
 
 /** Backward-compatible alias for KeyDefinition. */
@@ -99,6 +104,31 @@ export type InferKeysRecord<T extends Record<string, KeyDefinition>> = {
     ? InferKeyType<T[K]["type"]> | null | undefined
     : InferKeyType<T[K]["type"]>;
 };
+
+export type InferSchemaColumns<S> =
+  S extends MultiKeySchema<infer K, any> ? K :
+  S extends TableSchema<infer C> ? C :
+  Record<string, unknown>;
+
+/**
+ * Single-source-of-truth schema builder that preserves TypeScript literal types
+ * so `db.schemaTable(name, schema)` infers typed `Columns` automatically.
+ */
+export function defineSchema<
+  const Keys extends Record<string, KeyDefinition>,
+  const PK extends PrimaryKeyDefinition | undefined = undefined,
+>(definition: {
+  primaryKey?: PK;
+  keys: Keys;
+  indexes?: MultiKeyIndexDefinition[];
+  version?: number;
+  timestamps?: boolean;
+}): MultiKeySchema<
+  InferKeysRecord<Keys>,
+  PK extends PrimaryKeyDefinition<infer P> ? P : PrimaryKeyType
+> {
+  return definition as any;
+}
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const CORE_RESERVED = new Set([
@@ -209,6 +239,9 @@ export function validateMultiKeySchema(schema: TableSchema | MultiKeySchema): vo
         throw new KvdbSchemaError(`Invalid index name for "${name}": ${definition.index.name}`);
       }
     }
+    if (definition.path !== undefined) {
+      parseKeyExtractPath(definition.path, name);
+    }
   }
 
   for (const index of schema.indexes ?? []) {
@@ -230,10 +263,23 @@ export function validateMultiKeySchema(schema: TableSchema | MultiKeySchema): vo
 /** Backward-compatible alias for validateMultiKeySchema. */
 export const validateTableSchema = validateMultiKeySchema;
 
+function canonicalizeSchemaValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(canonicalizeSchemaValue);
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+    const v = (value as Record<string, unknown>)[k];
+    if (v !== undefined) {
+      out[k] = canonicalizeSchemaValue(v);
+    }
+  }
+  return out;
+}
+
 export function schemasEqual(left: TableSchema | MultiKeySchema, right: TableSchema | MultiKeySchema): boolean {
   const normLeft = normalizeTableSchema(left);
   const normRight = normalizeTableSchema(right);
-  return JSON.stringify(normLeft) === JSON.stringify(normRight);
+  return JSON.stringify(canonicalizeSchemaValue(normLeft)) === JSON.stringify(canonicalizeSchemaValue(normRight));
 }
 
 export function validateKeyValues(
@@ -252,7 +298,7 @@ export function validateKeyValues(
   }
 
   for (const [name, definition] of Object.entries(schemaKeys)) {
-    const value = input[name];
+    const value = Object.hasOwn(input, name) ? input[name] : undefined;
     if (value === undefined) {
       if (definition.nullable === false && definition.default === undefined) {
         throw new KvdbSchemaError(`Required key is missing: ${name}`);
@@ -277,6 +323,138 @@ export function validateKeyValues(
 
 /** Backward-compatible alias for validateKeyValues. */
 export const validateColumnValues = validateKeyValues;
+
+interface CompiledKeyExtractor {
+  name: string;
+  segments: readonly string[];
+}
+
+const PATH_SEGMENT_RE = /^[A-Za-z0-9_-][A-Za-z0-9_$-]*$/;
+const PROTO_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const compiledExtractorCache = new WeakMap<object, readonly CompiledKeyExtractor[]>();
+
+function parseKeyExtractPath(path: string, keyName: string): readonly string[] {
+  if (typeof path !== "string" || path.trim().length === 0) {
+    throw new KvdbSchemaError(`Key "${keyName}" path must be a non-empty string`);
+  }
+  const parts = path.split(".");
+  for (const seg of parts) {
+    if (!seg || PROTO_POLLUTION_KEYS.has(seg) || !PATH_SEGMENT_RE.test(seg)) {
+      throw new KvdbSchemaError(`Invalid extraction path "${path}" for key "${keyName}"`);
+    }
+  }
+  return parts;
+}
+
+function getKeyExtractors(schema: TableSchema | MultiKeySchema): readonly CompiledKeyExtractor[] {
+  let cached = compiledExtractorCache.get(schema);
+  if (!cached) {
+    const schemaKeys = schema.keys ?? schema.columns ?? {};
+    cached = Object.entries(schemaKeys).map(([name, def]) => ({
+      name,
+      segments: def.path !== undefined ? parseKeyExtractPath(def.path, name) : [name],
+    }));
+    compiledExtractorCache.set(schema, cached);
+  }
+  return cached;
+}
+
+function readExtractPath(value: unknown, segments: readonly string[]): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  if (segments.length === 1) {
+    const seg = segments[0]!;
+    return Object.hasOwn(value, seg) ? (value as Record<string, unknown>)[seg] : undefined;
+  }
+  let curr: unknown = value;
+  for (let i = 0; i < segments.length; i++) {
+    if (curr === null || typeof curr !== "object") return undefined;
+    const seg = segments[i]!;
+    if (Array.isArray(curr)) {
+      const idx = Number(seg);
+      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= curr.length) return undefined;
+      curr = curr[idx];
+    } else {
+      if (!Object.hasOwn(curr, seg)) return undefined;
+      curr = (curr as Record<string, unknown>)[seg];
+    }
+  }
+  return curr;
+}
+
+/**
+ * Resolve secondary keys for write operations (`set`, `setMany`, `insert`, `setIfAbsent`):
+ * explicit `options.keys` always wins; missing keys are extracted O(1) from `value` when `autoSync` is enabled.
+ */
+export function resolveSchemaKeysForSet(
+  schema: TableSchema | MultiKeySchema,
+  value: unknown,
+  explicitKeys?: Record<string, unknown>,
+  autoSync: boolean = true,
+): Record<string, unknown> | undefined {
+  if (!autoSync) return explicitKeys;
+  const extractors = getKeyExtractors(schema);
+  if (extractors.length === 0) return explicitKeys;
+
+  const out: Record<string, unknown> = explicitKeys ? { ...explicitKeys } : {};
+  let hasAny = explicitKeys !== undefined;
+
+  for (let i = 0; i < extractors.length; i++) {
+    const ext = extractors[i]!;
+    if (explicitKeys && Object.hasOwn(explicitKeys, ext.name)) {
+      continue;
+    }
+    const extracted = readExtractPath(value, ext.segments);
+    if (extracted !== undefined) {
+      out[ext.name] = extracted;
+      hasAny = true;
+    }
+  }
+
+  return hasAny ? out : undefined;
+}
+
+/**
+ * Resolve secondary keys for update operations (`update`, `patch`, `updateMany`, `updateWhere`):
+ * preserves existing independent columns, updates keys present in updated `value`, and gives explicit `options.keys` top priority.
+ */
+export function resolveSchemaKeysForUpdate(
+  schema: TableSchema | MultiKeySchema,
+  writtenValue: unknown,
+  existingColumns?: Record<string, unknown>,
+  explicitKeys?: Record<string, unknown>,
+  autoSync: boolean = true,
+): Record<string, unknown> | undefined {
+  const extractors = getKeyExtractors(schema);
+  if (!autoSync) {
+    if (!explicitKeys) return undefined;
+    return { ...(existingColumns ?? {}), ...explicitKeys };
+  }
+
+  const out: Record<string, unknown> = existingColumns ? { ...existingColumns } : {};
+  let changed = explicitKeys !== undefined;
+
+  for (let i = 0; i < extractors.length; i++) {
+    const ext = extractors[i]!;
+    if (explicitKeys && Object.hasOwn(explicitKeys, ext.name)) {
+      continue;
+    }
+    const extracted = readExtractPath(writtenValue, ext.segments);
+    if (extracted !== undefined && out[ext.name] !== extracted) {
+      out[ext.name] = extracted;
+      changed = true;
+    }
+  }
+
+  if (explicitKeys) {
+    for (const [k, v] of Object.entries(explicitKeys)) {
+      out[k] = v;
+    }
+  }
+
+  return changed ? out : undefined;
+}
 
 /**
  * Evolves an existing schema by adding a new secondary key.
@@ -303,6 +481,9 @@ export function evolveSchemaAddKey(
       throw new KvdbSchemaError(`Invalid index name for "${name}": ${definition.index.name}`);
     }
   }
+  if (definition.path !== undefined) {
+    parseKeyExtractPath(definition.path, name);
+  }
   if (name === norm.primaryKey.name) {
     throw new KvdbSchemaError(`Key "${name}" conflicts with primary key name`);
   }
@@ -322,9 +503,9 @@ export function evolveSchemaAddKey(
     }
   }
 
-  const existing = norm.keys[name];
+  const existing = Object.hasOwn(norm.keys, name) ? norm.keys[name] : undefined;
   if (existing) {
-    if (JSON.stringify(existing) === JSON.stringify(definition)) {
+    if (JSON.stringify(canonicalizeSchemaValue(existing)) === JSON.stringify(canonicalizeSchemaValue(definition))) {
       return norm;
     }
     throw new KvdbSchemaError(
@@ -380,15 +561,22 @@ export function evolveSchemaAddIndex(
     throw new KvdbSchemaError(`Invalid index name: ${index.name}`);
   }
 
+  const resolvedName = index.name ?? (index.unique ? `${cols.join("_")}_uniq_idx` : `${cols.join("_")}_idx`);
   const existing = norm.indexes.find(
     (idx) => idx.keys.join(",") === cols.join(",") && Boolean(idx.unique) === Boolean(index.unique),
   );
   if (existing) {
     return norm;
   }
+  const nameConflict = norm.indexes.find((idx) => idx.name === resolvedName);
+  if (nameConflict) {
+    throw new KvdbSchemaError(
+      `Index name "${resolvedName}" already exists on columns [${nameConflict.keys.join(", ")}]`,
+    );
+  }
 
   const newIndex = {
-    name: index.name ?? `${cols.join("_")}_idx`,
+    name: resolvedName,
     keys: cols,
     columns: cols,
     unique: index.unique,

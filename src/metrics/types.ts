@@ -25,8 +25,22 @@ export type MetricEventType = "read" | "write" | "delete" | "lock";
 export interface MetricEvent {
   type: MetricEventType;
   key?: string;
+  namespace?: string;
+  operation?: string;
   durationMs: number;
   success: boolean;
 }
+
+export interface SlowOperationInfo {
+  operation: string;
+  type: MetricEventType;
+  namespace?: string;
+  key?: string;
+  durationMs: number;
+  thresholdMs: number;
+  success: boolean;
+}
+
+export type SlowQueryHandler = (info: SlowOperationInfo) => void;
 
 export type MetricHook = (event: MetricEvent) => void;

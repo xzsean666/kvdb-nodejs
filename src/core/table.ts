@@ -4,13 +4,14 @@
 // Driver on each call. Batch flushing, query diagnostics, and patch/TTL helpers
 // live in `table-batch.ts`, `table-query.ts`, and `table-mutations.ts`.
 
+import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { Driver, SchemaTableDriver, UpdateResult } from "../drivers/types.js";
 import type { Cache } from "../cache/cache.js";
 import type { RawEntry } from "../cache/types.js";
 import type { JsonValue } from "../types/json.js";
 import { serializeFast, deserialize } from "./serializer.js";
-import { KvdbError } from "./errors.js";
+import { KvdbConflictError, KvdbError, KvdbNotFoundError, KvdbSchemaError } from "./errors.js";
 import { toPhysicalKey, toUserKey, toPhysicalPrefix, namespacePrefix } from "./key.js";
 import type { KeyScope } from "./key.js";
 import { parsePath } from "../query/parser.js";
@@ -26,7 +27,11 @@ import type {
   TableIndexDefinition,
   MultiKeyIndexDefinition,
 } from "./table-schema.js";
-import { validateColumnValues } from "./table-schema.js";
+import {
+  resolveSchemaKeysForSet,
+  resolveSchemaKeysForUpdate,
+  validateColumnValues,
+} from "./table-schema.js";
 import { WriteBatcher, DEFAULT_AUTOBATCH_OPTIONS } from "./batcher.js";
 import type { AutoBatchOptions } from "./batcher.js";
 import { isSoftDeletedValue, markSoftDeleted, unwrapSoftDeleted } from "./soft-delete.js";
@@ -47,19 +52,37 @@ import type { FindQuery, QueryCacheOptions, QueryExplainResult } from "./table-q
 import {
   applyPatch,
   assertPrimitiveKey,
+  isPlainObject,
+  safeClone,
   ttlFromExpiry,
 } from "./table-mutations.js";
-import type { SetOptions, UpdateOptions, UpdatePatch } from "./table-mutations.js";
+import type { InsertOptions, SetOptions, UpdateOptions, UpdatePatch } from "./table-mutations.js";
 import { flushTableBatch, readBatchOverlay } from "./table-batch.js";
 
 export type {
   FindQuery,
   QueryExplainResult,
   QueryCacheOptions,
+  InsertOptions,
   SetOptions,
   UpdateOptions,
   UpdatePatch,
 };
+
+export interface PaginateQuery extends FindQuery {
+  page?: number;
+  pageSize?: number;
+}
+
+export interface PaginatedResult<Value> {
+  items: Array<{ key: string; value: Value }>;
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  hasNext: boolean;
+  hasPrev: boolean;
+}
 
 export interface TableDependencies {
   /** Resolve the lazily-connected driver. */
@@ -103,7 +126,10 @@ export class Table<
   private readonly queryCacheEpochKey: string;
   private readonly instanceQueryNonce = Math.random().toString(36).slice(2, 8);
   private localQueryEpoch = 0;
+  private readonly keyMutationVersions = new Map<string, number>();
+  private globalMutationVersion = 0;
   private readonly activeUpdates = new Map<string, Promise<unknown>>();
+  private readonly inFlightGetOrSet = new Map<string, Promise<Value>>();
   private schemaDriverPromise: Promise<SchemaTableDriver | undefined> | undefined;
 
   constructor(private readonly deps: TableDependencies) {
@@ -193,6 +219,11 @@ export class Table<
   /** Immediately flushes all queued writes in the auto-batch buffer. */
   async flush(): Promise<void> {
     if (this.writeBatcher) await this.writeBatcher.flush();
+  }
+
+  /** Discard any remaining buffered writes/timers (used on shutdown). */
+  discardPendingBatch(error?: Error): void {
+    this.writeBatcher?.clear(error);
   }
 
   private nextQueryEpoch(): string {
@@ -285,6 +316,24 @@ export class Table<
       ? `schema:${this.deps.scope.tablePrefix}${this.deps.schemaName ?? this.namespace}:`
       : namespacePrefix(this.deps.scope);
     await this.deps.cache.deleteByPrefix(pointPrefix);
+  }
+
+  private bumpKeyMutation(strKey: string): void {
+    const next = (this.keyMutationVersions.get(strKey) ?? 0) + 1;
+    if (this.keyMutationVersions.size > 10_000) {
+      this.keyMutationVersions.clear();
+      this.globalMutationVersion++;
+    }
+    this.keyMutationVersions.set(strKey, next);
+  }
+
+  private bumpAllMutations(): void {
+    this.globalMutationVersion++;
+    this.keyMutationVersions.clear();
+  }
+
+  private mutationToken(strKey: string): string {
+    return `${this.globalMutationVersion}:${this.keyMutationVersions.get(strKey) ?? 0}`;
   }
 
   private cacheKey(key: string, isSchema: boolean): string {
@@ -428,23 +477,42 @@ export class Table<
       : { namespace: this.namespace, key: strKey, value: value as JsonValue, ttlMs: options.ttlMs };
 
     if (this.writeBatcher && !this.inTransaction) {
-      const rawKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+      // Eagerly validate JSON serializability and schema columns so invalid input fails immediately
+      serializeFast(before.value);
+      const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+      const autoSync = options.autoSyncKeys !== false;
+      const resolvedKeys = this.deps.schema
+        ? resolveSchemaKeysForSet(this.deps.schema, before.value, explicitKeys, autoSync)
+        : explicitKeys;
+      if (this.deps.schema) {
+        validateColumnValues(this.deps.schema, resolvedKeys);
+      }
       await this.writeBatcher.enqueue({
         key,
         value: before.value as Value,
-        keys: rawKeys,
+        keys: resolvedKeys,
+        autoSyncKeys: autoSync,
         ttlMs: before.ttlMs,
+        skipCache: options.skipCache,
       });
+      this.bumpKeyMutation(strKey);
       this.notifyWatch(strKey, before.value as Value, "set");
-      this.deps.metrics?.recordWrite(performance.now() - start, true, strKey);
+      this.deps.metrics?.recordWrite(performance.now() - start, true, strKey, this.namespace, "set");
       return;
     }
 
+    this.bumpKeyMutation(strKey);
     const schema = await this.schemaDriver();
     const cKey = this.cacheKey(strKey, Boolean(schema));
     if (schema) {
-      const rawKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
-      const columns = validateColumnValues(schema.schema, rawKeys);
+      const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+      const resolvedKeys = resolveSchemaKeysForSet(
+        schema.schema,
+        before.value,
+        explicitKeys,
+        options.autoSyncKeys !== false,
+      );
+      const columns = validateColumnValues(schema.schema, resolvedKeys);
       await schema.setRecord(key, serializeFast(before.value), columns, before.ttlMs);
     } else {
       const driver = await this.deps.getDriver();
@@ -460,7 +528,7 @@ export class Table<
         skipCache: options.skipCache,
       },
     ]);
-    this.deps.metrics?.recordWrite(performance.now() - start, true, strKey);
+    this.deps.metrics?.recordWrite(performance.now() - start, true, strKey, this.namespace, "set");
   }
 
   async update(
@@ -471,46 +539,107 @@ export class Table<
     assertPrimitiveKey(key);
     const strKey = String(key);
 
-    if (this.writeBatcher && !this.inTransaction) {
-      const pending = this.writeBatcher.getPending(key);
-      if (pending) {
-        const pendingExpired =
-          pending.type === "set" &&
-          pending.item?.ttlMs !== undefined &&
-          Date.now() - (pending.item.enqueuedAt ?? 0) >= pending.item.ttlMs;
-        const pendingSoftDeleted =
-          this.softDeleteEnabled &&
-          pending.type === "set" &&
-          isSoftDeletedValue(pending.item?.value);
-        if (pending.type === "delete" || pendingExpired || pendingSoftDeleted) {
-          if (!options.upsert) {
-            throw new KvdbError(
-              "QUERY",
-              `Cannot update key "${key}" in namespace "${this.deps.schemaName ?? this.namespace}": it does not exist`,
-            );
-          }
-          const base =
-            typeof options.default === "function" ? (options.default as any)() : options.default;
-          const written = applyPatch(base as Value, patch);
-          await this.set(key, written, {
-            ...options,
-            ttlMs: options.ttlMs,
-            keys: (options.keys ?? options.columns) as any,
-          });
-          return written;
-        }
-        const written = applyPatch(pending.item?.value as Value, patch);
-        await this.set(key, written, {
-          ...options,
-          ttlMs: options.ttlMs ?? pending.item?.ttlMs,
-          keys: (options.keys ?? options.columns ?? pending.item?.keys) as any,
-        });
-        return written;
-      }
-    }
-
     return this.runWithActiveUpdateLock(strKey, async () => {
       if (this.writeBatcher && !this.inTransaction) {
+        const pending = this.writeBatcher.getPending(key);
+        if (pending) {
+          const pendingExpired =
+            pending.type === "set" &&
+            pending.item?.ttlMs !== undefined &&
+            Date.now() - (pending.item.enqueuedAt ?? 0) >= pending.item.ttlMs;
+          const pendingSoftDeleted =
+            this.softDeleteEnabled &&
+            pending.type === "set" &&
+            isSoftDeletedValue(pending.item?.value);
+          if (pending.type === "delete" || pendingExpired || pendingSoftDeleted) {
+            if (!options.upsert) {
+              throw new KvdbError(
+                "QUERY",
+                `Cannot update key "${key}" in namespace "${this.deps.schemaName ?? this.namespace}": it does not exist`,
+              );
+            }
+            const base =
+              typeof options.default === "function" ? (options.default as any)() : options.default;
+            const written = applyPatch(base as Value, patch);
+            const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+            const autoSync = options.autoSyncKeys !== false;
+            const rawKeys = this.deps.schema
+              ? resolveSchemaKeysForSet(this.deps.schema, written, explicitKeys, autoSync)
+              : explicitKeys;
+            const before = this.deps.hooks.has("beforeWrite")
+              ? await this.deps.hooks.run("beforeWrite", {
+                  namespace: this.namespace,
+                  key: strKey,
+                  value: written as JsonValue,
+                  ttlMs: options.ttlMs,
+                })
+              : { namespace: this.namespace, key: strKey, value: written as JsonValue, ttlMs: options.ttlMs };
+            serializeFast(before.value);
+            const finalKeys = this.deps.schema
+              ? resolveSchemaKeysForSet(this.deps.schema, before.value, explicitKeys, autoSync)
+              : rawKeys;
+            if (this.deps.schema) {
+              validateColumnValues(this.deps.schema, finalKeys);
+            }
+            await this.writeBatcher.enqueue({
+              key,
+              value: before.value as Value,
+              keys: finalKeys,
+              autoSyncKeys: autoSync,
+              ttlMs: before.ttlMs,
+              skipCache: options.skipCache,
+            });
+            this.bumpKeyMutation(strKey);
+            this.notifyWatch(strKey, before.value as Value, "set");
+            return before.value as Value;
+          }
+          const clonedPending = safeClone(pending.item?.value as Value);
+          const written = applyPatch(clonedPending, patch);
+          const effectiveTtl = options.ttlMs ?? pending.item?.ttlMs;
+          const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+          const autoSync = options.autoSyncKeys !== false;
+          const rawKeys = this.deps.schema
+            ? resolveSchemaKeysForUpdate(
+                this.deps.schema,
+                written,
+                pending.item?.keys,
+                explicitKeys,
+                autoSync,
+              )
+            : (explicitKeys ?? pending.item?.keys);
+          const before = this.deps.hooks.has("beforeWrite")
+            ? await this.deps.hooks.run("beforeWrite", {
+                namespace: this.namespace,
+                key: strKey,
+                value: written as JsonValue,
+                ttlMs: effectiveTtl,
+              })
+            : { namespace: this.namespace, key: strKey, value: written as JsonValue, ttlMs: effectiveTtl };
+          serializeFast(before.value);
+          const finalKeys = this.deps.schema
+            ? resolveSchemaKeysForUpdate(
+                this.deps.schema,
+                before.value,
+                pending.item?.keys,
+                explicitKeys,
+                autoSync,
+              )
+            : rawKeys;
+          if (this.deps.schema) {
+            validateColumnValues(this.deps.schema, finalKeys);
+          }
+          await this.writeBatcher.enqueue({
+            key,
+            value: before.value as Value,
+            keys: finalKeys,
+            autoSyncKeys: autoSync,
+            ttlMs: before.ttlMs,
+            skipCache: options.skipCache,
+          });
+          this.bumpKeyMutation(strKey);
+          this.notifyWatch(strKey, before.value as Value, "set");
+          return before.value as Value;
+        }
         if (this.writeBatcher.hasPending(key) || this.writeBatcher.getInFlight(key)) {
           await this.writeBatcher.flush();
         }
@@ -540,7 +669,15 @@ export class Table<
         typeof options.default === "function" ? (options.default as any)() : options.default;
       const written = applyPatch(base as Value, patch);
       const writtenTtl = options.ttlMs;
-      const colsToUpdate = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+      const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+      const colsToWrite = schemaObj
+        ? resolveSchemaKeysForSet(
+            schemaObj,
+            written,
+            explicitKeys ?? current?.columns,
+            options.autoSyncKeys !== false,
+          )
+        : undefined;
       return {
         written,
         writtenTtl,
@@ -548,7 +685,7 @@ export class Table<
           value: serializeFast(written as JsonValue),
           ttlMs: writtenTtl,
           columns: schemaObj
-            ? validateColumnValues(schemaObj, colsToUpdate ?? current?.columns)
+            ? validateColumnValues(schemaObj, colsToWrite)
             : undefined,
         },
       };
@@ -556,7 +693,16 @@ export class Table<
 
     const written = applyPatch(parsedVal as Value, patch);
     const writtenTtl = options.ttlMs ?? ttlFromExpiry(current.expiresAt);
-    const colsToUpdate = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+    const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+    const colsToUpdate = schemaObj
+      ? resolveSchemaKeysForUpdate(
+          schemaObj,
+          written,
+          current.columns,
+          explicitKeys,
+          options.autoSyncKeys !== false,
+        )
+      : undefined;
     return {
       written,
       writtenTtl,
@@ -565,7 +711,7 @@ export class Table<
         ttlMs: writtenTtl,
         columns:
           schemaObj && colsToUpdate
-            ? validateColumnValues(schemaObj, { ...current.columns, ...colsToUpdate })
+            ? validateColumnValues(schemaObj, colsToUpdate)
             : undefined,
       },
     };
@@ -577,13 +723,15 @@ export class Table<
     patch: UpdatePatch<Value>,
     options: UpdateOptions<Columns, Value>,
   ): Promise<Value> {
+    this.bumpKeyMutation(strKey);
     const schema = await this.schemaDriver();
     const cKey = this.cacheKey(strKey, Boolean(schema));
     let written!: Value;
     let writtenTtl: number | undefined;
+    const hasBeforeWrite = this.deps.hooks.has("beforeWrite");
 
     if (schema) {
-      if (schema.updateRecord) {
+      if (schema.updateRecord && !hasBeforeWrite) {
         await schema.updateRecord(key, (current) => {
           const out = this.computeUpdateMutation(current, strKey, patch, options, schema.schema);
           written = out.written;
@@ -595,11 +743,23 @@ export class Table<
         const out = this.computeUpdateMutation(record, strKey, patch, options, schema.schema);
         written = out.written;
         writtenTtl = out.writtenTtl;
+        let encoded = out.result.value;
+        if (hasBeforeWrite) {
+          const before = await this.deps.hooks.run("beforeWrite", {
+            namespace: this.namespace,
+            key: strKey,
+            value: written as JsonValue,
+            ttlMs: writtenTtl,
+          });
+          written = before.value as Value;
+          writtenTtl = before.ttlMs;
+          encoded = serializeFast(written as JsonValue);
+        }
         await schema.setRecord(
           key,
-          out.result.value,
+          encoded,
           out.result.columns ?? record?.columns ?? {},
-          out.result.ttlMs,
+          writtenTtl,
         );
       }
     } else {
@@ -610,15 +770,27 @@ export class Table<
         writtenTtl = out.writtenTtl;
         return out.result;
       };
-      if (driver.update) {
+      if (driver.update && !hasBeforeWrite) {
         await driver.update(cKey, mutate);
       } else {
         const res = mutate(await driver.get(cKey));
-        await driver.set(cKey, res.value, res.ttlMs);
+        let encoded = res.value;
+        if (hasBeforeWrite) {
+          const before = await this.deps.hooks.run("beforeWrite", {
+            namespace: this.namespace,
+            key: strKey,
+            value: written as JsonValue,
+            ttlMs: writtenTtl,
+          });
+          written = before.value as Value;
+          writtenTtl = before.ttlMs;
+          encoded = serializeFast(written as JsonValue);
+        }
+        await driver.set(cKey, encoded, writtenTtl);
       }
     }
 
-    await this.emitWriteEffects([{ strKey, cKey, value: written, ttlMs: writtenTtl }]);
+    await this.emitWriteEffects([{ strKey, cKey, value: written, ttlMs: writtenTtl, skipCache: options.skipCache }]);
     return written;
   }
 
@@ -637,7 +809,8 @@ export class Table<
     assertPrimitiveKey(key);
     const strKey = String(key);
     return this.runWithActiveUpdateLock(strKey, async () => {
-      if (this.writeBatcher) await this.writeBatcher.flush();
+      await this.flushPendingBatchIfAny();
+      this.bumpKeyMutation(strKey);
       const schema = await this.schemaDriver();
       if (!schema) {
         throw new KvdbError(
@@ -650,6 +823,7 @@ export class Table<
       let finalValue!: Value;
       let finalColumns!: Columns;
       let finalTtl: number | undefined;
+      const hasBeforeWrite = this.deps.hooks.has("beforeWrite");
 
       const buildMutation = (
         current: { value: string; columns: Record<string, unknown>; expiresAt?: number } | undefined,
@@ -668,10 +842,18 @@ export class Table<
             : parsedCurrent
               ? parsedCurrent.value
               : (undefined as any);
-        const mergedCols = {
-          ...(parsedCurrent ? parsedCurrent.columns : {}),
-          ...(mutation.columns ?? {}),
-        } as Record<string, unknown>;
+        const mergedCols =
+          resolveSchemaKeysForUpdate(
+            schema.schema,
+            finalValue,
+            parsedCurrent?.columns,
+            mutation.columns as Record<string, unknown> | undefined,
+            true,
+          ) ??
+          ({
+            ...(parsedCurrent ? parsedCurrent.columns : {}),
+            ...(mutation.columns ?? {}),
+          } as Record<string, unknown>);
         const validatedCols = validateColumnValues(schema.schema, mergedCols);
         finalColumns = validatedCols as Columns;
         finalTtl =
@@ -684,11 +866,23 @@ export class Table<
         };
       };
 
-      if (schema.updateRecord) {
+      if (schema.updateRecord && !hasBeforeWrite) {
         await schema.updateRecord(key, buildMutation);
       } else {
         const next = buildMutation(await schema.getRecord(key));
-        await schema.setRecord(key, next.value, next.columns ?? {}, next.ttlMs);
+        let encoded = next.value;
+        if (hasBeforeWrite) {
+          const before = await this.deps.hooks.run("beforeWrite", {
+            namespace: this.namespace,
+            key: strKey,
+            value: finalValue as JsonValue,
+            ttlMs: finalTtl,
+          });
+          finalValue = before.value as Value;
+          finalTtl = before.ttlMs;
+          encoded = serializeFast(finalValue as JsonValue);
+        }
+        await schema.setRecord(key, encoded, next.columns ?? {}, finalTtl);
       }
 
       await this.emitWriteEffects([{ strKey, cKey, value: finalValue, ttlMs: finalTtl }]);
@@ -698,7 +892,7 @@ export class Table<
 
   async get(
     key: string | number,
-    options: { includeDeleted?: boolean } = {},
+    options: { includeDeleted?: boolean; skipCache?: boolean } = {},
   ): Promise<Value | undefined> {
     assertPrimitiveKey(key);
     const start = performance.now();
@@ -718,22 +912,23 @@ export class Table<
     if (!overlay.handled) {
       const schema = await this.schemaDriver();
       const cKey = this.cacheKey(strKey, Boolean(schema));
-      const cached =
-        this.deps.cache && !this.inTransaction
-          ? await this.deps.cache.get<Value>(cKey)
-          : undefined;
+      const useCache = Boolean(this.deps.cache && !options.skipCache && !this.inTransaction);
+      const cached = useCache
+        ? await this.deps.cache!.get<Value>(cKey)
+        : undefined;
       if (cached !== undefined) {
         this.deps.metrics?.recordCache(true);
         value = cached;
       } else {
         this.deps.metrics?.recordCache(false);
+        const mutToken = this.mutationToken(strKey);
         const rawEntry = schema
           ? await schema.getRecord(key)
           : await (await this.deps.getDriver()).get(cKey);
         if (rawEntry !== undefined) {
           value = deserialize<Value>(rawEntry.value);
-          if (this.deps.cache && !this.inTransaction) {
-            await this.deps.cache.set(cKey, value, ttlFromExpiry(rawEntry.expiresAt));
+          if (useCache && this.mutationToken(strKey) === mutToken) {
+            await this.deps.cache!.set(cKey, value, ttlFromExpiry(rawEntry.expiresAt));
           }
         }
       }
@@ -744,7 +939,7 @@ export class Table<
     }
 
     const finalValue = await this.applyAfterReadValue(strKey, value);
-    this.deps.metrics?.recordRead(performance.now() - start, finalValue !== undefined, strKey);
+    this.deps.metrics?.recordRead(performance.now() - start, finalValue !== undefined, strKey, this.namespace, "get");
     return finalValue;
   }
 
@@ -807,6 +1002,7 @@ export class Table<
 
     if (this.softDeleteEnabled && !options?.hard) {
       const updated = await this.runWithActiveUpdateLock(strKey, async () => {
+        this.bumpKeyMutation(strKey);
         const deletedAt = Date.now();
         const res = await this.mutateExistingRecord(key, (val) =>
           isSoftDeletedValue(val)
@@ -820,18 +1016,22 @@ export class Table<
         }
         return res.changed;
       });
-      this.deps.metrics?.recordDelete(performance.now() - start, updated, strKey);
+      this.deps.metrics?.recordDelete(performance.now() - start, updated, strKey, this.namespace, "delete");
       return updated;
     }
 
     if (this.activeUpdates.has(strKey)) await this.awaitActiveUpdatesForKeys([key]);
     if (this.writeBatcher && !this.inTransaction) {
+      this.bumpKeyMutation(strKey);
       const ok = await this.writeBatcher.enqueueDelete(key);
-      this.notifyWatch(strKey, undefined, "delete");
-      this.deps.metrics?.recordDelete(performance.now() - start, ok, strKey);
+      if (ok) {
+        this.notifyWatch(strKey, undefined, "delete");
+      }
+      this.deps.metrics?.recordDelete(performance.now() - start, ok, strKey, this.namespace, "delete");
       return ok;
     }
 
+    this.bumpKeyMutation(strKey);
     const schema = await this.schemaDriver();
     const cKey = this.cacheKey(strKey, Boolean(schema));
     await this.syncCacheOnWrite(cKey, undefined);
@@ -842,7 +1042,7 @@ export class Table<
       await this.invalidateQueryCache();
       this.notifyWatch(strKey, undefined, "delete");
     }
-    this.deps.metrics?.recordDelete(performance.now() - start, ok, strKey);
+    this.deps.metrics?.recordDelete(performance.now() - start, ok, strKey, this.namespace, "delete");
     return ok;
   }
 
@@ -851,6 +1051,7 @@ export class Table<
     assertPrimitiveKey(key);
     const strKey = String(key);
     return this.runWithActiveUpdateLock(strKey, async () => {
+      this.bumpKeyMutation(strKey);
       const res = await this.mutateExistingRecord(key, (val) => {
         if (!isSoftDeletedValue(val)) return { next: val, skip: true };
         const restored = unwrapSoftDeleted<Value>(val);
@@ -877,6 +1078,8 @@ export class Table<
 
   async exists(key: string | number): Promise<boolean> {
     assertPrimitiveKey(key);
+    const strKey = String(key);
+    if (this.activeUpdates.has(strKey)) await this.awaitActiveUpdatesForKeys([key]);
     if (this.softDeleteEnabled) {
       return (await this.get(key)) !== undefined;
     }
@@ -884,12 +1087,16 @@ export class Table<
     if (overlay.handled) return overlay.value !== undefined;
     const schema = await this.schemaDriver();
     if (schema) return (await schema.getRecord(key)) !== undefined;
-    return (await this.deps.getDriver()).has(toPhysicalKey(this.deps.scope, String(key)));
+    return (await this.deps.getDriver()).has(toPhysicalKey(this.deps.scope, strKey));
   }
 
   /** Clear this namespace only (not the whole backend). */
   async clear(): Promise<void> {
-    if (this.writeBatcher) await this.writeBatcher.flush();
+    if (this.activeUpdates.size > 0) {
+      await Promise.allSettled(Array.from(this.activeUpdates.values()));
+    }
+    if (this.writeBatcher && !this.inTransaction) await this.writeBatcher.flush();
+    this.bumpAllMutations();
     const schema = await this.schemaDriver();
     if (schema) {
       await schema.clear();
@@ -924,9 +1131,46 @@ export class Table<
 
     const schema = await this.schemaDriver();
     if (schema && !schema.getRecords) {
-      return Promise.all(
-        keys.map((k) => this.get(k, { includeDeleted: options.includeDeleted })),
+      const results = await Promise.all(
+        keys.map(async (k, idx) => {
+          const sk = strKeys[idx]!;
+          const cKey = this.cacheKey(sk, true);
+          let val =
+            this.deps.cache && !options.skipCache && !this.inTransaction
+              ? await this.deps.cache.get<Value>(cKey)
+              : undefined;
+          if (val !== undefined) {
+            this.deps.metrics?.recordCache(true);
+          } else {
+            this.deps.metrics?.recordCache(false);
+            const mutToken = this.mutationToken(sk);
+            const rec = await schema.getRecord(k);
+            if (rec !== undefined) {
+              val = deserialize<Awaited<Value>>(rec.value);
+              if (
+                this.deps.cache &&
+                !options.skipCache &&
+                !this.inTransaction &&
+                this.mutationToken(sk) === mutToken
+              ) {
+                await this.deps.cache.set(cKey, val, ttlFromExpiry(rec.expiresAt));
+              }
+            }
+          }
+          if (this.softDeleteEnabled && !options.includeDeleted && isSoftDeletedValue(val)) {
+            val = undefined;
+          }
+          return this.applyAfterReadValue(sk, val);
+        }),
       );
+      this.deps.metrics?.recordRead(
+        performance.now() - start,
+        results.some((v) => v !== undefined),
+        undefined,
+        this.namespace,
+        "getMany",
+      );
+      return results;
     }
 
     const isSchema = Boolean(schema);
@@ -959,6 +1203,8 @@ export class Table<
     }
 
     if (missKeys.length > 0) {
+      const missStrKeys = missKeys.map(String);
+      const mutTokens = missStrKeys.map((sk) => this.mutationToken(sk));
       const entries = schema
         ? await schema.getRecords!(missKeys)
         : driver!.getMany
@@ -971,7 +1217,12 @@ export class Table<
         if (entry !== undefined) {
           const val = deserialize<Value>(entry.value);
           results[missIndices[m]!] = val;
-          if (this.deps.cache && !options.skipCache && !this.inTransaction) {
+          if (
+            this.deps.cache &&
+            !options.skipCache &&
+            !this.inTransaction &&
+            this.mutationToken(missStrKeys[m]!) === mutTokens[m]
+          ) {
             backfills.push({
               key: missCacheKeys[m]!,
               value: val,
@@ -997,6 +1248,9 @@ export class Table<
     this.deps.metrics?.recordRead(
       performance.now() - start,
       results.some((v) => v !== undefined),
+      undefined,
+      this.namespace,
+      "getMany",
     );
     return results;
   }
@@ -1008,6 +1262,7 @@ export class Table<
       ttlMs?: number;
       keys?: Record<string, unknown>;
       columns?: Record<string, unknown>;
+      autoSyncKeys?: boolean;
     }[],
   ): Promise<void> {
     for (const item of items) assertPrimitiveKey(item.key);
@@ -1015,6 +1270,9 @@ export class Table<
     const start = performance.now();
     await this.awaitActiveUpdatesForKeys(items.map((i) => i.key));
     await this.flushPendingBatchIfAny();
+    for (const item of items) {
+      this.bumpKeyMutation(String(item.key));
+    }
 
     const effectiveItems = this.deps.hooks.has("beforeWrite")
       ? await Promise.all(
@@ -1033,15 +1291,21 @@ export class Table<
     const schema = await this.schemaDriver();
     const isSchema = Boolean(schema);
     if (schema) {
-      const recordsToSet = effectiveItems.map((item) => ({
-        key: item.key,
-        value: serializeFast(item.value),
-        columns: validateColumnValues(
+      const recordsToSet = effectiveItems.map((item) => {
+        const explicitKeys = (item.keys ?? item.columns) as Record<string, unknown> | undefined;
+        const resolvedKeys = resolveSchemaKeysForSet(
           schema.schema,
-          (item.keys ?? item.columns) as Record<string, unknown> | undefined,
-        ),
-        ttlMs: item.ttlMs,
-      }));
+          item.value,
+          explicitKeys,
+          item.autoSyncKeys !== false,
+        );
+        return {
+          key: item.key,
+          value: serializeFast(item.value),
+          columns: validateColumnValues(schema.schema, resolvedKeys),
+          ttlMs: item.ttlMs,
+        };
+      });
       if (schema.setRecords) {
         await schema.setRecords(recordsToSet);
       } else {
@@ -1071,26 +1335,38 @@ export class Table<
         ttlMs: item.ttlMs,
       })),
     );
-    this.deps.metrics?.recordWrite(performance.now() - start, true);
+    this.deps.metrics?.recordWrite(performance.now() - start, true, undefined, this.namespace, "setMany");
   }
 
   async deleteMany(keys: (string | number)[]): Promise<number> {
     for (const k of keys) assertPrimitiveKey(k);
     if (keys.length === 0) return 0;
     const start = performance.now();
+    await this.awaitActiveUpdatesForKeys(keys);
     await this.flushPendingBatchIfAny();
+
+    // Deduplicate keys while preserving first-seen order
+    const seenKeys = new Set<string>();
+    const uniqueKeys: (string | number)[] = [];
+    for (const k of keys) {
+      const sk = String(k);
+      if (!seenKeys.has(sk)) {
+        seenKeys.add(sk);
+        uniqueKeys.push(k);
+      }
+    }
 
     if (this.softDeleteEnabled) {
       const schema = await this.schemaDriver();
       if (schema && !schema.getRecords) {
         let count = 0;
-        for (const key of keys) if (await this.delete(key)) count++;
+        for (const key of uniqueKeys) if (await this.delete(key)) count++;
         return count;
       }
 
       const deletedAt = Date.now();
-      const strKeys = keys.map(String);
-      await this.awaitActiveUpdatesForKeys(keys);
+      const strKeys = uniqueKeys.map(String);
+      for (const sk of strKeys) this.bumpKeyMutation(sk);
 
       const isSchema = Boolean(schema);
       const driver = schema ? undefined : await this.deps.getDriver();
@@ -1098,7 +1374,7 @@ export class Table<
         ? []
         : strKeys.map((sk) => toPhysicalKey(this.deps.scope, sk));
       const existing = schema
-        ? await schema.getRecords!(keys)
+        ? await schema.getRecords!(uniqueKeys)
         : driver!.getMany
           ? await driver!.getMany(physicalKeys)
           : await Promise.all(physicalKeys.map((pk) => driver!.get(pk)));
@@ -1120,7 +1396,7 @@ export class Table<
         const softDeleted = markSoftDeleted(val, deletedAt);
         const strKey = strKeys[i]!;
         toMark.push({
-          key: isSchema ? keys[i]! : physicalKeys[i]!,
+          key: isSchema ? uniqueKeys[i]! : physicalKeys[i]!,
           cKey: isSchema ? this.cacheKey(strKey, true) : physicalKeys[i]!,
           strKey,
           value: serializeFast(softDeleted as JsonValue),
@@ -1164,19 +1440,20 @@ export class Table<
         for (const item of toMark) this.notifyWatch(item.strKey, undefined, "delete");
       }
 
-      this.deps.metrics?.recordDelete(performance.now() - start, toMark.length > 0);
+      this.deps.metrics?.recordDelete(performance.now() - start, toMark.length > 0, undefined, this.namespace, "deleteMany");
       return toMark.length;
     }
 
     const schema = await this.schemaDriver();
-    const strKeys = keys.map(String);
+    const strKeys = uniqueKeys.map(String);
+    for (const sk of strKeys) this.bumpKeyMutation(sk);
     let count = 0;
     if (schema) {
-      if (schema.deleteRecords) {
-        count = await schema.deleteRecords(keys);
-      } else {
-        for (const key of keys) if (await this.delete(key)) count++;
+      if (!schema.deleteRecords) {
+        for (const key of uniqueKeys) if (await this.delete(key)) count++;
+        return count;
       }
+      count = await schema.deleteRecords(uniqueKeys);
       await this.syncCacheBatch(
         strKeys.map((sk) => ({ cKey: this.cacheKey(sk, true), value: undefined })),
       );
@@ -1198,7 +1475,7 @@ export class Table<
       await this.invalidateQueryCache();
       for (const sk of strKeys) this.notifyWatch(sk, undefined, "delete");
     }
-    this.deps.metrics?.recordDelete(performance.now() - start, count > 0);
+    this.deps.metrics?.recordDelete(performance.now() - start, count > 0, undefined, this.namespace, "deleteMany");
     return count;
   }
 
@@ -1235,6 +1512,7 @@ export class Table<
       return live.length === 0 ? 0 : this.deleteMany(live.map((item) => item.key));
     }
     const driver = await this.deps.getDriver();
+    this.bumpAllMutations();
     const physicalPrefix = toPhysicalPrefix(this.deps.scope, prefix);
     const count = await driver.deleteByPrefix(physicalPrefix);
     if (count > 0) {
@@ -1458,7 +1736,7 @@ export class Table<
       if (cached !== undefined) {
         this.deps.metrics?.recordCache(true);
         const out = await this.applyAfterReadRows(cached);
-        this.deps.metrics?.recordRead(performance.now() - start, out.length > 0);
+        this.deps.metrics?.recordRead(performance.now() - start, out.length > 0, undefined, this.namespace, kind);
         return out;
       }
       this.deps.metrics?.recordCache(false);
@@ -1469,8 +1747,423 @@ export class Table<
       await this.deps.cache.set(qKey, raw, this.queryCacheTtlMs);
     }
     const finalResult = await this.applyAfterReadRows(raw);
-    this.deps.metrics?.recordRead(performance.now() - start, finalResult.length > 0);
+    this.deps.metrics?.recordRead(performance.now() - start, finalResult.length > 0, undefined, this.namespace, kind);
     return finalResult;
+  }
+
+  private async flushBatchedReadMetrics(
+    kind: "read" | "write" | "delete",
+    startMs: number,
+    success: boolean,
+    key?: string,
+    op?: string,
+  ): Promise<void> {
+    if (!this.deps.metrics) return;
+    const elapsed = performance.now() - startMs;
+    if (kind === "read") {
+      this.deps.metrics.recordRead(elapsed, success, key, this.namespace, op);
+    } else if (kind === "write") {
+      this.deps.metrics.recordWrite(elapsed, success, key, this.namespace, op);
+    } else {
+      this.deps.metrics.recordDelete(elapsed, success, key, this.namespace, op);
+    }
+  }
+
+  /**
+   * Read a key, throwing `KvdbNotFoundError` (or custom error) when missing or expired.
+   */
+  async getOrThrow(
+    key: string | number,
+    errorOrMessage?: string | (() => Error),
+  ): Promise<Value> {
+    const value = await this.get(key);
+    if (value === undefined) {
+      if (typeof errorOrMessage === "function") {
+        throw errorOrMessage();
+      }
+      throw new KvdbNotFoundError(
+        errorOrMessage ?? `Key "${String(key)}" not found in table "${this.namespace}"`,
+      );
+    }
+    return value;
+  }
+
+  /**
+   * Read-through loader with in-process Singleflight deduplication: concurrent callers
+   * for the same missing key share a single `factory()` invocation and populate cache/DB once.
+   */
+  async getOrSet(
+    key: string | number,
+    factory: () => Value | Promise<Value>,
+    options: SetOptions<Columns> = {},
+  ): Promise<Value> {
+    assertPrimitiveKey(key);
+    const existing = await this.get(key, { skipCache: options.skipCache });
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    const strKey = String(key);
+    const inFlight = this.inFlightGetOrSet.get(strKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const task = (async (): Promise<Value> => {
+      const doubleChecked = await this.get(key, { skipCache: options.skipCache });
+      if (doubleChecked !== undefined) {
+        return doubleChecked;
+      }
+      const produced = await factory();
+      await this.set(key, produced, options);
+      return produced;
+    })();
+
+    this.inFlightGetOrSet.set(strKey, task);
+    try {
+      return await task;
+    } finally {
+      this.inFlightGetOrSet.delete(strKey);
+    }
+  }
+
+  /**
+   * Atomically set a key only if it does not currently exist (or is expired/soft-deleted).
+   * Returns `true` if inserted, `false` if an existing entry already exists.
+   */
+  async setIfAbsent(
+    key: string | number,
+    value: Value,
+    options: SetOptions<Columns> = {},
+  ): Promise<boolean> {
+    assertPrimitiveKey(key);
+    try {
+      await this.update(
+        key,
+        (curr) => {
+          if (curr !== undefined) {
+            throw new Error("__KVDB_SET_IF_ABSENT_EXISTS__");
+          }
+          return value;
+        },
+        { ...options, upsert: true },
+      );
+      return true;
+    } catch (err: any) {
+      if (err?.message === "__KVDB_SET_IF_ABSENT_EXISTS__") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Insert a new record without requiring a separate key argument when using Schema Tables or UUID IDs.
+   * Extracts `value[primaryKey]` if present, or generates a UUID for string primary keys.
+   * Throws `KvdbConflictError` if the target key already exists.
+   */
+  async insert(
+    value: Value,
+    options: InsertOptions<Columns> = {},
+  ): Promise<{ key: string | number; value: Value; columns: Partial<Columns> }> {
+    const schemaDriver = await this.schemaDriver();
+    const activeSchema = schemaDriver?.schema ?? this.deps.schema;
+    let targetKey: string | number;
+
+    if (options.key !== undefined) {
+      assertPrimitiveKey(options.key);
+      targetKey = options.key;
+    } else if (activeSchema) {
+      const pkName = activeSchema.primaryKey?.name ?? "key";
+      const pkType = activeSchema.primaryKey?.type ?? "string";
+      const candidate =
+        isPlainObject(value) && Object.hasOwn(value, pkName) ? value[pkName] : undefined;
+
+      if (pkType === "integer") {
+        if (typeof candidate !== "number" || !Number.isSafeInteger(candidate)) {
+          throw new KvdbSchemaError(
+            `insert() requires an integer primary key "${pkName}" via options.key or value.${pkName}`,
+          );
+        }
+        targetKey = candidate;
+      } else {
+        targetKey =
+          typeof candidate === "string" && candidate.length > 0 ? candidate : randomUUID();
+      }
+    } else {
+      targetKey = randomUUID();
+    }
+
+    const { key: _ignoredKey, ...setOpts } = options;
+    const inserted = await this.setIfAbsent(targetKey, value, setOpts);
+    if (!inserted) {
+      throw new KvdbConflictError(
+        `Key "${String(targetKey)}" already exists in table "${this.namespace}"`,
+      );
+    }
+
+    const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+    const cols = activeSchema
+      ? (validateColumnValues(
+          activeSchema,
+          resolveSchemaKeysForSet(activeSchema, value, explicitKeys, options.autoSyncKeys !== false),
+        ) as Partial<Columns>)
+      : ({} as Partial<Columns>);
+    return { key: targetKey, value, columns: cols };
+  }
+
+  /**
+   * Shallow-merge a partial object into an existing record (respecting prototype-pollution guards).
+   */
+  async patch(
+    key: string | number,
+    partial: Partial<Value>,
+    options: UpdateOptions<Columns, Value> = {},
+  ): Promise<Value> {
+    return this.update(key, partial as UpdatePatch<Value>, options);
+  }
+
+  /**
+   * Update multiple keys with bounded concurrency, preserving input order and per-key locking.
+   */
+  async updateMany(
+    updates: Array<{
+      key: string | number;
+      patch: UpdatePatch<Value>;
+      options?: UpdateOptions<Columns, Value>;
+    }>,
+    options: { concurrency?: number } = {},
+  ): Promise<Value[]> {
+    if (updates.length === 0) return [];
+    const concurrency = Math.max(1, Math.min(32, Math.floor(options.concurrency ?? 8)));
+    const results: Value[] = new Array(updates.length);
+    let nextIdx = 0;
+
+    const workers = Array.from({ length: Math.min(concurrency, updates.length) }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= updates.length) break;
+        const item = updates[idx]!;
+        results[idx] = await this.update(item.key, item.patch, item.options);
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
+  /**
+   * Stream records matching `where` in batches and update each atomically.
+   * Returns total number of updated records (skipping records deleted concurrently).
+   */
+  async updateWhere(
+    where: Record<string, unknown>,
+    mutator: (current: Value, key: string) => Value,
+    options: { limit?: number; batchSize?: number; columns?: Record<string, unknown>; includeDeleted?: boolean } = {},
+  ): Promise<number> {
+    const start = performance.now();
+    const batchSize = Math.max(1, Math.min(500, Math.floor(options.batchSize ?? 100)));
+    let updatedCount = 0;
+    const keys: string[] = [];
+
+    for await (const entry of this.findCursor({
+      where,
+      columns: options.columns,
+      limit: options.limit,
+      includeDeleted: options.includeDeleted,
+    })) {
+      keys.push(entry.key);
+    }
+
+    for (let i = 0; i < keys.length; i += batchSize) {
+      const slice = keys.slice(i, i + batchSize);
+      const outcomes = await Promise.all(
+        slice.map(async (k) => {
+          try {
+            await this.update(k, (curr) => {
+              if (curr === undefined) {
+                throw new Error("__KVDB_UPDATE_WHERE_MISSING__");
+              }
+              return mutator(curr, k);
+            });
+            return 1;
+          } catch (err: any) {
+            if (err?.message === "__KVDB_UPDATE_WHERE_MISSING__") return 0;
+            if (err instanceof KvdbError && err.code === "QUERY" && err.message.includes("does not exist")) {
+              return 0;
+            }
+            throw err;
+          }
+        }),
+      );
+      for (const n of outcomes) updatedCount += n;
+    }
+
+    await this.flushBatchedReadMetrics("write", start, updatedCount > 0, undefined, "updateWhere");
+    return updatedCount;
+  }
+
+  /**
+   * Stream keys matching `where` and delete them in chunks. Supports `hard: true` with softDelete.
+   */
+  async deleteWhere(
+    where: Record<string, unknown>,
+    options: { limit?: number; batchSize?: number; columns?: Record<string, unknown>; hard?: boolean } = {},
+  ): Promise<number> {
+    const start = performance.now();
+    const batchSize = Math.max(1, Math.min(500, Math.floor(options.batchSize ?? 200)));
+    const targetKeys: string[] = [];
+    const minimalSelect = !this.deps.hooks.has("afterRead")
+      ? this.softDeleteEnabled
+        ? ["_deletedAt"]
+        : ["_id"]
+      : undefined;
+    for await (const entry of this.findCursor({
+      where,
+      columns: options.columns,
+      limit: options.limit,
+      includeDeleted: Boolean(options.hard),
+      select: minimalSelect,
+    })) {
+      targetKeys.push(entry.key);
+    }
+
+    let deletedTotal = 0;
+    for (let i = 0; i < targetKeys.length; i += batchSize) {
+      const batch = targetKeys.slice(i, i + batchSize);
+      if (options.hard && this.softDeleteEnabled) {
+        const counts = await Promise.all(batch.map((k) => this.hardDelete(k)));
+        for (const ok of counts) if (ok) deletedTotal++;
+      } else {
+        deletedTotal += await this.deleteMany(batch);
+      }
+    }
+
+    await this.flushBatchedReadMetrics("delete", start, deletedTotal > 0, undefined, "deleteWhere");
+    return deletedTotal;
+  }
+
+  /** Return the first matching entry or `undefined`. */
+  async findOne(query: FindQuery = {}): Promise<{ key: string; value: Value } | undefined> {
+    const rows = await this.find({ ...query, limit: 1 });
+    return rows[0];
+  }
+
+  /** Return the first matching physical schema record or `undefined`. */
+  async findOneRecord(query: FindQuery = {}): Promise<PhysicalRecord<Columns, Value> | undefined> {
+    const rows = await this.findRecords({ ...query, limit: 1 });
+    return rows[0];
+  }
+
+  /**
+   * Execute a standard page-based query returning items together with total counts and page flags.
+   */
+  async paginate(query: PaginateQuery = {}): Promise<PaginatedResult<Value>> {
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    if (!Number.isSafeInteger(page) || page < 1) {
+      throw new KvdbError("CONFIG", `paginate page must be an integer >= 1, got ${page}`, {
+        detailCode: "VALIDATION",
+      });
+    }
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 1000) {
+      throw new KvdbError("CONFIG", `paginate pageSize must be between 1 and 1000, got ${pageSize}`, {
+        detailCode: "VALIDATION",
+      });
+    }
+
+    const { page: _p, pageSize: _ps, limit: _l, offset: _o, ...baseQuery } = query;
+    const [total, items] = await Promise.all([
+      this.count({
+        where: baseQuery.where,
+        columns: baseQuery.columns,
+        includeDeleted: baseQuery.includeDeleted,
+      }),
+      this.find({
+        ...baseQuery,
+        limit: pageSize,
+        offset: (page - 1) * pageSize,
+      }),
+    ]);
+
+    const totalPages = total === 0 ? 0 : Math.ceil(total / pageSize);
+    return {
+      items,
+      total,
+      page,
+      pageSize,
+      totalPages,
+      hasNext: page < totalPages,
+      hasPrev: page > 1,
+    };
+  }
+
+  /**
+   * Unified streaming prefix scan across both basic KV tables and physical Schema tables.
+   */
+  async *scan(
+    prefix?: string,
+    options: { includeDeleted?: boolean } = {},
+  ): AsyncGenerator<{ key: string; value: Value }, void, unknown> {
+    await this.flushPendingBatchIfAny();
+    const schema = await this.schemaDriver();
+    const hasAfterRead = this.deps.hooks.has("afterRead");
+    if (schema) {
+      const iter = this.findCursor({ includeDeleted: options.includeDeleted });
+      for await (const row of iter) {
+        if (prefix && !row.key.startsWith(prefix)) continue;
+        yield row;
+      }
+      return;
+    }
+
+    const driver = await this.deps.getDriver();
+    if (!driver.iterator) {
+      for await (const row of this.findCursor({ includeDeleted: options.includeDeleted })) {
+        if (prefix && !row.key.startsWith(prefix)) continue;
+        yield row;
+      }
+      return;
+    }
+
+    const physPrefix = toPhysicalPrefix(this.deps.scope, prefix ?? "");
+    const now = Date.now();
+    for await (const [physKey, entry] of driver.iterator(physPrefix)) {
+      if (entry.expiresAt !== undefined && entry.expiresAt <= now) continue;
+      const userKey = toUserKey(this.deps.scope, physKey);
+      if (userKey.startsWith("_qce:") || userKey.startsWith("__kvdb_")) continue;
+      const parsed = deserialize<Value>(entry.value);
+      if (this.softDeleteEnabled && !options.includeDeleted && isSoftDeletedValue(parsed)) continue;
+      const finalVal = hasAfterRead ? ((await this.applyAfterReadValue(userKey, parsed)) as Value) : parsed;
+      yield { key: userKey, value: finalVal };
+    }
+  }
+
+  /**
+   * Stream all active keys (optionally filtered by prefix) across KV and Schema tables.
+   */
+  async *keys(
+    prefix?: string,
+    options: { includeDeleted?: boolean } = {},
+  ): AsyncGenerator<string, void, unknown> {
+    await this.flushPendingBatchIfAny();
+    const schema = await this.schemaDriver();
+    if (!schema && !this.softDeleteEnabled) {
+      const driver = await this.deps.getDriver();
+      if (driver.iterator) {
+        const physPrefix = toPhysicalPrefix(this.deps.scope, prefix ?? "");
+        const now = Date.now();
+        for await (const [physKey, entry] of driver.iterator(physPrefix)) {
+          if (entry.expiresAt !== undefined && entry.expiresAt <= now) continue;
+          const userKey = toUserKey(this.deps.scope, physKey);
+          if (userKey.startsWith("_qce:") || userKey.startsWith("__kvdb_")) continue;
+          yield userKey;
+        }
+        return;
+      }
+    }
+    for await (const entry of this.scan(prefix, options)) {
+      yield entry.key;
+    }
   }
 
   async find(query: FindQuery = {}): Promise<{ key: string; value: Value }[]> {
@@ -1504,7 +2197,7 @@ export class Table<
       const cached = await this.deps.cache.get<number>(qKey);
       if (cached !== undefined) {
         this.deps.metrics?.recordCache(true);
-        this.deps.metrics?.recordRead(performance.now() - start, true);
+        this.deps.metrics?.recordRead(performance.now() - start, true, undefined, this.namespace, "count");
         return cached;
       }
       this.deps.metrics?.recordCache(false);
@@ -1550,7 +2243,7 @@ export class Table<
     if (qKey && this.deps.cache) {
       await this.deps.cache.set(qKey, total, this.queryCacheTtlMs);
     }
-    this.deps.metrics?.recordRead(performance.now() - start, true);
+    this.deps.metrics?.recordRead(performance.now() - start, true, undefined, this.namespace, "count");
     return total;
   }
 
@@ -1575,14 +2268,9 @@ export class Table<
 
   async getRecord(key: string | number): Promise<PhysicalRecord<Columns, Value> | undefined> {
     assertPrimitiveKey(key);
+    const strKey = String(key);
+    if (this.activeUpdates.has(strKey)) await this.awaitActiveUpdatesForKeys([key]);
     await this.flushPendingBatchIfAny();
-    if (this.deps.hooks.has("beforeRead")) {
-      await this.deps.hooks.run("beforeRead", {
-        namespace: this.namespace,
-        key: String(key),
-        value: undefined,
-      });
-    }
     const schema = await this.schemaDriver();
     if (!schema) {
       const value = await this.get(key);
@@ -1594,6 +2282,13 @@ export class Table<
             keys: {} as Partial<Columns>,
             value,
           };
+    }
+    if (this.deps.hooks.has("beforeRead")) {
+      await this.deps.hooks.run("beforeRead", {
+        namespace: this.namespace,
+        key: strKey,
+        value: undefined,
+      });
     }
     const record = await schema.getRecord(key);
     if (!record) return undefined;
@@ -1612,6 +2307,9 @@ export class Table<
     keyName: string,
     keyValue: unknown,
   ): Promise<PhysicalRecord<Columns, Value> | undefined> {
+    if (this.activeUpdates.size > 0) {
+      await Promise.allSettled(Array.from(this.activeUpdates.values()));
+    }
     await this.flushPendingBatchIfAny();
     const schema = await this.schemaDriver();
     if (!schema) {
@@ -1622,6 +2320,13 @@ export class Table<
     }
     if (!schema.getRecordByKey) {
       throw new KvdbError("UNSUPPORTED", "Driver does not support getRecordByKey");
+    }
+    if (this.deps.hooks.has("beforeRead")) {
+      await this.deps.hooks.run("beforeRead", {
+        namespace: this.namespace,
+        key: `${keyName}:${String(keyValue)}`,
+        value: undefined,
+      });
     }
     const record = await schema.getRecordByKey(keyName, keyValue);
     if (!record) return undefined;
@@ -1641,7 +2346,7 @@ export class Table<
 
   /** Dynamically add a secondary key to this table and evolve underlying physical schema. */
   async addKey(name: string, definition: KeyDefinition): Promise<void> {
-    if (this.writeBatcher) await this.writeBatcher.flush();
+    await this.flushPendingBatchIfAny();
     const schemaDriver = await this.schemaDriver();
     if (!schemaDriver) {
       throw new KvdbError(
@@ -1654,11 +2359,12 @@ export class Table<
     }
     await schemaDriver.addKey(name, definition);
     this.deps.schema = schemaDriver.schema;
+    await this.invalidateQueryCache();
   }
 
   /** Dynamically add an index to this table. */
   async addIndex(definition: TableIndexDefinition | MultiKeyIndexDefinition): Promise<void> {
-    if (this.writeBatcher) await this.writeBatcher.flush();
+    await this.flushPendingBatchIfAny();
     const schemaDriver = await this.schemaDriver();
     if (!schemaDriver) {
       throw new KvdbError(
@@ -1682,6 +2388,9 @@ export class Table<
     amount: number = 1,
     options: { path?: string; ttlMs?: number; default?: number } = {},
   ): Promise<number> {
+    if (typeof amount !== "number" || !Number.isFinite(amount)) {
+      throw new KvdbError("QUERY", "Increment amount must be a finite number");
+    }
     const initial = options.default ?? 0;
     let finalValue = 0;
 
@@ -1699,6 +2408,15 @@ export class Table<
       });
     }
 
+    const toNum = (raw: unknown): number => {
+      if (typeof raw === "number") return Number.isFinite(raw) ? raw : initial;
+      if (typeof raw === "string" && raw.trim() !== "") {
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : initial;
+      }
+      return initial;
+    };
+
     await this.update(
       key,
       (curr: any) => {
@@ -1707,27 +2425,22 @@ export class Table<
           let target = obj;
           for (let i = 0; i < pathSegments.length - 1; i++) {
             const seg = pathSegments[i]!;
+            const existing = target[seg];
             target[seg] =
-              !target[seg] || typeof target[seg] !== "object" || Array.isArray(target[seg])
+              !existing || typeof existing !== "object"
                 ? {}
-                : { ...target[seg] };
+                : Array.isArray(existing)
+                  ? [...existing]
+                  : { ...existing };
             target = target[seg];
           }
           const lastSeg = pathSegments[pathSegments.length - 1]!;
-          const currentNum =
-            typeof target[lastSeg] === "number"
-              ? target[lastSeg]
-              : Number(target[lastSeg]) || initial;
+          const currentNum = toNum(target[lastSeg]);
           finalValue = currentNum + amount;
           target[lastSeg] = finalValue;
           return obj as Value;
         }
-        const currentNum =
-          typeof curr === "number"
-            ? curr
-            : curr !== undefined && !Number.isNaN(Number(curr))
-              ? Number(curr)
-              : initial;
+        const currentNum = curr === undefined ? initial : toNum(curr);
         finalValue = currentNum + amount;
         return finalValue as unknown as Value;
       },

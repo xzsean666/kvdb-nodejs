@@ -93,11 +93,17 @@ export class LockManager {
         this.metrics.recordLock(true, contended);
         let active = true;
         let heartbeatTimer: NodeJS.Timeout | undefined;
+        let extendQueue: Promise<boolean> = Promise.resolve(true);
 
         const release = async (): Promise<boolean> => {
           if (!active) return false;
           active = false;
-          if (heartbeatTimer) clearInterval(heartbeatTimer);
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = undefined;
+          }
+          // Wait for any in-flight extend to settle before deleting/releasing the lock
+          await extendQueue.catch(() => false);
 
           if (useNativeRedis) {
             try {
@@ -124,7 +130,7 @@ export class LockManager {
           }
         };
 
-        const extend = async (additionalTtlMs: number = ttlMs): Promise<boolean> => {
+        const runExtend = async (additionalTtlMs: number): Promise<boolean> => {
           if (!active) return false;
           if (!Number.isFinite(additionalTtlMs) || additionalTtlMs <= 0) {
             return false;
@@ -133,51 +139,95 @@ export class LockManager {
             try {
               const ok = await driver.nativeExtendLock!(physKey, token, additionalTtlMs);
               if (ok) {
-                expiresAt = Date.now() + additionalTtlMs;
-                return true;
+                if (active) {
+                  expiresAt = Math.max(expiresAt, Date.now() + additionalTtlMs);
+                  return true;
+                }
+                return false;
               }
               active = false;
-              if (heartbeatTimer) clearInterval(heartbeatTimer);
+              if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+                heartbeatTimer = undefined;
+              }
               return false;
             } catch {
-              active = false;
-              if (heartbeatTimer) clearInterval(heartbeatTimer);
+              if (Date.now() >= expiresAt) {
+                active = false;
+                if (heartbeatTimer) {
+                  clearInterval(heartbeatTimer);
+                  heartbeatTimer = undefined;
+                }
+              }
               return false;
             }
           }
+
+          let committedExp = expiresAt;
+          let lockLost = false;
           try {
-            let success = false;
             await this.lockTable.update(
               key,
               (curr) => {
                 const nowTime = Date.now();
                 if (
+                  active &&
                   curr &&
                   curr.token === token &&
                   typeof curr.expiresAt === "number" &&
                   curr.expiresAt > nowTime
                 ) {
-                  const newExp = nowTime + additionalTtlMs;
-                  expiresAt = newExp;
-                  success = true;
-                  return { ...curr, expiresAt: newExp };
+                  committedExp = nowTime + additionalTtlMs;
+                  return { ...curr, expiresAt: committedExp };
                 }
+                lockLost = true;
                 throw new Error("__KVDB_LOCK_LOST__");
               },
               { ttlMs: additionalTtlMs },
             );
-            return success;
+            if (!active) {
+              return false;
+            }
+            expiresAt = Math.max(expiresAt, committedExp);
+            return true;
           } catch {
-            active = false;
-            if (heartbeatTimer) clearInterval(heartbeatTimer);
+            if (lockLost || Date.now() >= expiresAt) {
+              active = false;
+              if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+                heartbeatTimer = undefined;
+              }
+            }
             return false;
           }
         };
 
-        if (autoHeartbeat && ttlMs >= 1000) {
-          const interval = Math.max(500, Math.floor(ttlMs / 2));
+        const extend = (additionalTtlMs: number = ttlMs): Promise<boolean> => {
+          if (!active) return Promise.resolve(false);
+          if (!Number.isFinite(additionalTtlMs) || additionalTtlMs <= 0) {
+            return Promise.resolve(false);
+          }
+          const next = extendQueue.then(
+            () => runExtend(additionalTtlMs),
+            () => runExtend(additionalTtlMs),
+          );
+          extendQueue = next.catch(() => false);
+          return next;
+        };
+
+        if (autoHeartbeat && ttlMs >= 100) {
+          const interval = Math.max(50, Math.min(Math.floor(ttlMs / 2), 30_000));
+          let heartbeatInFlight = false;
           heartbeatTimer = setInterval(() => {
-            extend().catch(() => {});
+            if (!active || heartbeatInFlight) return;
+            // Avoid shrinking a longer manual extend() down to ttlMs
+            if (expiresAt - Date.now() > ttlMs) return;
+            heartbeatInFlight = true;
+            extend(ttlMs)
+              .catch(() => {})
+              .finally(() => {
+                heartbeatInFlight = false;
+              });
           }, interval);
           heartbeatTimer.unref?.();
         }
@@ -191,6 +241,9 @@ export class LockManager {
           },
           extend,
           release,
+          async [Symbol.asyncDispose]() {
+            await release().catch(() => {});
+          },
         };
 
         return handle;

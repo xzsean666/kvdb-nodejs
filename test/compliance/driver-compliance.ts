@@ -318,6 +318,28 @@ export function describeDriverCompliance(label: string, makeDriver: MakeDriver):
           const nonNullKeys = streamed.filter((k) => k !== "s4");
           expect(nonNullKeys).toEqual(["s2", "s3", "s1"]);
         }
+
+        if (driver.update) {
+          const winners: string[] = [];
+          await Promise.all(
+            ["w1", "w2", "w3", "w4"].map(async (tag) => {
+              try {
+                await driver.update!("race_create_key", (curr) => {
+                  if (curr !== undefined) {
+                    throw new Error("__RACE_ALREADY_EXISTS__");
+                  }
+                  return { value: JSON.stringify({ winner: tag }) };
+                });
+                winners.push(tag);
+              } catch (err: any) {
+                if (err?.message !== "__RACE_ALREADY_EXISTS__") throw err;
+              }
+            }),
+          );
+          expect(winners).toHaveLength(1);
+          const stored = await driver.get("race_create_key");
+          expect(stored && JSON.parse(stored.value).winner).toBe(winners[0]);
+        }
       });
     });
   });

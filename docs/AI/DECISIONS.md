@@ -267,3 +267,27 @@
   2. **热路径与原生 Redis Pub/Sub**：`Driver` 扩展可选 `nativePublish`/`nativeSubscribe`，`RedisDriver` 通过懒创建独立 `duplicate()` 订阅连接消除 50ms `SCAN` 轮询；`SchemaTableDriver` 新增 `getRecords(keys)` 并在 `Table.getMany()`、`flushSchemaBatch`、`softDelete deleteMany()` 全面批量化。
   3. **Hook 一致性与原子软删除**：`softDelete` `delete()` 与 `restore()` 纳入 `runWithActiveUpdateLock` 与原子 `update`/`updateRecord`；`beforeWrite`/`afterRead`/`beforeQuery`/`afterQuery` 在批读写与 Schema 表路径完整对齐（通过内部 `streamRawCursor` 避免 `QueryCache` 二次解密）。
   4. **认知驱动拆分与子路径导出**：拆出 `table-query.ts`、`table-mutations.ts` 与四引擎 `*-schema-table.ts`，配置 `kvdb-sdk/cache`、`kvdb-sdk/sqlite` 等 9 个子路径导出，修正 `README.md`、`BUILD.md`、`examples/21` 及 `package.json`。
+
+### KD-27. 全仓安全/性能/功能性深度审计与全模块全面修复 (`TASK-059` ~ `TASK-063`)
+- **背景与理由**：
+  全面审计暴露若干深层正确性与安全隐患：`$like` 正则化引发的 ReDoS、非 JSON 查询操作数与嵌套 `$` 注入、PostgreSQL 异构 `$in` 数组转型失败、`WriteBatcher.clear()` 回退 `completedSeq`、`skipCache` 在微批中未生效、缓存回填写入竞态、`SQLite` 事务与外部并发交错、PG `setMany` 重复键触发 `21000`、`Queue` 周期调度二次触发及 `Worker`/`BlobStorage`/`LockManager`/`PubSubManager`/`IdempotencyManager` 边界竞态。
+- **决策内容**：
+  1. **查询与反序列化零信任边界**：禁用前缀 `$` 嵌套字段路径、拒绝 `RegExp`/`Function`/`NaN`/`Infinity`/循环查询操作数、`matchSqlLike` 线性双指针匹配取代正则、`compareValues` 严格类型分组实现全序传递性、PostgreSQL `$in`/`$nin` 按 JS 原始类型拆分绑定，保持现有单元测试允许的字段内 `$` 与应用侧 `_deletedAt` 往返语义。
+  2. **核心一致性与驱动事务安全**：引入 per-key 单调写版本号保护缓存回填、`WriteBatcher` 严格单调完成序号与 `skipCache` 透传、SQLite `withTxIsolation` + 串行保存点、PG/MySQL `setMany`/`setRecords` 键去重与 `queryable` 事务绑定、`RedisDriver` 显式空值标记 CAS 与真实 `supportsTransactions: false` 声明。
+  3. **扩展子系统状态机收口**：`Queue` 调度统一仅由 `pop()` 单次原子占位后继任务、`Worker` 停机通过 `releaseLease()` 归还待处理任务、`BlobStorage` 显式收集所有并发上传结果且先删分块后删元数据、`LockManager`/`IdempotencyManager`/`PubSubManager` 全量收口并发释放与状态转换竞态。
+
+### KD-28. Milestone 9 生产级开发者体验、实用功能完备性与稳健升级 (`TASK-064` ~ `TASK-067`)
+- **背景与理由**：
+  在全仓安全和正确性收口后，作为 Node.js 生产级 SDK，核心痛点转向开发者体验与高频原语缺失：连接需要显式重复声明 `driver`+`url`、缺少 `Symbol.asyncDispose` 自动化资源释放、Schema 定义与泛型重复书写、`Table` 缺少 `findOne`/`getOrSet`(Singleflight)/`setIfAbsent`/`patch`/`paginate`/`updateWhere`/`deleteWhere`/`scan`/`updateMany` 与 `getBlobStream` 入口、以及缺少 `capabilities()`/`stats()`/`onSlowQuery` 与结构化 `isKvdbError` 诊断支持。
+- **决策内容**：
+  1. **向后兼容的现代入口与生命周期**：`KVDB.open(urlOrOptions, overrides?)` 与可选 `driver` 自动识别 URL scheme，同时完整保留 `new KVDB({ driver, ... })`；为 `KVDB`、`LockHandle`、`Subscription` 实现 `[Symbol.asyncDispose]()` 适配 `await using` 语法；提供 `poolConfig` 通用连接池选项向四大远程驱动映射并保留 `pool` 透传通道。
+  2. **单一事实来源 Schema 与高性价比 Table 原语**：通过 `defineSchema()` + `db.schemaTable()` 实现列类型自动推断；`getOrSet()` 内置进程内 Singleflight 避免热点并发击穿；`scan()` / `keys()` / `updateWhere()` / `deleteWhere()` 统一支持基础 KV 表与物理 Schema 表；`paginate()` 返回完整分页元数据。
+  3. **向后兼容的错误细分与慢查询监控**：保留 `KvdbErrorCode` 原有 5 个枚举值不破坏既有断言，新增细粒度可选 `detailCode`、类型守卫 `isKvdbError()`、`KvdbNotFoundError`/`KvdbConflictError`/`KvdbTimeoutError`、`db.capabilities()`/`db.stats()` 与脱敏慢操作回调 `onSlowQuery`。
+
+### KD-29. Multi-Key 搜索键按需预编译自动提取与无主键 `insert` (`TASK-068` ~ `TASK-070`)
+- **背景与理由**：
+  用户仅将有查询/排序需求的少数业务字段声明为 Schema `keys` 物理列以获得 B-Tree 原生索引性能，但在 `set`/`setMany`/`patch`/`update` 时必须手写将字段再搬运一次到 `options.keys`，容易遗漏且在更新 `value` 时导致物理列与 JSON 不一致。
+- **决策内容**：
+  1. **零正则 O(1) 预编译路径提取**：`KeyDefinition` 新增可选 `path?: string`；`normalizeTableSchema()` 在初始化时预拆分一次路径段数组；写入路径优先采纳显式 `options.keys`，其次自动从 `value`（含 `patch` 后的新 `value`）按路径提取已有值；若更新时 `value` 未携带某个此前独立的物理列则保留原列值（不误擦除），确保兼容所有分立存储模式。
+  2. **热路径性能优先**：仅在存在物理 `schema` 且未关闭 `autoSyncKeys` 时提取声明的少数字段，普通 KV 表零开销，不额外增加数据库往返。
+  3. **`table.insert(value, options?)`**：支持无主键值快速写入（复用 `value[pkName]` 或生成 UUID 并以防覆盖语义插入，冲突抛 `KvdbConflictError`）。

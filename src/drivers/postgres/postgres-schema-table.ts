@@ -8,7 +8,7 @@ import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
 import { PostgresDialect } from "./dialect.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
-import { KvdbConfigError } from "../../core/errors.js";
+import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
 import { serialize, deserialize } from "../../core/serializer.js";
 import {
@@ -152,10 +152,16 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     }>,
   ): Promise<void> {
     if (items.length === 0) return;
+    // Deduplicate by primary key (last write wins) to avoid PG 21000 ON CONFLICT error
+    const deduped = new Map<string | number, typeof items[number]>();
+    for (const item of items) {
+      deduped.set(item.key, item);
+    }
+    const uniqueItems = Array.from(deduped.values());
     const sortedItems =
-      items.length > 1
-        ? items.slice().sort((a, b) => compareKeysDeterministic(a.key, b.key))
-        : items;
+      uniqueItems.length > 1
+        ? uniqueItems.sort((a, b) => compareKeysDeterministic(a.key, b.key))
+        : uniqueItems;
     await this.runWithTxClient(async (client) => {
       const pk = this.pkName;
       const names = Object.keys(this.secondaryKeys);
@@ -225,8 +231,12 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     if (!row) return undefined;
 
     const expiry = row.expires_at === null ? null : Number(row.expires_at);
-    if (expiry !== null && expiry <= Date.now()) {
-      await this.delete(key);
+    const now = Date.now();
+    if (expiry !== null && expiry <= now) {
+      await this.queryable.query(
+        `DELETE FROM "${this.table}" WHERE "${pk}" = $1 AND "expires_at" IS NOT NULL AND "expires_at" <= $2`,
+        [key, now],
+      );
       return undefined;
     }
 
@@ -263,7 +273,10 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
       });
     }
     if (expiredKeys.length > 0) {
-      await this.deleteRecords(expiredKeys);
+      await this.queryable.query(
+        `DELETE FROM "${this.table}" WHERE "${pk}" = ANY($1) AND "expires_at" IS NOT NULL AND "expires_at" <= $2`,
+        [expiredKeys, now],
+      );
     }
     return keys.map((k) => byKey.get(k));
   }
@@ -286,18 +299,13 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
           : keyValue;
 
     const result = await this.queryable.query<Record<string, unknown>>(
-      `SELECT * FROM "${this.table}" WHERE "${keyName}" = $1`,
-      [param],
+      `SELECT * FROM "${this.table}" WHERE "${keyName}" = $1 AND ("expires_at" IS NULL OR "expires_at" > $2) LIMIT 1`,
+      [param, Date.now()],
     );
     const row = result.rows[0];
     if (!row) return undefined;
 
     const expiry = row.expires_at === null ? null : Number(row.expires_at);
-    if (expiry !== null && expiry <= Date.now()) {
-      await this.delete(this.parsePk(row[pk]));
-      return undefined;
-    }
-
     return {
       key: this.parsePk(row[pk]),
       value: row.value as string,
@@ -310,71 +318,88 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     key: string | number,
     mutate: (current: PgSchemaRowRecord | undefined) => UpdateResult,
   ): Promise<void> {
-    await this.runWithTxClient(async (client) => {
-      const pk = this.pkName;
-      const result = await client.query<Record<string, unknown>>(
-        `SELECT * FROM "${this.table}" WHERE "${pk}" = $1 FOR UPDATE`,
-        [key],
-      );
-      const row = result.rows[0];
-      const now = Date.now();
-      let current: PgSchemaRowRecord | undefined;
-      if (row) {
-        const expiry = row.expires_at === null ? null : Number(row.expires_at);
-        if (expiry !== null && expiry <= now) {
-          await client.query(`DELETE FROM "${this.table}" WHERE "${pk}" = $1`, [key]);
-        } else {
-          current = {
-            key: this.parsePk(row[pk]),
-            value: row.value as string,
-            columns: this.parseColumns(row),
-            expiresAt: expiry ?? undefined,
-          };
+    const MAX_INSERT_RACE_ATTEMPTS = 25;
+    for (let attempt = 0; attempt < MAX_INSERT_RACE_ATTEMPTS; attempt++) {
+      const done = await this.runWithTxClient(async (client) => {
+        const pk = this.pkName;
+        const result = await client.query<Record<string, unknown>>(
+          `SELECT * FROM "${this.table}" WHERE "${pk}" = $1 FOR UPDATE`,
+          [key],
+        );
+        const row = result.rows[0];
+        const now = Date.now();
+        let current: PgSchemaRowRecord | undefined;
+        if (row) {
+          const expiry = row.expires_at === null ? null : Number(row.expires_at);
+          if (expiry !== null && expiry <= now) {
+            await client.query(`DELETE FROM "${this.table}" WHERE "${pk}" = $1`, [key]);
+          } else {
+            current = {
+              key: this.parsePk(row[pk]),
+              value: row.value as string,
+              columns: this.parseColumns(row),
+              expiresAt: expiry ?? undefined,
+            };
+          }
         }
-      }
-      const next = mutate(current);
-      const names = Object.keys(this.secondaryKeys);
-      const fields = [pk, ...names, "value", "expires_at"];
-      if (this.hasTimestamps) fields.push("created_at", "updated_at");
-      const params: unknown[] = [key];
-      const cols =
-        next.columns !== undefined
-          ? { ...(current ? current.columns : {}), ...next.columns }
-          : current
-            ? current.columns
-            : {};
-      for (const name of names) {
-        const val = cols[name];
-        const def = this.secondaryKeys[name]!;
-        if (val === undefined) {
-          params.push(def.default !== undefined ? def.default : null);
-        } else if (def.type === "json") {
-          params.push(serialize(val as any));
-        } else {
-          params.push(val);
+        const next = mutate(current);
+        const names = Object.keys(this.secondaryKeys);
+        const cols =
+          next.columns !== undefined
+            ? { ...(current ? current.columns : {}), ...next.columns }
+            : current
+              ? current.columns
+              : {};
+        const colValues: unknown[] = [];
+        for (const name of names) {
+          const val = cols[name];
+          const def = this.secondaryKeys[name]!;
+          if (val === undefined) {
+            colValues.push(def.default !== undefined ? def.default : null);
+          } else if (def.type === "json") {
+            colValues.push(serialize(val as any));
+          } else {
+            colValues.push(val);
+          }
         }
-      }
-      params.push(next.value);
-      params.push(expiresAtFromTtl(next.ttlMs, now) ?? null);
-      if (this.hasTimestamps) {
-        params.push(now);
-        params.push(now);
-      }
+        const nextValue = next.value;
+        const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now) ?? null;
 
-      const placeholders = fields.map((_, i) => `$${i + 1}`).join(", ");
-      const updateClausesList = [...names, "value", "expires_at"];
-      if (this.hasTimestamps) updateClausesList.push("updated_at");
-      const updateClauses = updateClausesList
-        .map((field) => `"${field}" = EXCLUDED."${field}"`)
-        .join(", ");
+        if (current !== undefined) {
+          const updateFields = [...names, "value", "expires_at"];
+          const updateParams: unknown[] = [key, ...colValues, nextValue, nextExpiresAt];
+          if (this.hasTimestamps) {
+            updateFields.push("updated_at");
+            updateParams.push(now);
+          }
+          const setClauses = updateFields
+            .map((field, i) => `"${field}" = $${i + 2}`)
+            .join(", ");
+          await client.query(
+            `UPDATE "${this.table}" SET ${setClauses} WHERE "${pk}" = $1`,
+            updateParams,
+          );
+          return true;
+        }
 
-      await client.query(
-        `INSERT INTO "${this.table}" (${fields.map((f) => `"${f}"`).join(", ")})
-         VALUES (${placeholders})
-         ON CONFLICT ("${pk}") DO UPDATE SET ${updateClauses}`,
-        params,
-      );
-    });
+        const fields = [pk, ...names, "value", "expires_at"];
+        const params: unknown[] = [key, ...colValues, nextValue, nextExpiresAt];
+        if (this.hasTimestamps) {
+          fields.push("created_at", "updated_at");
+          params.push(now, now);
+        }
+        const placeholders = fields.map((_, i) => `$${i + 1}`).join(", ");
+        const insertRes = await client.query(
+          `INSERT INTO "${this.table}" (${fields.map((f) => `"${f}"`).join(", ")})
+           VALUES (${placeholders})
+           ON CONFLICT ("${pk}") DO NOTHING`,
+          params,
+        );
+        return (insertRes.rowCount ?? 0) > 0;
+      });
+      if (done) return;
+    }
+    throw new KvdbConnectionError(`updateRecord("${key}") exceeded ${MAX_INSERT_RACE_ATTEMPTS} insert contention retries`);
   }
 
   async delete(key: string | number): Promise<boolean> {
@@ -586,7 +611,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     if (schemasEqual(this.schema, evolved)) return;
 
     const colSql = `"${name}" ${pgType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined ? ` DEFAULT ${pgDefault(definition.default)}` : ""}`;
-    await this.pool.query(`ALTER TABLE "${this.table}" ADD COLUMN IF NOT EXISTS ${colSql}`);
+    await this.queryable.query(`ALTER TABLE "${this.table}" ADD COLUMN IF NOT EXISTS ${colSql}`);
 
     if (definition.index) {
       const idxOpts = typeof definition.index === "object" ? definition.index : {};
@@ -595,13 +620,13 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
         throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
       }
       const idxName = safeIndexName(rawIdxName);
-      await this.pool.query(
+      await this.queryable.query(
         `CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${idxName}" ON "${this.table}" ("${name}")`,
       );
     }
 
     this.schema = evolved as unknown as TableSchema<Columns>;
-    await this.pool.query(
+    await this.queryable.query(
       "UPDATE kvdb_schema_registry SET schema_json = $1 WHERE logical_name = $2",
       [JSON.stringify(this.schema), this.logicalName],
     );

@@ -62,9 +62,10 @@ export function Cacheable(options: CacheableOptions = {}) {
     context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
   ): (this: This, ...args: Args) => Promise<Awaited<Return>> {
     const methodName = formatMethodName(context.name);
+    const isStatic = Boolean(context.static);
     return async function (this: This, ...args: Args): Promise<Awaited<Return>> {
       const cache = requireCache(options.cache);
-      const key = resolveKey(options.cacheKey, this, methodName, args);
+      const key = resolveKey(options.cacheKey, this, methodName, args, isStatic);
       return cache.wrap<Awaited<Return>>(
         key,
         () => Promise.resolve(target.apply(this, args)),
@@ -91,10 +92,11 @@ export function CacheClear(options: CacheClearOptions) {
     context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
   ): (this: This, ...args: Args) => Promise<Awaited<Return>> {
     const methodName = formatMethodName(context.name);
+    const isStatic = Boolean(context.static);
     return async function (this: This, ...args: Args): Promise<Awaited<Return>> {
       const cache = requireCache(options.cache);
       const result = (await target.apply(this, args)) as Awaited<Return>;
-      await cache.delete(resolveKey(options.cacheKey, this, methodName, args));
+      await cache.delete(resolveKey(options.cacheKey, this, methodName, args, isStatic));
       return result;
     };
   };

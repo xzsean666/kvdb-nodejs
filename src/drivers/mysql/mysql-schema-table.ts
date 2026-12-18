@@ -229,8 +229,12 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     const row = rows[0];
     if (!row) return undefined;
     const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-    if (expiresAt !== undefined && expiresAt <= Date.now()) {
-      await this.delete(key);
+    const now = Date.now();
+    if (expiresAt !== undefined && expiresAt <= now) {
+      await this.queryable.query(
+        `DELETE FROM \`${this.table}\` WHERE \`${pk}\` = ? AND \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
+        [key, now],
+      );
       return undefined;
     }
 
@@ -271,7 +275,14 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
       }
     }
     if (expiredKeys.length > 0) {
-      await this.deleteRecords(expiredKeys);
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < expiredKeys.length; i += CHUNK_SIZE) {
+        const chunk = expiredKeys.slice(i, i + CHUNK_SIZE);
+        await this.queryable.query(
+          `DELETE FROM \`${this.table}\` WHERE \`${pk}\` IN (?) AND \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
+          [chunk, now],
+        );
+      }
     }
     return keys.map((k) => byKey.get(k));
   }
@@ -313,11 +324,17 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
   async deleteRecords(keys: (string | number)[]): Promise<number> {
     if (keys.length === 0) return 0;
     const pk = this.pkName;
-    const [result] = await this.queryable.query<ResultSetHeader>(
-      `DELETE FROM \`${this.table}\` WHERE \`${pk}\` IN (?)`,
-      [keys],
-    );
-    return result.affectedRows;
+    let total = 0;
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + CHUNK_SIZE);
+      const [result] = await this.queryable.query<ResultSetHeader>(
+        `DELETE FROM \`${this.table}\` WHERE \`${pk}\` IN (?)`,
+        [chunk],
+      );
+      total += result.affectedRows;
+    }
+    return total;
   }
 
   async clear(): Promise<void> {
@@ -526,70 +543,101 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     mutate: (current: MysqlSchemaRowRecord | undefined) => UpdateResult,
   ): Promise<void> {
     const pk = this.pkName;
-    await this.runWithTxConn(async (conn) => {
-      const now = Date.now();
-      const [rows] = await conn.query<RowDataPacket[]>(
-        `SELECT * FROM \`${this.table}\` WHERE \`${pk}\` = ? FOR UPDATE`,
-        [key],
-      );
+    const MAX_INSERT_RACE_ATTEMPTS = 25;
+    for (let attempt = 0; attempt < MAX_INSERT_RACE_ATTEMPTS; attempt++) {
+      try {
+        await this.runWithTxConn(async (conn) => {
+          const now = Date.now();
+          const [rows] = await conn.query<RowDataPacket[]>(
+            `SELECT * FROM \`${this.table}\` WHERE \`${pk}\` = ? FOR UPDATE`,
+            [key],
+          );
 
-      let current: MysqlSchemaRowRecord | undefined;
-      const row = rows[0];
-      if (row) {
-        const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-        if (expiresAt === undefined || expiresAt > now) {
-          current = {
-            key: this.parsePk(row[pk]),
-            value: row.value as string,
-            columns: this.parseColumns(row as Record<string, unknown>),
-            expiresAt,
-          };
+          let current: MysqlSchemaRowRecord | undefined;
+          const row = rows[0];
+          if (row) {
+            const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
+            if (expiresAt !== undefined && expiresAt <= now) {
+              await conn.query(`DELETE FROM \`${this.table}\` WHERE \`${pk}\` = ?`, [key]);
+            } else {
+              current = {
+                key: this.parsePk(row[pk]),
+                value: row.value as string,
+                columns: this.parseColumns(row as Record<string, unknown>),
+                expiresAt,
+              };
+            }
+          }
+
+          const next = mutate(current);
+          const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now);
+          const cols =
+            next.columns !== undefined
+              ? { ...(current ? current.columns : {}), ...next.columns }
+              : current
+                ? current.columns
+                : {};
+
+          const keyCols = Object.keys(this.secondaryKeys);
+          const serializedCols = keyCols.map((name) => this.serializeColumnValue(name, cols[name]));
+
+          if (current !== undefined) {
+            const updateCols = [...keyCols, "value", "expires_at"];
+            const updateParams: unknown[] = [...serializedCols, next.value, nextExpiresAt ?? null];
+            if (this.hasTimestamps) {
+              updateCols.push("updated_at");
+              updateParams.push(now);
+            }
+            updateParams.push(key);
+            const setSql = updateCols.map((c) => `\`${c}\` = ?`).join(", ");
+            await conn.query(
+              `UPDATE \`${this.table}\` SET ${setSql} WHERE \`${pk}\` = ?`,
+              updateParams,
+            );
+            return;
+          }
+
+          const colNames = [pk, ...keyCols, "value", "expires_at"];
+          if (this.hasTimestamps) colNames.push("created_at", "updated_at");
+          const placeholders = colNames.map(() => "?").join(", ");
+          const values = [
+            key,
+            ...serializedCols,
+            next.value,
+            nextExpiresAt ?? null,
+          ];
+          if (this.hasTimestamps) {
+            values.push(now, now);
+          }
+
+          await conn.query(
+            `INSERT INTO \`${this.table}\` (${colNames.map((c) => `\`${c}\``).join(", ")})
+             VALUES (${placeholders})`,
+            values,
+          );
+        });
+        return;
+      } catch (err: any) {
+        const isRetryableConflict =
+          err?.errno === 1062 ||
+          err?.errno === 1213 ||
+          err?.code === "ER_DUP_ENTRY" ||
+          err?.code === "ER_LOCK_DEADLOCK";
+        if (isRetryableConflict && !this.txContext?.getStore() && attempt + 1 < MAX_INSERT_RACE_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, 1 + Math.floor(Math.random() * 5)));
+          continue;
         }
+        throw err;
       }
-
-      const next = mutate(current);
-      const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now);
-      const cols =
-        next.columns !== undefined
-          ? { ...(current ? current.columns : {}), ...next.columns }
-          : current
-            ? current.columns
-            : {};
-
-      const keyCols = Object.keys(this.secondaryKeys);
-      const colNames = [pk, ...keyCols, "value", "expires_at"];
-      if (this.hasTimestamps) colNames.push("created_at", "updated_at");
-      const placeholders = colNames.map(() => "?").join(", ");
-
-      const values = [
-        key,
-        ...keyCols.map((name) => this.serializeColumnValue(name, cols[name])),
-        next.value,
-        nextExpiresAt ?? null,
-      ];
-      if (this.hasTimestamps) {
-        values.push(now, now);
-      }
-
-      const updateCols = [...keyCols, "value", "expires_at"];
-      if (this.hasTimestamps) updateCols.push("updated_at");
-      const { aliasClause, updateClause } = buildMysqlUpsertUpdate(updateCols, this.useRowAlias);
-
-      await conn.query(
-        `INSERT INTO \`${this.table}\` (${colNames.map((c) => `\`${c}\``).join(", ")})
-         VALUES (${placeholders}) ${aliasClause}
-         ON DUPLICATE KEY UPDATE ${updateClause}`,
-        values,
-      );
-    });
+    }
   }
 
   async addKey(name: string, definition: KeyDefinition): Promise<void> {
     const evolved = evolveSchemaAddKey(this.schema, name, definition);
     if (schemasEqual(this.schema, evolved)) return;
 
-    const colSql = `\`${name}\` ${mysqlType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined ? ` DEFAULT ${mysqlDefault(definition.default)}` : ""}`;
-    await this.pool.query(`ALTER TABLE \`${this.table}\` ADD COLUMN ${colSql}`);
+    const colSql = `\`${name}\` ${mysqlType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined && definition.type !== "json" ? ` DEFAULT ${mysqlDefault(definition.default)}` : ""}`;
+    await this.queryable.query(`ALTER TABLE \`${this.table}\` ADD COLUMN ${colSql}`);
 
     if (definition.index) {
       const idxOpts = typeof definition.index === "object" ? definition.index : {};
@@ -598,13 +646,13 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
         throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
       }
       const idxName = sharedSafeIndexName(rawIdxName, 64);
-      await this.pool.query(
+      await this.queryable.query(
         `CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (\`${name}\`)`,
       );
     }
 
     this.schema = evolved as unknown as TableSchema<Columns>;
-    await this.pool.query(
+    await this.queryable.query(
       `UPDATE \`kvdb_schema_registry\` SET \`schema_json\` = ? WHERE \`logical_name\` = ?`,
       [JSON.stringify(this.schema), this.logicalName],
     );
@@ -641,7 +689,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     if (!def) return val ?? null;
     const finalVal = val === undefined ? (def.default ?? null) : val;
     if (finalVal === null) return null;
-    if (def.type === "json" && typeof finalVal !== "string") {
+    if (def.type === "json") {
       return serialize(finalVal as any);
     }
     if (def.type === "boolean") {

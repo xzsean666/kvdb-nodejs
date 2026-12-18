@@ -33,7 +33,7 @@ export class MysqlDialect implements SqlDialect {
       return `(CASE WHEN JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) IN ('INTEGER', 'DOUBLE', 'DECIMAL') THEN CAST(JSON_EXTRACT(${sourceCol}, '${jPath}') AS DOUBLE) ELSE NULL END)`;
     }
     if (typeof valueHint === "boolean") {
-      return `(JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) = 'BOOLEAN' AND JSON_EXTRACT(${sourceCol}, '${jPath}') = true)`;
+      return `(CASE WHEN JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) = 'BOOLEAN' THEN (JSON_EXTRACT(${sourceCol}, '${jPath}') = true) ELSE NULL END)`;
     }
     return `JSON_UNQUOTE(JSON_EXTRACT(${sourceCol}, '${jPath}'))`;
   }
@@ -142,11 +142,10 @@ function jsonPath(path: FieldPath): string {
       } else {
         const safeKey = segment.key
           .replace(/\\/g, "\\\\")
-          .replace(/"/g, '\\"')
-          .replace(/'/g, "''");
+          .replace(/"/g, '\\"');
         result += `."${safeKey}"`;
       }
     }
   }
-  return result.replace(/'/g, "''");
+  return result.replace(/\\/g, "\\\\").replace(/'/g, "''");
 }

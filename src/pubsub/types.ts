@@ -10,6 +10,8 @@ export interface PubSubMessage<T = unknown> {
 export interface Subscription {
   readonly channel: string;
   unsubscribe(): Promise<void>;
+  /** Automatic unsubscribe hook for `await using sub = ...`. */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 export interface PubSubOptions {

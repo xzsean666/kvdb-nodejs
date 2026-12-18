@@ -155,6 +155,9 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
   }
 
   private async dispatchLoop(): Promise<void> {
+    if (this.closePromise) {
+      await this.closePromise.catch(() => {});
+    }
     while (this.isRunning) {
       if (this.isPaused) {
         await this.sleep(this.pollIntervalMs);
@@ -164,8 +167,8 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
       // Check available capacity
       const availableSlots = this.concurrency - this.activeJobs.size;
       if (availableSlots <= 0) {
-        // All worker slots are busy; wait for a slot to free up
-        await this.sleep(50);
+        // All worker slots are busy; sleep until spawnJob().finally() calls wakeUp()
+        await this.sleep(this.pollIntervalMs);
         continue;
       }
 
@@ -194,7 +197,7 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
 
         if (!this.isRunning) {
           if (job.lockToken) {
-            void this.queue.nack(job.id, job.lockToken, "Worker closed before processing").catch(() => {});
+            await this.queue.releaseLease(job.id, job.lockToken).catch(() => {});
           }
           break;
         }
@@ -239,33 +242,45 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
     let promise!: Promise<void>;
     promise = (async () => {
       try {
-        const result = await this.processor(job);
-        if (jobEntry.heartbeatTimer) {
-          clearInterval(jobEntry.heartbeatTimer);
-          jobEntry.heartbeatTimer = undefined;
-        }
-
-        if (job.lockToken) {
-          await this.queue.ack(job.id, job.lockToken, result);
-        }
-        this.emit("completed", job, result);
-      } catch (err) {
-        if (jobEntry.heartbeatTimer) {
-          clearInterval(jobEntry.heartbeatTimer);
-          jobEntry.heartbeatTimer = undefined;
-        }
-
-        const errorObj = err instanceof Error ? err : new Error(String(err));
+        let result!: Result;
+        let processed = false;
         try {
-          if (job.lockToken) {
-            await this.queue.nack(job.id, job.lockToken, errorObj);
+          result = await this.processor(job);
+          processed = true;
+        } catch (err) {
+          if (jobEntry.heartbeatTimer) {
+            clearInterval(jobEntry.heartbeatTimer);
+            jobEntry.heartbeatTimer = undefined;
           }
-        } catch (nackErr) {
-          if (this.isRunning && this.listenerCount("error") > 0) {
-            this.emit("error", nackErr instanceof Error ? nackErr : new Error(String(nackErr)));
+          const errorObj = err instanceof Error ? err : new Error(String(err));
+          try {
+            if (job.lockToken) {
+              await this.queue.nack(job.id, job.lockToken, errorObj);
+            }
+          } catch (nackErr) {
+            if (this.isRunning && this.listenerCount("error") > 0) {
+              this.emit("error", nackErr instanceof Error ? nackErr : new Error(String(nackErr)));
+            }
+          }
+          this.emit("failed", job, errorObj);
+        }
+
+        if (processed) {
+          if (jobEntry.heartbeatTimer) {
+            clearInterval(jobEntry.heartbeatTimer);
+            jobEntry.heartbeatTimer = undefined;
+          }
+          try {
+            if (job.lockToken) {
+              await this.queue.ack(job.id, job.lockToken, result);
+            }
+            this.emit("completed", job, result);
+          } catch (ackErr) {
+            if (this.isRunning && this.listenerCount("error") > 0) {
+              this.emit("error", ackErr instanceof Error ? ackErr : new Error(String(ackErr)));
+            }
           }
         }
-        this.emit("failed", job, errorObj);
       } finally {
         this.activeJobs.delete(execKey);
         this.activePromises.delete(promise);

@@ -122,30 +122,53 @@ function compileCompare(
       // $in [] matches nothing; $nin [] matches everything.
       return op === "$in" ? "1=0" : "1=1";
     }
-    const hasNull = value.some((item) => item === null);
-    const nonNull = value.filter((item) => item !== null);
-    const hint = nonNull[0];
-    const left = dialect.scalarAt(path, hint);
+    const hasNull = value.some((item) => item === null || item === undefined);
+    const nonNull = value.filter((item) => item !== null && item !== undefined);
     if (nonNull.length === 0) {
-      // Only null in list
+      // Only null/undefined in list
+      const left = dialect.scalarAt(path);
       return op === "$in" ? `${left} IS NULL` : `${left} IS NOT NULL`;
     }
-    const placeholders = nonNull.map((item) => bind(dialect, params, item)).join(", ");
+    const groups = new Map<string, JsonValue[]>();
+    for (const item of nonNull) {
+      const t = typeof item;
+      const list = groups.get(t);
+      if (list) list.push(item);
+      else groups.set(t, [item]);
+    }
     if (op === "$in") {
-      return hasNull
-        ? `(${left} IS NULL OR ${left} IN (${placeholders}))`
-        : `${left} IN (${placeholders})`;
+      const parts: string[] = [];
+      if (hasNull) {
+        parts.push(`${dialect.scalarAt(path)} IS NULL`);
+      }
+      for (const group of groups.values()) {
+        const left = dialect.scalarAt(path, group[0]);
+        const placeholders = group.map((item) => bind(dialect, params, item)).join(", ");
+        parts.push(`${left} IN (${placeholders})`);
+      }
+      return parts.length === 1 ? parts[0]! : `(${parts.join(" OR ")})`;
     }
     // Mongo $nin matches absent/null fields unless null itself is in the excluded list
-    return hasNull
-      ? `(${left} IS NOT NULL AND ${left} NOT IN (${placeholders}))`
-      : `(${left} IS NULL OR ${left} NOT IN (${placeholders}))`;
+    const parts: string[] = [];
+    if (hasNull) {
+      parts.push(`${dialect.scalarAt(path)} IS NOT NULL`);
+    }
+    for (const group of groups.values()) {
+      const left = dialect.scalarAt(path, group[0]);
+      const placeholders = group.map((item) => bind(dialect, params, item)).join(", ");
+      parts.push(
+        hasNull
+          ? `(${left} IS NOT NULL AND ${left} NOT IN (${placeholders}))`
+          : `(${left} IS NULL OR ${left} NOT IN (${placeholders}))`,
+      );
+    }
+    return parts.length === 1 ? parts[0]! : `(${parts.join(" AND ")})`;
   }
 
   const left = dialect.scalarAt(path, value);
 
   if (op === "$ne") {
-    if (value === null) {
+    if (value === null || value === undefined) {
       return `${left} IS NOT NULL`;
     }
     // Mongo $ne also matches when the field is absent/null.
@@ -193,8 +216,11 @@ function compileCompare(
   if (!sqlOperator) {
     throw new KvdbQueryError(`Unsupported comparison operator "${String(op)}"`);
   }
-  if (value === null && op === "$eq") {
+  if ((value === null || value === undefined) && op === "$eq") {
     return `${left} IS NULL`;
+  }
+  if (value === null || value === undefined || typeof value === "object") {
+    return "1=0";
   }
   return `${left} ${sqlOperator} ${bind(dialect, params, value)}`;
 }

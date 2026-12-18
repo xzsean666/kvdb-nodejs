@@ -142,6 +142,17 @@ function canonicalize(
       return `${arrayStr}]`;
     }
 
+    // Handle boxed primitives consistently with JSON.stringify
+    if (object instanceof Number) {
+      return canonicalize(object.valueOf(), seen, pathStack, canonical);
+    }
+    if (object instanceof Boolean) {
+      return canonicalize(object.valueOf(), seen, pathStack, canonical);
+    }
+    if (object instanceof String) {
+      return canonicalize(object.valueOf(), seen, pathStack, canonical);
+    }
+
     // Respect a custom toJSON (Date, etc.) before treating as a plain object.
     const maybeToJson = (object as { toJSON?: () => unknown }).toJSON;
     if (typeof maybeToJson === "function") {

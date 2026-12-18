@@ -7,13 +7,57 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: Milestone 7 全面审计升级与工程重构（`TASK-055` ~ `TASK-058`：数值 JSON 排序/Keyset 修复、原子软删除、Redis 原生 PubSub、SchemaTable 批量热路径、Plugin Hooks 全路径对齐、认知模块化拆分、子路径导出与文档/示例同步）
-- **当前 Task**: `TASK-055` ~ `TASK-058` 全部完成（历史任务 `TASK-001` ~ `TASK-058` 全部收口）
-- **当前状态**: **DONE**（`pnpm lint` / 严格 `tsc --noEmit --noUnusedLocals --noUnusedParameters` 0 错误；`pnpm build` 9 个入口 ESM/CJS/DTS 构建通过；Docker 5 引擎环境下 `pnpm test` 50 个文件 **569/569 项测试 0 跳过全部通过**；`pnpm examples` **26/26 全量通过**；临时测试容器已 `down -v` 清理）
+- **当前 Goal**: Milestone 10 — Multi-Key 搜索键零样板自动同步（`KeyDefinition.path`、O(1) 写入与更新全链路自动提取同步、`table.insert()`）
+- **当前 Task**: `TASK-068` ~ `TASK-070` 全部完成（历史任务 `TASK-001` ~ `TASK-070` 全部收口）
+- **当前状态**: **DONE**（`pnpm lint` 0 错误；`pnpm build` 通过；`pnpm examples` **27/27 全量通过**；Docker 5 引擎环境下 `pnpm test` `52 passed | 1 skipped (53)` / **548 passed | 43 skipped (591)** 全量通过，仅 `postgres-e2e.test.ts` 因未设独立 `TEST_POSTGRES_URL` 跳过；临时容器已清理）
 
 ---
 
-## 2. 本次阶段交付清单 (Milestone 7: `TASK-055` ~ `TASK-058`)
+## 2. 本次阶段交付清单 (Milestone 10: `TASK-068` ~ `TASK-070`)
+
+1. **Multi-Key 搜索键 O(1) 自动提取与同步 (`TASK-068` & `TASK-069`)**:
+   - [table-schema.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-schema.ts)：`KeyDefinition` 新增可选 `path?: string`；通过 `WeakMap` 缓存预编译路径段实现 `resolveSchemaKeysForSet()` 与 `resolveSchemaKeysForUpdate()` 零重复拆分读取。显式传入 `options.keys` 永远优先，普通无 schema KV 表零开销，更新时未包含的独立物理列保持原值不误擦除。
+   - [table.ts](file:///ssd0/git/kvdb-nodejs/src/core/table.ts)、[table-batch.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-batch.ts)、[batcher.ts](file:///ssd0/git/kvdb-nodejs/src/core/batcher.ts) 与 [table-mutations.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-mutations.ts)：将自动同步全链路接入 `set` / `setMany` / `setIfAbsent` / `patch` / `update`（含 `autoBatch` pending 合并）/ `updateRecord` / `updateMany` / `updateWhere`（支持 `{ autoSyncKeys: false }` 按需关闭）；新增无主键防重写入 `insert(value, options?)`（自动抽取主键或生成 UUID 并返回 `{ key, value, columns }`）。
+   - 同时修复 PG/MySQL 空键并发 `FOR UPDATE + INSERT` 覆盖与 InnoDB 死锁（`1062` / `1213`），优化 `deleteWhere` 极简投影与 `keys()` 零 `JSON.parse` 遍历。
+2. **测试与示例验证 (`TASK-070`)**:
+   - 新增 [task068-070-multikey-autosync.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task068-070-multikey-autosync.test.ts)（3 项），并同步更新 [27-production-dx-ergonomics.ts](file:///ssd0/git/kvdb-nodejs/examples/27-production-dx-ergonomics.ts)、[SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md) §29、[DECISIONS.md](file:///ssd0/git/kvdb-nodejs/docs/AI/DECISIONS.md)（`KD-29`）与 [TASK_INDEX.md](file:///ssd0/git/kvdb-nodejs/docs/AI/TASK_INDEX.md)。
+
+---
+
+## 3. 前次阶段交付归档 (Milestone 9: `TASK-064` ~ `TASK-067`)
+
+1. **零配置连接、现代资源生命周期与可观测性 (`TASK-064`)**:
+   - [kvdb.ts](file:///ssd0/git/kvdb-nodejs/src/core/kvdb.ts)：新增 `KVDB.open(urlOrOptions, overrides?)` 与 `detectDriverFromUrl()`（URL scheme 自动识别）、统一连接池捷径 `poolConfig`（保留 `pool` 透传优先级）、`[Symbol.asyncDispose]()` 支持 `await using`，以及 `capabilities()` / `stats()` 运行时自省快照；同步为 [LockHandle](file:///ssd0/git/kvdb-nodejs/src/lock/types.ts) 与 [Subscription](file:///ssd0/git/kvdb-nodejs/src/pubsub/types.ts) 实现 `[Symbol.asyncDispose]()`。
+   - [errors.ts](file:///ssd0/git/kvdb-nodejs/src/core/errors.ts)：保留 5 个原有 `KvdbErrorCode` 不变，新增细粒度 `detailCode`、`KvdbNotFoundError` / `KvdbConflictError` / `KvdbTimeoutError` 与类型守卫 `isKvdbError(err, codeOrDetail?)`。
+   - [metrics.ts](file:///ssd0/git/kvdb-nodejs/src/metrics/metrics.ts) 与 [types.ts](file:///ssd0/git/kvdb-nodejs/src/metrics/types.ts)：新增 `slowQueryMs` / `onSlowQuery` 脱敏慢操作回调，由 `Table` 透传精确 `namespace` 与 `operation`。
+2. **单一事实来源 Schema 与高频 Table DX 原语 (`TASK-065` & `TASK-066`)**:
+   - [table-schema.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-schema.ts) 与 [kvdb.ts](file:///ssd0/git/kvdb-nodejs/src/core/kvdb.ts)：新增 `defineSchema()` 与 `InferSchemaColumns<S>`，配合 `db.schemaTable(namespace, schema, options?)` 自动完成列类型推导。
+   - [table.ts](file:///ssd0/git/kvdb-nodejs/src/core/table.ts) 与 [table-query.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-query.ts)：新增 `findOne`、`findOneRecord`、`getOrThrow`、`getOrSet`（内置进程内 Singleflight 防并发击穿）、`setIfAbsent`、`patch`、`updateMany`、`updateWhere`、`deleteWhere`、`paginate`、`scan`、`keys`（跨 KV 与 SchemaTable 统一支持）以及 `Table.get(..., { skipCache })`；为 `explain()` 新增可行动 `hints` 建议；补全 [index.ts](file:///ssd0/git/kvdb-nodejs/src/index.ts) 与 [SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md) §28 文档。
+3. **回归与示例验证 (`TASK-067`)**:
+   - 新增 [task064-067-production-dx.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task064-067-production-dx.test.ts)（5 项集成场景测试）与 [27-production-dx-ergonomics.ts](file:///ssd0/git/kvdb-nodejs/examples/27-production-dx-ergonomics.ts)。
+
+---
+
+## 3. 前次阶段交付归档 (Milestone 8: `TASK-059` ~ `TASK-063`)
+
+1. **查询引擎、投影、求值器与序列化/软删除修复 (`TASK-059`)**:
+   - [parser.ts](file:///ssd0/git/kvdb-nodejs/src/query/parser.ts)：限制嵌套 `$` 前缀操作符注入、增加 1000 节点查询宽度上限、`assertSafeJsonOperand` 拒绝非 JSON 值（`RegExp`/`Function`/`NaN`/`Infinity`/循环引用/原型键）、恢复非 plain object `"columns"`/`"value"` 键直查语义并将 `select` 放宽至 64 字段。
+   - [evaluator.ts](file:///ssd0/git/kvdb-nodejs/src/query/evaluator.ts)、[compiler.ts](file:///ssd0/git/kvdb-nodejs/src/query/compiler.ts)、[projection.ts](file:///ssd0/git/kvdb-nodejs/src/query/projection.ts)、[paths.ts](file:///ssd0/git/kvdb-nodejs/src/query/paths.ts) 与 [mongodb/compiler.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mongodb/compiler.ts)：使用线性时间 `$like` 匹配彻底消除 ReDoS、为 `isEqual` 加入循环引用防护、统一 `$eq/$ne/$in/$nin` 对 `undefined`/`null` 语义及 PostgreSQL 异构 `$in` 类型分组、修复 `compareValues` 跨类型传递性与 Schwartzian 排序、`projectValue` 深拷贝及 64 user fields + `_deletedAt` 兼容；[soft-delete.ts](file:///ssd0/git/kvdb-nodejs/src/core/soft-delete.ts)、[expiry.ts](file:///ssd0/git/kvdb-nodejs/src/core/expiry.ts) 与 [serializer.ts](file:///ssd0/git/kvdb-nodejs/src/core/serializer.ts) 修复数组/空值软删误判、保留已存在 `_deletedAt` 文档还原、TTL 安全整数边界与装箱原始类型处理。
+2. **Core、WriteBatcher、Table、Cache 与 Decorators 并发一致性修复 (`TASK-060`)**:
+   - [batcher.ts](file:///ssd0/git/kvdb-nodejs/src/core/batcher.ts)、[table-batch.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-batch.ts) 与 [table.ts](file:///ssd0/git/kvdb-nodejs/src/core/table.ts)：透传 `skipCache` 防止敏感写通过 `autoBatch` 污染缓存；修复 `WriteBatcher.clear()` 后的 `completedSeq` 回退、`delete -> set` 提前 resolve 与 `ttlMs` 隐式继承；为 `get`/`getMany` 缓存回填增加 `keyMutationVersions` 并发写围栏；对齐 `executeDirectUpdate`/`updateRecord`/`getRecord`/`getBy` 生命周期钩子与 `activeUpdates` 同步；修复 `deleteMany` 去重及仅生效一次副作用；收敛 `increment()` 数值校检与数组越界；[kvdb.ts](file:///ssd0/git/kvdb-nodejs/src/core/kvdb.ts) 与 [auto-index.ts](file:///ssd0/git/kvdb-nodejs/src/core/auto-index.ts) 收紧关闭屏障、drop 原子顺序、内部表保护、凭据脱敏与 LRU 刷新。
+   - [cache.ts](file:///ssd0/git/kvdb-nodejs/src/cache/cache.ts)、[sqlite-store.ts](file:///ssd0/git/kvdb-nodejs/src/cache/stores/sqlite-store.ts)、[redis-store.ts](file:///ssd0/git/kvdb-nodejs/src/cache/stores/redis-store.ts)、[cacheable.ts](file:///ssd0/git/kvdb-nodejs/src/decorators/cacheable.ts) 与 [cache-key.ts](file:///ssd0/git/kvdb-nodejs/src/decorators/cache-key.ts)：新增活跃写围栏与 `setMany` 去重后写胜出顺序、SQLite Cache 分块批读写及关闭检查、Redis store 关闭竞赛防护、TC39 `@Cacheable` 静态/实例缓存键隔离。
+3. **五大驱动与物理 SchemaTable 事务/批处理/编码修复 (`TASK-061`)**:
+   - SQLite ([sqlite-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-driver.ts)、[sqlite-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-schema-table.ts)、[sqlite/dialect.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/dialect.ts))：增加 `withTxIsolation` 与嵌套保存点串行化、分块 500 键避免变量上限溢出、防止 `getRecords` 冲刷语句缓存、补齐 `getRecordByKey` 过期过滤与 `dropSchemaTable` 资源释放、移除路径双转义。
+   - PostgreSQL ([postgres-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/postgres/postgres-driver.ts)、[postgres-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/postgres/postgres-schema-table.ts)、[postgres/dialect.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/postgres/dialect.ts)) 与 MySQL ([mysql-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mysql/mysql-driver.ts)、[mysql-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mysql/mysql-schema-table.ts)、[mysql/dialect.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mysql/dialect.ts))：索引名长度安全化、`setMany`/`setRecords` 键去重防 `21000`、全方法路由当前 `queryable` 事务连接与串行 Savepoint、`GET_LOCK` 超时明确抛 `KvdbConnectionError`、惰性删除带 `expires_at <= now` 守卫、修正 MySQL `LONGTEXT` 默认值与 `jsonPath` 反斜杠转义。
+   - MongoDB ([mongodb-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mongodb/mongodb-driver.ts)、[mongo-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mongodb/mongo-schema-table.ts)) 与 Redis ([redis-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/redis/redis-driver.ts))：连接失败关闭客户端、`_v` CAS 与事务内禁盲目重试、`limit: 0` 返回空、`createdAt` 用户列不与 `$setOnInsert` 冲突、`openSchemaTable` 并发 Schema 一致性复检；Redis 校准 `supportsTransactions: false`、CAS 脚本消除哨兵字符串碰撞、独立订阅读写关闭竞态防护与 `findCursor` `limit: 0` 守卫。
+4. **Queue/Worker/Blob/Lock/Limiter/Idempotency/PubSub 修复与回归验收 (`TASK-062` & `TASK-063`)**:
+   - [queue.ts](file:///ssd0/git/kvdb-nodejs/src/queue/queue.ts) 与 [worker.ts](file:///ssd0/git/kvdb-nodejs/src/queue/worker.ts)：移除 `ack()`/`nack()` 重复触发并在 `_kvdb_schedules` 增加 `lastTriggeredJobId` 去重、补齐 `pushMany()` `jobId` 去重与 `unschedule()` 待执行定时任务清理、增加 `releaseLease()` 防关闭停机消耗重试次数、分离处理器失败与 `ack()` 错误。
+   - [blob.ts](file:///ssd0/git/kvdb-nodejs/src/blob/blob.ts)、[lock.ts](file:///ssd0/git/kvdb-nodejs/src/lock/lock.ts)、[rate-limiter.ts](file:///ssd0/git/kvdb-nodejs/src/limiter/rate-limiter.ts)、[idempotent.ts](file:///ssd0/git/kvdb-nodejs/src/idempotency/idempotent.ts) 与 [pubsub.ts](file:///ssd0/git/kvdb-nodejs/src/pubsub/pubsub.ts)：消除 `putBlobStream`/`getBlobStream` 未捕获 Promise 拒绝与空分块损坏风险、删除顺序改为先删分块再删元数据；修复 `LockManager` 瞬态续约误杀/释放竞态与短 TTL 心跳；`RateLimiter` 窗口隔离与类型化错误；`IdempotencyManager` 支持 `options.tableName` 并隔离落库异常与业务拒绝状态；`PubSubManager` 同回调多订阅独立退订与关闭竞赛清理。
+   - 新增回归测试 [task059-063-audit-fixes.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task059-063-audit-fixes.test.ts)（13 项测试），并更新 [DECISIONS.md](file:///ssd0/git/kvdb-nodejs/docs/AI/DECISIONS.md)（`KD-27`）与 [TASK_INDEX.md](file:///ssd0/git/kvdb-nodejs/docs/AI/TASK_INDEX.md)。
+
+---
+
+## 3. 前次阶段交付归档 (Milestone 7: `TASK-055` ~ `TASK-058`)
 
 1. **数值 JSON 排序/Keyset 修复、原子软删除与 `explain` 校准 (`TASK-055`)**:
    - `SortSpec` 与 `FindQuery.sort` 新增可选 `type?: "string" | "number" | "boolean"`；[compiler.ts](file:///ssd0/git/kvdb-nodejs/src/query/compiler.ts) 引入 `SqlDialect.sortTarget`，[postgres/dialect.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/postgres/dialect.ts) 与 [mysql/dialect.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mysql/dialect.ts) 对未显式指定类型的 JSON 排序改用类型感知表达式（`NULLIF(..., 'null'::jsonb)` / `NULLIF(JSON_EXTRACT(...), CAST('null' AS JSON))`）与类型化参数绑定（[schema-helpers.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/shared/schema-helpers.ts)），彻底修复 `"10" < "2"` 字典序错乱。

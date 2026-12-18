@@ -12,10 +12,10 @@ export class RateLimiter {
 
   constructor(db: KVDB, options: RateLimiterOptions) {
     if (!Number.isFinite(options.windowMs) || options.windowMs <= 0) {
-      throw new Error("RateLimiter windowMs must be greater than 0");
+      throw new KvdbRateLimitError("RateLimiter windowMs must be greater than 0");
     }
     if (!Number.isFinite(options.limit) || options.limit <= 0) {
-      throw new Error("RateLimiter limit must be greater than 0");
+      throw new KvdbRateLimitError("RateLimiter limit must be greater than 0");
     }
     this.options = { ...options };
     this.table = db.table<number>(options.tableName ?? DEFAULT_LIMITER_TABLE, {
@@ -23,6 +23,15 @@ export class RateLimiter {
       cache: false,
       internal: true,
     });
+  }
+
+  private windowKeys(key: string, curWindow: number): { curKey: string; prevKey: string } {
+    const w = this.options.windowMs;
+    const prevWindow = curWindow - w;
+    return {
+      curKey: `${key}:${w}:${curWindow}`,
+      prevKey: `${key}:${w}:${prevWindow}`,
+    };
   }
 
   /**
@@ -35,9 +44,7 @@ export class RateLimiter {
     const now = Date.now();
     const windowMs = this.options.windowMs;
     const curWindow = Math.floor(now / windowMs) * windowMs;
-    const prevWindow = curWindow - windowMs;
-    const curKey = `${key}:${curWindow}`;
-    const prevKey = `${key}:${prevWindow}`;
+    const { curKey, prevKey } = this.windowKeys(key, curWindow);
 
     const driver = await this.table.getDriver();
     if (driver.nativeRateLimitConsume) {
@@ -94,9 +101,7 @@ export class RateLimiter {
     const now = Date.now();
     const windowMs = this.options.windowMs;
     const curWindow = Math.floor(now / windowMs) * windowMs;
-    const prevWindow = curWindow - windowMs;
-    const curKey = `${key}:${curWindow}`;
-    const prevKey = `${key}:${prevWindow}`;
+    const { curKey, prevKey } = this.windowKeys(key, curWindow);
 
     const [prevValRaw, curValRaw] = await this.table.getMany([prevKey, curKey]);
 
@@ -133,7 +138,7 @@ export class RateLimiter {
     const now = Date.now();
     const windowMs = this.options.windowMs;
     const curWindow = Math.floor(now / windowMs) * windowMs;
-    const prevWindow = curWindow - windowMs;
-    await this.table.deleteMany([`${key}:${curWindow}`, `${key}:${prevWindow}`]);
+    const { curKey, prevKey } = this.windowKeys(key, curWindow);
+    await this.table.deleteMany([curKey, prevKey]);
   }
 }
