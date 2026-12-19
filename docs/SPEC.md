@@ -329,7 +329,7 @@ KVDB 内置专为生产环境设计的**可靠任务队列子系统 (Production-
    - 支持固定延时（`fixed`）或指数退避（`exponential`）重试策略。
    - 超过 `maxAttempts` 后自动进入 `failed` 死信状态，记录错误堆栈，支持后期告警与人工重放。
 4. **幂等去重 (Deduplication)**：支持通过业务唯一的 `dedupKey` 防止网络波动导致的重复入队。
-5. **优先级调度与延时执行 (Priority & Delayed Scheduling)**：支持按优先级（数字越大越优先）与计划执行时间戳（`available_at`）精准出队。
+5. **优先级调度与延时执行 (Priority & Delayed Scheduling)**：支持按优先级（数字越小越优先，如 `-10` 高于 `0`，默认 `0`）与计划执行时间戳（`runAt` / `delayMs`）精准出队。
 6. **自动心跳守护 (Auto-Heartbeat)**：长耗时任务在 Worker 处理期间自动周期性续期可见性超时，防止未完成任务被误抢。
 
 ### 16.2 队列模型与生命周期状态机

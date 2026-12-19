@@ -521,6 +521,29 @@ class SqliteDriver implements Driver {
     return row.c;
   }
 
+  getExistingKeys(keys: string[]): MaybePromise<Set<string>> {
+    return this.withTxIsolation(() => {
+      const existing = new Set<string>();
+      if (keys.length === 0) return existing;
+      const now = Date.now();
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const stmt = this.database.prepare(
+          `SELECT "key" FROM ${quoteIdent(this.table)} WHERE "key" IN (${placeholders}) AND ("expires_at" IS NULL OR "expires_at" > ?)`,
+        );
+        try {
+          const rows = stmt.all(...chunk, now) as Array<{ key: string }>;
+          for (const row of rows) existing.add(row.key);
+        } finally {
+          closeStatement(stmt);
+        }
+      }
+      return existing;
+    });
+  }
+
   ensureIndex(jsonPath: string): void {
     clearStatementCache(this.queryStatements);
     const path = parsePath(jsonPath);

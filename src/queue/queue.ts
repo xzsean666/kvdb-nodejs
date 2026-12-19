@@ -41,12 +41,18 @@ const QUEUE_COLUMNS = {
   updatedAt: { type: "integer" },
 } as const;
 
+const JOB_NOT_FOUND = Symbol("kvdb.queue.jobNotFound");
+const JOB_ALREADY_CLAIMED = Symbol("kvdb.queue.alreadyClaimed");
+const LEASE_RELEASE_SKIP = Symbol("kvdb.queue.leaseReleaseSkip");
+const HEARTBEAT_INVALID = Symbol("kvdb.queue.heartbeatInvalid");
+
 export const QUEUE_TABLE_SCHEMA: TableSchema<QueueColumns> = {
   primaryKey: { name: "id", type: "string" },
   columns: QUEUE_COLUMNS,
   keys: QUEUE_COLUMNS,
   indexes: [
     { name: "queue_poll_idx", columns: ["state", "runAt", "priority"] },
+    { name: "queue_clean_idx", columns: ["state", "updatedAt"] },
   ],
 };
 
@@ -166,11 +172,12 @@ export class Queue<Payload = unknown, Result = unknown> {
     );
     const existingByKey = new Map<string, Job<Payload, Result>>();
     if (explicitIds.length > 0) {
-      const existingRecords = await Promise.all(
-        explicitIds.map((id) => this.table.getRecord(id)),
-      );
+      const existingRecords = await this.table.findRecords({
+        where: { id: { $in: explicitIds } },
+      });
       for (const rec of existingRecords) {
-        if (rec) {
+        const st = rec.columns.state;
+        if (st === "waiting" || st === "delayed" || st === "active") {
           existingByKey.set(String(rec.key), this.toJob(rec));
         }
       }
@@ -272,7 +279,7 @@ export class Queue<Payload = unknown, Result = unknown> {
       try {
         const updated = await this.table.updateRecord(jobId, (current) => {
           if (!current) {
-            throw new Error("Job not found");
+            throw JOB_NOT_FOUND;
           }
           const updateNow = Date.now();
           const lockExpiresAt = updateNow + visibilityMs;
@@ -285,7 +292,7 @@ export class Queue<Payload = unknown, Result = unknown> {
             isExpiredLease;
 
           if (!isClaimable) {
-            throw new Error("Job already claimed by another worker");
+            throw JOB_ALREADY_CLAIMED;
           }
 
           const currentAttempts = rec.attempts ?? 0;
@@ -331,9 +338,11 @@ export class Queue<Payload = unknown, Result = unknown> {
           value: updated.value,
           columns: updated.columns,
         });
-      } catch {
-        // Lost race with concurrent worker, transaction was safely rolled back. Continue to next candidate.
-        continue;
+      } catch (err) {
+        if (err === JOB_NOT_FOUND || err === JOB_ALREADY_CLAIMED) {
+          continue;
+        }
+        throw err;
       }
     }
 
@@ -351,7 +360,7 @@ export class Queue<Payload = unknown, Result = unknown> {
     await this.table.updateRecord(jobId, (current) => {
       if (!current) {
         found = false;
-        throw new Error("__KVDB_JOB_NOT_FOUND__");
+        throw JOB_NOT_FOUND;
       }
       if (current.columns.lockToken !== lockToken) {
         throw new KvdbQueueError(`Cannot ack job "${jobId}": lock token mismatch or lease expired`);
@@ -371,8 +380,8 @@ export class Queue<Payload = unknown, Result = unknown> {
           updatedAt: now,
         },
       };
-    }).catch((err: any) => {
-      if (err?.message === "__KVDB_JOB_NOT_FOUND__") {
+    }).catch((err: unknown) => {
+      if (err === JOB_NOT_FOUND) {
         found = false;
         return;
       }
@@ -395,7 +404,7 @@ export class Queue<Payload = unknown, Result = unknown> {
     try {
       await this.table.updateRecord(jobId, (current) => {
         if (!current || current.columns.lockToken !== lockToken || current.columns.state !== "active") {
-          throw new Error("__KVDB_LEASE_RELEASE_SKIP__");
+          throw LEASE_RELEASE_SKIP;
         }
         return {
           value: current.value,
@@ -409,8 +418,9 @@ export class Queue<Payload = unknown, Result = unknown> {
         };
       });
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err === LEASE_RELEASE_SKIP) return false;
+      throw err;
     }
   }
 
@@ -427,7 +437,7 @@ export class Queue<Payload = unknown, Result = unknown> {
     await this.table.updateRecord(jobId, (current) => {
       if (!current) {
         found = false;
-        throw new Error("__KVDB_JOB_NOT_FOUND__");
+        throw JOB_NOT_FOUND;
       }
       if (current.columns.lockToken !== lockToken) {
         throw new KvdbQueueError(`Cannot nack job "${jobId}": lock token mismatch or lease expired`);
@@ -470,8 +480,8 @@ export class Queue<Payload = unknown, Result = unknown> {
           updatedAt: now,
         },
       };
-    }).catch((err: any) => {
-      if (err?.message === "__KVDB_JOB_NOT_FOUND__") {
+    }).catch((err: unknown) => {
+      if (err === JOB_NOT_FOUND) {
         found = false;
         return;
       }
@@ -496,7 +506,7 @@ export class Queue<Payload = unknown, Result = unknown> {
           current.columns.lockToken !== lockToken ||
           (typeof current.columns.lockExpiresAt === "number" && current.columns.lockExpiresAt <= now)
         ) {
-          throw new Error("__KVDB_HEARTBEAT_INVALID__");
+          throw HEARTBEAT_INVALID;
         }
         return {
           value: current.value,
@@ -507,8 +517,8 @@ export class Queue<Payload = unknown, Result = unknown> {
         };
       });
       return true;
-    } catch (err: any) {
-      if (err?.message === "__KVDB_HEARTBEAT_INVALID__") {
+    } catch (err) {
+      if (err === HEARTBEAT_INVALID) {
         return false;
       }
       throw err;
@@ -536,6 +546,16 @@ export class Queue<Payload = unknown, Result = unknown> {
       failed: 0,
       total: 0,
     };
+
+    const grouped = await this.table.countByColumn("state");
+    if (grouped) {
+      for (const s of states) {
+        const c = grouped[s] ?? 0;
+        stats[s] = c;
+        stats.total += c;
+      }
+      return stats;
+    }
 
     const counts = await Promise.all(
       states.map((s) => this.table.count({ where: { state: s } })),
@@ -583,17 +603,38 @@ export class Queue<Payload = unknown, Result = unknown> {
     }
 
     const limit = options.limit ?? 500;
-    const failedRecords = await this.table.findRecords({ where: { state: "failed" }, limit });
+    const failedRecords = await this.table.findRecords({
+      where: { state: "failed" },
+      select: ["_id"],
+      limit,
+    });
     if (failedRecords.length === 0) return 0;
 
-    await this.table.setMany(
-      failedRecords.map((r) => {
-        const next = buildRetryReset(r.value, r.columns);
-        return { key: String(r.key), value: next.value, keys: next.keys };
-      }),
-    );
+    let retried = 0;
+    const BATCH_SIZE = 50;
+    for (let i = 0; i < failedRecords.length; i += BATCH_SIZE) {
+      const slice = failedRecords.slice(i, i + BATCH_SIZE);
+      const outcomes = await Promise.all(
+        slice.map(async (r) => {
+          try {
+            await this.table.updateRecord(String(r.key), (current) => {
+              if (!current || current.columns.state !== "failed") {
+                throw JOB_ALREADY_CLAIMED;
+              }
+              const next = buildRetryReset(current.value, current.columns);
+              return { value: next.value, columns: next.keys };
+            });
+            return 1;
+          } catch (err) {
+            if (err === JOB_ALREADY_CLAIMED) return 0;
+            throw err;
+          }
+        }),
+      );
+      for (const n of outcomes) retried += n;
+    }
 
-    return failedRecords.length;
+    return retried;
   }
 
   /**
@@ -614,6 +655,7 @@ export class Queue<Payload = unknown, Result = unknown> {
             { updatedAt: { $lte: cutoff } },
           ],
         },
+        select: ["_id"],
         limit,
       });
 

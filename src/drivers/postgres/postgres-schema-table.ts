@@ -606,6 +606,37 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     return Number(result.rows[0]?.count ?? 0);
   }
 
+  async countByColumn(columnName: string): Promise<Record<string, number>> {
+    if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
+      throw new KvdbConfigError(`Unknown key: ${columnName}`);
+    }
+    const result = await this.queryable.query<{ k: unknown; count: string | number }>(
+      `SELECT "${columnName}" AS k, COUNT(*) AS count FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $1) GROUP BY "${columnName}"`,
+      [Date.now()],
+    );
+    const counts: Record<string, number> = {};
+    for (const row of result.rows) {
+      if (row.k !== null && row.k !== undefined) {
+        counts[String(row.k)] = Number(row.count);
+      }
+    }
+    return counts;
+  }
+
+  async getExistingKeys(keys: (string | number)[]): Promise<Set<string | number>> {
+    const existing = new Set<string | number>();
+    if (keys.length === 0) return existing;
+    const pk = this.pkName;
+    const result = await this.queryable.query<Record<string, unknown>>(
+      `SELECT "${pk}" FROM "${this.table}" WHERE "${pk}" = ANY($1) AND ("expires_at" IS NULL OR "expires_at" > $2)`,
+      [keys, Date.now()],
+    );
+    for (const row of result.rows) {
+      existing.add(this.parsePk(row[pk]));
+    }
+    return existing;
+  }
+
   async addKey(name: string, definition: KeyDefinition): Promise<void> {
     const evolved = evolveSchemaAddKey(this.schema, name, definition);
     if (schemasEqual(this.schema, evolved)) return;

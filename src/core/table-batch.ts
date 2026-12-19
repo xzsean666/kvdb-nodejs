@@ -168,7 +168,13 @@ export async function flushTableBatch<Value>(
       await emitAfterWriteBatch(ctx, payload.sets);
     }
     if (payload.deletes.length > 0) {
-      if (payload.deletes.length > 1 && schema.deleteRecords && schema.getRecords) {
+      if (payload.deletes.length > 1 && schema.deleteRecords && schema.getExistingKeys) {
+        const existing = await schema.getExistingKeys([...payload.deletes]);
+        await schema.deleteRecords([...payload.deletes]);
+        for (const key of payload.deletes) {
+          if (existing.has(key)) deletedKeys.add(key);
+        }
+      } else if (payload.deletes.length > 1 && schema.deleteRecords && schema.getRecords) {
         const existing = await schema.getRecords([...payload.deletes]);
         await schema.deleteRecords([...payload.deletes]);
         for (let i = 0; i < existing.length; i++) {
@@ -201,7 +207,13 @@ export async function flushTableBatch<Value>(
     }
     if (payload.deletes.length > 0) {
       const physicalKeys = payload.deletes.map((k) => toPhysicalKey(ctx.scope, String(k)));
-      if (payload.deletes.length > 1 && driver.deleteMany && driver.getMany) {
+      if (payload.deletes.length > 1 && driver.deleteMany && driver.getExistingKeys) {
+        const existing = await driver.getExistingKeys(physicalKeys);
+        await driver.deleteMany(physicalKeys);
+        for (let i = 0; i < physicalKeys.length; i++) {
+          if (existing.has(physicalKeys[i]!)) deletedKeys.add(payload.deletes[i]!);
+        }
+      } else if (payload.deletes.length > 1 && driver.deleteMany && driver.getMany) {
         const existing = await driver.getMany(physicalKeys);
         await driver.deleteMany(physicalKeys);
         for (let i = 0; i < existing.length; i++) {

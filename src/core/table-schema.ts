@@ -1,5 +1,6 @@
 import type { JsonValue } from "../types/json.js";
 import { KvdbSchemaError } from "./errors.js";
+import { serializeFast, stableStringify } from "./serializer.js";
 
 /** Supported data types for secondary and primary keys. */
 export type KeyType = "string" | "integer" | "number" | "boolean" | "json";
@@ -315,6 +316,15 @@ export function validateKeyValues(
     if (!matchesType(value, definition.type)) {
       throw new KvdbSchemaError(`Invalid value for key "${name}" (expected ${definition.type}, got ${typeof value})`);
     }
+    if (definition.type === "json") {
+      try {
+        serializeFast(value);
+      } catch (cause) {
+        throw new KvdbSchemaError(
+          `Invalid JSON value for key "${name}": ${(cause as Error).message}`,
+        );
+      }
+    }
     cleanResult[name] = value;
   }
 
@@ -445,7 +455,7 @@ export function resolveSchemaKeysForUpdate(
       continue;
     }
     const extracted = readExtractPath(writtenValue, ext.segments);
-    if (extracted !== undefined && out[ext.name] !== extracted) {
+    if (extracted !== undefined && !schemaColumnValuesEqual(out[ext.name], extracted)) {
       out[ext.name] = extracted;
       changed = true;
     }
@@ -594,6 +604,18 @@ export function evolveSchemaAddIndex(
     version: norm.version + 1,
     timestamps: norm.timestamps,
   };
+}
+
+function schemaColumnValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a === "object" && a !== null && typeof b === "object" && b !== null) {
+    try {
+      return stableStringify(a) === stableStringify(b);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function matchesType(value: unknown, type: KeyType): boolean {

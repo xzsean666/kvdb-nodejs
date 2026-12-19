@@ -9,6 +9,7 @@
 // factory, connection, and cache.
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { performance } from "node:perf_hooks";
 import type { Driver, DriverCapabilities, DriverFactory, ProviderName } from "../drivers/types.js";
 import { SqliteDriverFactory } from "../drivers/sqlite/sqlite-driver.js";
 import { PostgresDriverFactory } from "../drivers/postgres/postgres-driver.js";
@@ -273,6 +274,7 @@ export class KVDB {
       return cached as Table<Value, Columns>;
     }
 
+    const ownsCache = Boolean(!isInternal && options.cache && !(options.cache instanceof Cache));
     const cache = isInternal || options.cache === false
       ? undefined
       : (options.cache ? toCache(options.cache) : this.cache);
@@ -285,6 +287,7 @@ export class KVDB {
       getDriver: () => this.getDriver(),
       scope: { tablePrefix: this.tablePrefix, namespace },
       cache,
+      ownsCache,
       hooks,
       autoIndex: isInternal ? undefined : this.autoIndex,
       schemaName: effectiveSchemaName,
@@ -480,10 +483,14 @@ export class KVDB {
       ? (await driver.dropSchemaTable(effectiveName), true)
       : false;
     if (dropped && table) {
-      if (table.cache && table.cache !== this.cache) {
+      this.tableCache.delete(name);
+      if (
+        table.cache &&
+        table.cache !== this.cache &&
+        !Array.from(this.tableCache.values()).some((other) => other.cache === table.cache)
+      ) {
         await table.cache.close().catch(() => {});
       }
-      this.tableCache.delete(name);
     }
     if (dropped && this.cache) {
       await this.cache.deleteByPrefix(`schema:${this.tablePrefix}${effectiveName}:`).catch(() => {});
@@ -573,12 +580,17 @@ export class KVDB {
       );
       this.closed = true;
 
-      // Discard any lingering batch timers/entries before clearing tables
+      // Discard any lingering batch timers/entries before clearing tables,
+      // and close each distinct per-table cache once (avoid double-closing shared caches).
+      const cachesToClose = new Set<Cache>();
       for (const table of this.tableCache.values()) {
         table.discardPendingBatch(new KvdbConnectionError("KVDB instance is closed"));
         if (table.cache && table.cache !== this.cache) {
-          await table.cache.close().catch(() => {});
+          cachesToClose.add(table.cache);
         }
+      }
+      for (const c of cachesToClose) {
+        await c.close().catch(() => {});
       }
       this.tableCache.clear();
 
@@ -612,14 +624,14 @@ export class KVDB {
    * Verifies real driver round-trip connectivity.
    */
   async healthCheck(): Promise<{ ok: boolean; provider: string; latencyMs: number; error?: string }> {
-    const start = Date.now();
+    const start = performance.now();
     try {
       const driver = await this.getDriver();
       await driver.has("__kvdb_health_probe__");
       return {
         ok: true,
         provider: driver.provider,
-        latencyMs: Date.now() - start,
+        latencyMs: Number((performance.now() - start).toFixed(3)),
       };
     } catch (err) {
       const rawMessage = err instanceof Error ? err.message : String(err);
@@ -627,7 +639,7 @@ export class KVDB {
       return {
         ok: false,
         provider: this.factory.provider,
-        latencyMs: Date.now() - start,
+        latencyMs: Number((performance.now() - start).toFixed(3)),
         error: safeMessage,
       };
     }

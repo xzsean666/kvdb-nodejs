@@ -29,20 +29,19 @@ pnpm add mysql2           # MySQL / MariaDB
 ## Quick Start
 
 ```ts
-import { KVDB } from "kvdb-sdk";
+import { KVDB, defineSchema } from "kvdb-sdk";
 
-// Initialize instance (supports sqlite, postgres, mongodb, redis, mysql)
-const db = new KVDB({ driver: "sqlite", url: "./data.db", tablePrefix: "app_" });
+// Zero-config URL auto-detection + native `await using` cleanup
+await using db = KVDB.open(process.env.DATABASE_URL ?? "./data.db", { tablePrefix: "app_" });
 const users = db.table<{ name: string; profile: { age: number } }>("users");
 
 // Basic CRUD with TTL
 await users.set("u1", { name: "Ann", profile: { age: 20 } }, { ttlMs: 60_000 });
 const u = await users.get("u1");
 
-// Mongo-style JSON field queries
+// Mongo-style JSON field queries & diagnostics
 const adults = await users.find({ where: { "profile.age": { $gt: 18 } } });
-
-await db.close();
+const plan = await users.explain({ where: { "profile.age": { $gt: 18 } } });
 ```
 
 ---
@@ -52,21 +51,28 @@ await db.close();
 Break out of single string key constraints. Map high-frequency search keys directly into physical columns or top-level fields backed by native B-Tree indexes:
 
 ```ts
-// Define physical schema with custom primary key and indexed secondary keys
-const tokens = db.table("tokens", {
-  schema: {
-    primaryKey: { name: "address", type: "string" },
-    keys: {
-      symbol: { type: "string", index: true },
-      chainId: { type: "string", index: true },
-    },
-    indexes: [{ keys: ["chainId", "symbol"] }],
+import { KVDB, defineSchema } from "kvdb-sdk";
+
+// Single-source-of-truth schema with automatic TypeScript inference & dotted `path` auto-sync
+const tokenSchema = defineSchema({
+  primaryKey: { name: "address", type: "string" },
+  keys: {
+    symbol: { type: "string", index: true },
+    chainId: { type: "string", path: "network.chainId", index: true },
   },
+  indexes: [{ keys: ["chainId", "symbol"] }],
 });
 
-// Multi-key write and fast O(1) point lookup via secondary index
-await tokens.set("0x123", { name: "Ether", decimals: 18 }, {
-  keys: { symbol: "ETH", chainId: "ethereum" },
+const tokens = db.schemaTable<{ address: string; symbol: string; network: { chainId: string } }>(
+  "tokens",
+  tokenSchema,
+);
+
+// Zero-boilerplate insert (extracts primary key + auto-syncs secondary keys)
+await tokens.insert({
+  address: "0x123",
+  symbol: "ETH",
+  network: { chainId: "ethereum" },
 });
 const eth = await tokens.getBy("symbol", "ETH");
 
@@ -201,9 +207,9 @@ const keyvAdapter = createKeyvAdapter(users);
 
 - **Node.js Compatibility**: Certified for Node.js 22.13+, 24, and 26 (native `node:sqlite` built-in with zero C++ compilation steps).
 - **Subpath Imports**: Tree-shakeable entrypoints for `kvdb-sdk`, `kvdb-sdk/cache`, `kvdb-sdk/sqlite`, `kvdb-sdk/postgres`, `kvdb-sdk/mysql`, `kvdb-sdk/mongodb`, `kvdb-sdk/redis`, `kvdb-sdk/queue`, and `kvdb-sdk/decorators`.
-- **Test Suite**: 49 test files covering core logic, multi-key engines, security/concurrency hardening, transactions, streaming cursors, and extensions (560+ tests under the full 5-engine Docker compliance environment).
+- **Test Suite**: 53 test files covering core logic, multi-key engines, security/concurrency hardening, transactions, streaming cursors, DX primitives, and extensions (548+ passing tests under the full 5-engine Docker compliance environment).
 - **Full-Database Compliance Suite**: Dockerized end-to-end tests covering SQLite, PostgreSQL, MongoDB, Redis, and MySQL (`scripts/run-docker-compliance.sh`).
-- **Examples**: 26 real-world runnable examples (`pnpm examples`).
+- **Examples**: 27 real-world runnable examples (`pnpm examples`).
 
 ---
 

@@ -484,6 +484,47 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       : this.collection.countDocuments({ $and: conditions });
   }
 
+  async countByColumn(columnName: string): Promise<Record<string, number>> {
+    if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
+      throw new KvdbConfigError(`Unknown key: ${columnName}`);
+    }
+    const pipeline = [
+      { $match: { $or: [{ expiresAt: null }, { expiresAt: { $gt: Date.now() } }] } },
+      { $group: { _id: `$${columnName}`, count: { $sum: 1 } } },
+    ];
+    const sOpts = this.sessionOpts();
+    const cursor = sOpts
+      ? this.collection.aggregate(pipeline, sOpts)
+      : this.collection.aggregate(pipeline);
+    const rows = await cursor.toArray();
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      if (row._id !== null && row._id !== undefined) {
+        counts[String(row._id)] = Number(row.count);
+      }
+    }
+    return counts;
+  }
+
+  async getExistingKeys(keys: (string | number)[]): Promise<Set<string | number>> {
+    const existing = new Set<string | number>();
+    if (keys.length === 0) return existing;
+    for (const k of keys) assertPrimitiveKey(k);
+    const filter = {
+      _id: { $in: keys as any },
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: Date.now() } }],
+    } as any;
+    const sOpts = this.sessionOpts();
+    const cursor = sOpts
+      ? this.collection.find(filter, { ...sOpts, projection: { _id: 1 } })
+      : this.collection.find(filter, { projection: { _id: 1 } });
+    const docs = await cursor.toArray();
+    for (const doc of docs) {
+      existing.add(this.parsePk(doc._id));
+    }
+    return existing;
+  }
+
   async addKey(name: string, definition: KeyDefinition): Promise<void> {
     const evolved = evolveSchemaAddKey(this.schema, name, definition);
     if (schemasEqual(this.schema, evolved)) return;

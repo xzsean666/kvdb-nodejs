@@ -116,6 +116,42 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     };
   }
 
+  private buildRowParams(
+    key: string | number,
+    value: string,
+    columns: Record<string, unknown>,
+    ttlMs: number | undefined,
+    now: number,
+  ): Record<string, unknown> {
+    const params: Record<string, unknown> = {
+      [this.pkName]: key,
+      value,
+      expires_at: expiresAtFromTtl(ttlMs, now) ?? null,
+    };
+    if (this.hasTimestamps) {
+      params.created_at = now;
+      params.updated_at = now;
+    }
+    for (const [name, def] of Object.entries(this.secondaryKeys)) {
+      const val =
+        columns[name] !== undefined
+          ? columns[name]
+          : def.default !== undefined
+            ? def.default
+            : null;
+      if (val === null || val === undefined) {
+        params[name] = null;
+      } else if (def.type === "boolean") {
+        params[name] = val ? 1 : 0;
+      } else if (def.type === "json") {
+        params[name] = serialize(val as any);
+      } else {
+        params[name] = val;
+      }
+    }
+    return params;
+  }
+
   setRecord(
     key: string | number,
     value: string,
@@ -123,36 +159,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     ttlMs?: number,
   ): MaybePromise<void> {
     return this.withTxIsolation(() => {
-      const pk = this.pkName;
-      const names = Object.keys(this.secondaryKeys);
-      const now = Date.now();
-      const params: Record<string, unknown> = {
-        [pk]: key,
-        value,
-        expires_at: expiresAtFromTtl(ttlMs, now) ?? null,
-      };
-      if (this.hasTimestamps) {
-        params.created_at = now;
-        params.updated_at = now;
-      }
-      for (const name of names) {
-        const def = this.secondaryKeys[name]!;
-        const val =
-          columns[name] !== undefined
-            ? columns[name]
-            : def.default !== undefined
-              ? def.default
-              : null;
-        if (val === null || val === undefined) {
-          params[name] = null;
-        } else if (def.type === "boolean") {
-          params[name] = val ? 1 : 0;
-        } else if (def.type === "json") {
-          params[name] = serialize(val as any);
-        } else {
-          params[name] = val;
-        }
-      }
+      const params = this.buildRowParams(key, value, columns, ttlMs, Date.now());
       this.statements.upsert.run(params as any);
     });
   }
@@ -283,35 +290,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
             : current
               ? current.columns
               : {};
-        const pk = this.pkName;
-        const names = Object.keys(this.secondaryKeys);
-        const params: Record<string, unknown> = {
-          [pk]: key,
-          value: result.value,
-          expires_at: expiresAtFromTtl(result.ttlMs, now) ?? null,
-        };
-        if (this.hasTimestamps) {
-          params.created_at = now;
-          params.updated_at = now;
-        }
-        for (const name of names) {
-          const def = this.secondaryKeys[name]!;
-          const val =
-            cols[name] !== undefined
-              ? cols[name]
-              : def.default !== undefined
-                ? def.default
-                : null;
-          if (val === null || val === undefined) {
-            params[name] = null;
-          } else if (def.type === "boolean") {
-            params[name] = val ? 1 : 0;
-          } else if (def.type === "json") {
-            params[name] = serialize(val as any);
-          } else {
-            params[name] = val;
-          }
-        }
+        const params = this.buildRowParams(key, result.value, cols, result.ttlMs, now);
         this.statements.upsert.run(params as any);
       }, "IMMEDIATE");
     });
@@ -331,40 +310,36 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   ): MaybePromise<void> {
     return this.withTxIsolation(() => {
       runTransaction(this.database, () => {
-        const pk = this.pkName;
-        const names = Object.keys(this.secondaryKeys);
         const now = Date.now();
         for (const item of items) {
-          const params: Record<string, unknown> = {
-            [pk]: item.key,
-            value: item.value,
-            expires_at: expiresAtFromTtl(item.ttlMs, now) ?? null,
-          };
-          if (this.hasTimestamps) {
-            params.created_at = now;
-            params.updated_at = now;
-          }
-          for (const name of names) {
-            const def = this.secondaryKeys[name]!;
-            const val =
-              item.columns[name] !== undefined
-                ? item.columns[name]
-                : def.default !== undefined
-                  ? def.default
-                  : null;
-            if (val === null || val === undefined) {
-              params[name] = null;
-            } else if (def.type === "boolean") {
-              params[name] = val ? 1 : 0;
-            } else if (def.type === "json") {
-              params[name] = serialize(val as any);
-            } else {
-              params[name] = val;
-            }
-          }
+          const params = this.buildRowParams(item.key, item.value, item.columns, item.ttlMs, now);
           this.statements.upsert.run(params as any);
         }
       }, "IMMEDIATE");
+    });
+  }
+
+  getExistingKeys(keys: (string | number)[]): MaybePromise<Set<string | number>> {
+    return this.withTxIsolation(() => {
+      const existing = new Set<string | number>();
+      if (keys.length === 0) return existing;
+      const pk = this.pkName;
+      const now = Date.now();
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const stmt = this.database.prepare(
+          `SELECT ${quoteIdent(pk)} AS k FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders}) AND ("expires_at" IS NULL OR "expires_at" > ?)`,
+        );
+        try {
+          const rows = stmt.all(...(chunk as any[]), now) as Array<{ k: string | number }>;
+          for (const row of rows) existing.add(row.k);
+        } finally {
+          closeStatement(stmt);
+        }
+      }
+      return existing;
     });
   }
 
@@ -507,6 +482,25 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
     const row = stmt.get(...(params as any[])) as { c: number };
     return row.c;
+  }
+
+  countByColumn(columnName: string): Record<string, number> {
+    if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
+      throw new KvdbConfigError(`Unknown key: ${columnName}`);
+    }
+    const colIdent = quoteIdent(columnName);
+    const sql = `SELECT ${colIdent} AS k, COUNT(*) AS c FROM ${quoteIdent(
+      this.table,
+    )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) GROUP BY ${colIdent}`;
+    const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
+    const rows = stmt.all(Date.now()) as Array<{ k: unknown; c: number }>;
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      if (row.k !== null && row.k !== undefined) {
+        counts[String(row.k)] = Number(row.c);
+      }
+    }
+    return counts;
   }
 
   addKey(name: string, definition: KeyDefinition): void {

@@ -177,10 +177,16 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     }>,
   ): Promise<void> {
     if (items.length === 0) return;
+    // Deduplicate by primary key (last write wins) to avoid redundant rows in batch SQL
+    const deduped = new Map<string | number, typeof items[number]>();
+    for (const item of items) {
+      deduped.set(item.key, item);
+    }
+    const uniqueItems = Array.from(deduped.values());
     const sortedItems =
-      items.length > 1
-        ? items.slice().sort((a, b) => compareKeysDeterministic(a.key, b.key))
-        : items;
+      uniqueItems.length > 1
+        ? uniqueItems.sort((a, b) => compareKeysDeterministic(a.key, b.key))
+        : uniqueItems;
     await this.runWithTxConn(async (conn) => {
       const pk = this.pkName;
       const now = Date.now();
@@ -536,6 +542,42 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     const sql = `SELECT COUNT(*) AS count FROM \`${this.table}\` WHERE (\`expires_at\` IS NULL OR \`expires_at\` > ?) AND (${compiled.sql})`;
     const [rows] = await this.queryable.query<RowDataPacket[]>(sql, params);
     return Number((rows[0] as any)?.count ?? 0);
+  }
+
+  async countByColumn(columnName: string): Promise<Record<string, number>> {
+    if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
+      throw new KvdbConfigError(`Unknown key: ${columnName}`);
+    }
+    const [rows] = await this.queryable.query<RowDataPacket[]>(
+      `SELECT \`${columnName}\` AS k, COUNT(*) AS count FROM \`${this.table}\` WHERE (\`expires_at\` IS NULL OR \`expires_at\` > ?) GROUP BY \`${columnName}\``,
+      [Date.now()],
+    );
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      if (row.k !== null && row.k !== undefined) {
+        counts[String(row.k)] = Number(row.count);
+      }
+    }
+    return counts;
+  }
+
+  async getExistingKeys(keys: (string | number)[]): Promise<Set<string | number>> {
+    const existing = new Set<string | number>();
+    if (keys.length === 0) return existing;
+    const pk = this.pkName;
+    const now = Date.now();
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + CHUNK_SIZE);
+      const [rows] = await this.queryable.query<RowDataPacket[]>(
+        `SELECT \`${pk}\` FROM \`${this.table}\` WHERE \`${pk}\` IN (?) AND (\`expires_at\` IS NULL OR \`expires_at\` > ?)`,
+        [chunk, now],
+      );
+      for (const row of rows) {
+        existing.add(this.parsePk(row[pk]));
+      }
+    }
+    return existing;
   }
 
   async updateRecord(
