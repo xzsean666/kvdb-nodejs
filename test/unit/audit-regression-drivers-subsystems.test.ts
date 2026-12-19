@@ -51,14 +51,17 @@ describe("TASK-059~063: Security, Performance & Functionality Audit Fixes", () =
       expect(evaluateQuery(ast, { columns: 4, value: "ok" })).toBe(false);
     });
 
-    it("evaluates pathological $like patterns in linear time without ReDoS", () => {
+    it("evaluates pathological $like patterns in linear time and enforces 12-segment cap", () => {
       const ast = parseWhere({
-        text: { $like: "%a%a%a%a%a%a%a%a%a%a%a%a%b" },
+        text: { $like: "%a%a%a%a%a%a%a%a%a%a%a%b" },
       });
       const input = { text: `${"a".repeat(2000)}c` };
       const start = performance.now();
       expect(evaluateQuery(ast, input)).toBe(false);
       expect(performance.now() - start).toBeLessThan(100);
+      expect(() =>
+        parseWhere({ text: { $like: "%a%a%a%a%a%a%a%a%a%a%a%a%b" } }),
+      ).toThrow(/12 wildcard segments/);
     });
 
     it("splits heterogeneous $in operands by primitive type in SQL compilation and preserves transitive sortDocuments ordering", () => {

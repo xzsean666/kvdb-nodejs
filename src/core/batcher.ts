@@ -44,7 +44,7 @@ export interface AutoBatchOptions {
    * schedules flush on the next microtask (~0ms) so single/sparse writes avoid the
    * 20ms timer delay while synchronous bursts in the same turn still coalesce.
    * Under sustained concurrent flushing, falls back to the normal batch window.
-   * Default: false (preserves window timer semantics).
+   * Default: true (best of both worlds: ~0ms idle latency + full coalescing under load).
    */
   adaptive?: boolean;
 }
@@ -55,12 +55,13 @@ export const DEFAULT_AUTOBATCH_OPTIONS: Required<AutoBatchOptions> = {
   coalesce: true,
   sqlAggregation: true,
   maxBufferSize: 500,
-  adaptive: false,
+  adaptive: true,
 };
 
 /**
- * Resolves the effective autoBatch options, defaulting to enabled (DEFAULT_AUTOBATCH_OPTIONS)
- * unless explicitly disabled (false).
+ * Resolves the effective autoBatch options.
+ * Defaults to ON (`DEFAULT_AUTOBATCH_OPTIONS`) for high-throughput coalesced writes.
+ * Pass `autoBatch: false` on the DB or per-table for immediate durable writes.
  */
 export function resolveAutoBatchOptions(
   options?: boolean | AutoBatchOptions,
@@ -168,7 +169,7 @@ export class WriteBatcher<V = unknown> {
   private readonly maxWaitMs: number;
   private readonly coalesceEnabled: boolean;
   private readonly sqlAggregation: boolean;
-  private readonly maxBufferSize: number;
+  readonly maxBufferSize: number;
   private readonly adaptive: boolean;
 
   /** Keyed map used when coalesce=true */
@@ -238,7 +239,6 @@ export class WriteBatcher<V = unknown> {
           } else {
             existing.type = "set";
             // Incremental shallow merge for multi-key columns
-            const hasBothKeys = Boolean(existing.item?.keys && cleanItem.keys);
             const mergedKeys =
               existing.item?.keys || cleanItem.keys
                 ? { ...(existing.item?.keys ?? {}), ...(cleanItem.keys ?? {}) }
@@ -246,10 +246,10 @@ export class WriteBatcher<V = unknown> {
             existing.item = {
               ...cleanItem,
               keys: mergedKeys,
-              validatedColumns: hasBothKeys ? undefined : cleanItem.validatedColumns,
+              validatedColumns: existing.item?.keys ? undefined : cleanItem.validatedColumns,
               ttlMs: cleanItem.ttlMs,
               enqueuedAt: cleanItem.enqueuedAt,
-              skipCache: Boolean(existing.item?.skipCache && cleanItem.skipCache),
+              skipCache: cleanItem.skipCache ?? false,
             };
             existing.resolves.push(() => resolve());
             existing.rejects.push(reject);

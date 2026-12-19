@@ -66,6 +66,8 @@ export interface WorkerOptions {
   visibilityTimeoutMs?: number;
   /** Whether to automatically heartbeat and extend active job lease in background (default: true). */
   autoHeartbeat?: boolean;
+  /** Maximum time (ms) to wait for active jobs during `close()` before aborting them (default: 30,000ms). */
+  shutdownTimeoutMs?: number;
 }
 
 export interface QueueStats {
@@ -79,4 +81,5 @@ export interface QueueStats {
 
 export type JobProcessor<Payload = unknown, Result = unknown> = (
   job: Job<Payload, Result>,
+  signal?: AbortSignal,
 ) => Promise<Result> | Result;

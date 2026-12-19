@@ -6,6 +6,7 @@
 // CacheableKey — useful for large or circular objects.
 
 import { stableStringify } from "../core/serializer.js";
+import { KvdbConfigError } from "../core/errors.js";
 
 /** An argument can supply its own cache token instead of being serialized. */
 export interface CacheableKey {
@@ -14,6 +15,47 @@ export interface CacheableKey {
 
 const SAFE_SINGLE_CACHE_KEY = /^[A-Za-z0-9_.-]+$/;
 const RESERVED_JSON_LITERALS = new Set(["null", "true", "false", "undefined"]);
+const MAX_CACHE_KEY_LENGTH = 16_384;
+
+function assertSafeCacheKeyLength(key: string): string {
+  if (key.length > MAX_CACHE_KEY_LENGTH) {
+    throw new KvdbConfigError(
+      `Generated cache key exceeds maximum length of ${MAX_CACHE_KEY_LENGTH} characters`,
+    );
+  }
+  return key;
+}
+
+function assertSerializableCacheArg(value: unknown, seen = new WeakSet<object>(), depth = 0): void {
+  if (value === null || typeof value !== "object") return;
+  if (depth > 64) return;
+  if (seen.has(value)) return;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    try {
+      for (const item of value) assertSerializableCacheArg(item, seen, depth + 1);
+    } finally {
+      seen.delete(value);
+    }
+    return;
+  }
+  if (value instanceof Number || value instanceof Boolean || value instanceof String) return;
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") return;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new KvdbConfigError(
+      "Non-plain object argument cannot be safely used in default cache key; implement CacheableKey ({ cacheKey }) or toJSON(), or pass a custom cacheKey builder.",
+    );
+  }
+  seen.add(value);
+  try {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      assertSerializableCacheArg(v, seen, depth + 1);
+    }
+  } finally {
+    seen.delete(value);
+  }
+}
 
 const classIds = new WeakMap<object, number>();
 let nextClassId = 0;
@@ -43,6 +85,7 @@ function argToken(arg: unknown): string {
     const key = arg.cacheKey;
     return `k:${key.length}:${key}`;
   }
+  assertSerializableCacheArg(arg);
   const encoded = stableStringify(arg);
   return `v:${encoded.length}:${encoded}`;
 }
@@ -59,9 +102,9 @@ export function defaultKey(className: string, methodName: string, args: unknown[
     !RESERVED_JSON_LITERALS.has(args[0].cacheKey) &&
     !Number.isFinite(Number(args[0].cacheKey))
   ) {
-    return `${className}.${methodName}(${args[0].cacheKey})`;
+    return assertSafeCacheKeyLength(`${className}.${methodName}(${args[0].cacheKey})`);
   }
-  return `${className}.${methodName}(${args.map(argToken).join(",")})`;
+  return assertSafeCacheKeyLength(`${className}.${methodName}(${args.map(argToken).join(",")})`);
 }
 
 export type CacheKeyBuilder = (args: unknown[], thisArg: unknown) => string;
@@ -74,8 +117,19 @@ export function resolveKey(
   args: unknown[],
   isStatic = false,
 ): string {
-  if (typeof override === "string") return override;
-  if (typeof override === "function") return override(args, thisArg);
+  if (override !== undefined) {
+    if (typeof override === "string") {
+      return assertSafeCacheKeyLength(override);
+    }
+    if (typeof override === "function") {
+      const built = override(args, thisArg);
+      if (typeof built !== "string") {
+        throw new KvdbConfigError("cacheKey builder function must return a string");
+      }
+      return assertSafeCacheKeyLength(built);
+    }
+    throw new KvdbConfigError("cacheKey must be a string or a function (args, thisArg) => string");
+  }
   const targetCtor =
     typeof thisArg === "function"
       ? thisArg

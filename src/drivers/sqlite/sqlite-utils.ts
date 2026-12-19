@@ -75,7 +75,7 @@ export function configureSqliteDatabase(database: DatabaseSync, file: string): v
   database.exec("PRAGMA busy_timeout = 5000;");
   if (file !== ":memory:") {
     database.exec("PRAGMA journal_mode = WAL;");
-    database.exec("PRAGMA synchronous = NORMAL;");
+    database.exec("PRAGMA synchronous = FULL;");
     database.exec("PRAGMA mmap_size = 268435456;");
     database.exec("PRAGMA cache_size = -64000;");
   }

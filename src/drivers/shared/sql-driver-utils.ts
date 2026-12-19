@@ -3,6 +3,24 @@
 let asyncSavepointSeq = 0;
 
 /**
+ * Per-frame async mutex for serializing sibling SAVEPOINT operations on a shared
+ * SQL connection while allowing re-entrant nested transactions to run on a child frame
+ * without deadlocking against their enclosing frame.
+ */
+export class SavepointQueue {
+  private chain: Promise<void> = Promise.resolve();
+
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.chain.then(fn, fn);
+    this.chain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
+
+/**
  * Execute `fn` inside a uniquely named SQL SAVEPOINT, releasing on success and
  * rolling back + releasing (ignoring secondary errors on aborted transactions) on failure.
  */

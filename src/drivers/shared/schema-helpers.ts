@@ -57,6 +57,7 @@ export interface SqlDefaultFormatOptions {
   trueLiteral?: string;
   falseLiteral?: string;
   jsonCast?: string;
+  isJsonColumn?: boolean;
 }
 
 export function formatSqlDefault(
@@ -67,20 +68,27 @@ export function formatSqlDefault(
     const withSlash = options.escapeBackslash ? s.replace(/\\/g, "\\\\") : s;
     return withSlash.replace(/'/g, "''");
   };
+  if (value === null) return "NULL";
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new KvdbConfigError(`Non-finite numeric default is not supported: ${String(value)}`);
+  }
+  if (options.isJsonColumn) {
+    const json = JSON.stringify(value);
+    if (json === undefined) {
+      throw new KvdbConfigError("JSON default value serialized to undefined");
+    }
+    return `'${escapeStr(json)}'${options.jsonCast ?? ""}`;
+  }
   if (typeof value === "string") return `'${escapeStr(value)}'`;
   if (typeof value === "boolean") {
     return value ? (options.trueLiteral ?? "1") : (options.falseLiteral ?? "0");
   }
-  if (value === null) return "NULL";
   if (typeof value === "object") {
     const json = JSON.stringify(value);
     if (json === undefined) {
       throw new KvdbConfigError("Object default value serialized to undefined");
     }
     return `'${escapeStr(json)}'${options.jsonCast ?? ""}`;
-  }
-  if (typeof value === "number" && !Number.isFinite(value)) {
-    throw new KvdbConfigError(`Non-finite numeric default is not supported: ${String(value)}`);
   }
   return String(value);
 }

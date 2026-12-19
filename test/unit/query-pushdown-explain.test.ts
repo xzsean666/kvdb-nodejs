@@ -101,7 +101,17 @@ describe("TASK-051: Query Select Pushdown, SQLite Event-Loop Yield & Explain", (
       "app:",
     );
 
-    expect(capturedOpts?.projection).toEqual({ _id: 1, "doc.profile.age": 1 });
+    expect(capturedOpts?.projection).toEqual({
+      _id: 1,
+      "doc.profile.age": 1,
+      value: {
+        $cond: {
+          if: { $eq: [{ $type: "$doc" }, "object"] },
+          then: "$$REMOVE",
+          else: "$value",
+        },
+      },
+    });
     expect(res).toEqual([
       { key: "app:k1", value: serialize({ profile: { age: 30 } }) },
       { key: "app:k2", value: "{}" },
@@ -139,7 +149,7 @@ describe("TASK-051: Query Select Pushdown, SQLite Event-Loop Yield & Explain", (
       driver: "sqlite",
       url: ":memory:",
       cache: { driver: "memory" },
-      autoBatch: { maxWaitMs: 200 },
+      autoBatch: { maxWaitMs: 200, adaptive: false },
     });
     dbs.push(db);
     const kv = db.table("orders", { queryCache: true });

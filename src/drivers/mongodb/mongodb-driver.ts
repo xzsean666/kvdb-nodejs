@@ -24,7 +24,7 @@ import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileMongoFilter, compileMongoSort, escapeMongoRegex } from "./compiler.js";
 import { parsePath } from "../../query/parser.js";
 import { buildMongoDocProjection } from "../../query/projection.js";
-import { expiresAtFromTtl } from "../../core/expiry.js";
+import { expiresAtFromTtl, isImmediateExpiryTtl } from "../../core/expiry.js";
 import { deserialize, serializeFast } from "../../core/serializer.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { assertPrimitiveKey } from "../../core/table-mutations.js";
@@ -40,6 +40,7 @@ import {
 import { safeIndexName, schemaTableName } from "../shared/schema-helpers.js";
 import {
   MongoSchemaTable,
+  buildMongoUniquePartialFilter,
   createMongoIndexSafe,
   mongoErrorCode,
   type SchemaDocument,
@@ -216,6 +217,26 @@ export class MongoDriver implements Driver {
         }
       }
       const next = mutate(current);
+      if (isImmediateExpiryTtl(next.ttlMs)) {
+        if (doc === null) return;
+        const delFilter: Record<string, unknown> = {
+          _id: key,
+          value: doc.value,
+          expiresAt: doc.expiresAt ?? null,
+          _v: doc._v !== undefined ? doc._v : { $exists: false },
+        };
+        const delResult = sOpts
+          ? await this.collection.deleteOne(delFilter, sOpts)
+          : await this.collection.deleteOne(delFilter);
+        if (delResult.deletedCount === 1) return;
+        if (sOpts) {
+          throw new KvdbConnectionError(
+            `update("${key}") encountered write conflict inside transaction`,
+            { detailCode: "WRITE_CONTENTION" },
+          );
+        }
+        continue;
+      }
       const set = {
         value: next.value,
         doc: deserialize(next.value),
@@ -259,12 +280,16 @@ export class MongoDriver implements Driver {
         : await this.collection.updateOne(casFilter, casUpdate);
       if (result.matchedCount === 1) return;
       if (sOpts) {
-        throw new KvdbConnectionError(`update("${key}") encountered write conflict inside transaction`);
+        throw new KvdbConnectionError(
+          `update("${key}") encountered write conflict inside transaction`,
+          { detailCode: "WRITE_CONTENTION" },
+        );
       }
       // Lost the race: the row changed under us. Loop and merge against the new value.
     }
     throw new KvdbConnectionError(
       `update("${key}") exceeded ${MAX_UPDATE_ATTEMPTS} attempts under write contention`,
+      { detailCode: "WRITE_CONTENTION" },
     );
   }
 
@@ -387,7 +412,18 @@ export class MongoDriver implements Driver {
     const filter = { $and: conditions };
     const sOpts = this.sessionOpts();
     const docProjection = buildMongoDocProjection(options.select);
-    const baseProj = docProjection ?? { value: 1 };
+    const baseProj = docProjection
+      ? {
+          ...docProjection,
+          value: {
+            $cond: {
+              if: { $eq: [{ $type: "$doc" }, "object"] },
+              then: "$$REMOVE",
+              else: "$value",
+            },
+          },
+        }
+      : { value: 1 };
     let cursor = this.collection.find(
       filter,
       sOpts ? { projection: baseProj, ...sOpts } : { projection: baseProj },
@@ -398,7 +434,11 @@ export class MongoDriver implements Driver {
     const mapDoc = (doc: KvDocument): KVEntry => ({
       key: doc._id,
       value: docProjection
-        ? (doc.doc !== undefined ? serializeFast(doc.doc) : (doc.value ?? "{}"))
+        ? doc.value !== undefined
+          ? doc.value
+          : doc.doc !== undefined
+            ? serializeFast(doc.doc)
+            : "{}"
         : doc.value,
     });
     try {
@@ -502,7 +542,7 @@ export class MongoDriver implements Driver {
 
       const runIndexSafe = async (
         spec: Record<string, 1 | -1>,
-        options: { name: string; unique?: boolean },
+        options: { name: string; unique?: boolean; partialFilterExpression?: Record<string, unknown> },
       ): Promise<boolean> => {
         try {
           await createMongoIndexSafe(collection, spec, options);
@@ -526,9 +566,16 @@ export class MongoDriver implements Driver {
         if (definition.index && shouldRegister) {
           const idxOpts = typeof definition.index === "object" ? definition.index : {};
           const idxName = safeIndexName(idxOpts.name ?? `${collName}_${column}_idx`);
+          const partialFilterExpression = idxOpts.unique
+            ? buildMongoUniquePartialFilter([column], norm.keys, norm.primaryKey.name)
+            : undefined;
           shouldRegister = await runIndexSafe(
             { [column]: 1 },
-            { unique: Boolean(idxOpts.unique), name: idxName },
+            {
+              unique: Boolean(idxOpts.unique),
+              name: idxName,
+              ...(partialFilterExpression ? { partialFilterExpression } : {}),
+            },
           );
         }
       }
@@ -537,9 +584,13 @@ export class MongoDriver implements Driver {
         if (!shouldRegister) break;
         const idxName = safeIndexName(index.name ?? `${collName}_${index.keys.join("_")}_idx`);
         const indexSpec = Object.fromEntries(index.keys.map((k) => [k, 1 as const]));
+        const partialFilterExpression = index.unique
+          ? buildMongoUniquePartialFilter(index.keys, norm.keys, norm.primaryKey.name)
+          : undefined;
         shouldRegister = await runIndexSafe(indexSpec, {
           unique: Boolean(index.unique),
           name: idxName,
+          ...(partialFilterExpression ? { partialFilterExpression } : {}),
         });
       }
 
@@ -576,12 +627,16 @@ export class MongoDriver implements Driver {
 
   async dropSchemaTable(name: string): Promise<void> {
     const collName = schemaTableName(name);
-    await this.db.collection(collName).drop().catch(() => {});
+    try {
+      await this.db.collection(collName).drop();
+    } catch (err) {
+      if (!isNamespaceNotFoundError(err)) throw err;
+    }
     try {
       const registry = this.db.collection<{ _id: string; schema_json: string }>("kvdb_schema_registry");
       await registry.deleteOne({ _id: name });
-    } catch {
-      // Ignore if registry does not exist
+    } catch (err) {
+      if (!isNamespaceNotFoundError(err)) throw err;
     }
   }
 

@@ -5,7 +5,7 @@ description: "Node.js (>=22.13/24/26) multi-driver KV + Multi-Key physical index
 
 # kvdb-sdk AI Skill & Verified Integration Guide
 
-> 所有 API 签名均已对照 `src/` 源码核实，专供 AI 编程助手与开发者快速、零幻觉地接入或维护 `kvdb-sdk`（当前版本 `1.0.0`）。
+> 所有 API 签名均已对照 `src/` 源码核实，专供 AI 编程助手与开发者快速、零幻觉地接入或维护 `kvdb-sdk`（当前版本 `2.0.0`）。
 
 ---
 
@@ -16,7 +16,7 @@ description: "Node.js (>=22.13/24/26) multi-driver KV + Multi-Key physical index
 | 简单 KV / 配置 / 会话 / 偶发条件查 | `db.table<Value>("name")` + 必要时 `ensureIndex("field")` 或 `autoIndex: { threshold: 25 }` |
 | 高频按非主键字段点查 / 过滤 / 排序 | `defineSchema(...)` + `db.schemaTable<Value>("name", schema)` + `path` 自动同步（B-Tree 物理索引） |
 | 单体本地零依赖启动，未来切远程库 | `await using db = KVDB.open(process.env.DATABASE_URL ?? "./app.db")` |
-| 高频离散写并发 / 降低 SQL 往返 | 默认已开启 `autoBatch`（20ms / 50 条窗口折叠）；强一致外部读取前 `await table.flush()` |
+| 高频离散写并发 / 降低 SQL 往返 | 默认已开启 `autoBatch` + `adaptive: true`（空闲微任务 ~0ms 刷盘，高并发自动切回 20ms / 50 条窗口折叠）；关键账务/订单表可传 `autoBatch: false` |
 | 多表原子一致读写（非 Redis） | `await db.transaction(async () => { ... })`（基于 `AsyncLocalStorage` 自动透传） |
 | 热点缓存 + 防击穿 + 异步续期 | `cache.wrap(key, fn, { ttlMs, refreshThreshold })` 或 `table.getOrSet(key, fn, opts)` |
 | 异步任务 / 重试 / 死信 / 分布式定时 | `const q = db.queue("jobs")` + `db.worker(q, fn, { concurrency })` + `q.schedule(...)` |
@@ -61,7 +61,8 @@ const db2 = new KVDB({
   url: "postgresql://user:pass@localhost:5432/mydb",
   indexes: ["profile.age"],        // 仅普通 KV 表初始化 JSON 索引
   autoIndex: { threshold: 25 },    // 默认关闭
-  autoBatch: { maxBatchSize: 50, maxWaitMs: 20, coalesce: true, sqlAggregation: true },
+  // 默认已开启且 adaptive: true（空闲 ~0ms 微任务刷盘，高并发自动切回窗口折叠）；关键表可传 autoBatch: false
+  autoBatch: { maxBatchSize: 50, maxWaitMs: 20, coalesce: true, sqlAggregation: true, adaptive: true },
   ttlCleanupIntervalMs: 60_000,    // unref 定时器后台清理过期行
   pool: {},                        // 原生连接池透传（优先级高于 poolConfig）
 });
@@ -76,7 +77,7 @@ const health = await db.healthCheck(); // { ok, provider, latencyMs, error? } (�
 
 ## 4. Multi-Key 物理索引（最佳实践与零样板自动同步）
 
-> **推荐优先使用 `defineSchema()` + `db.schemaTable()`**：单一事实来源自动推导 TypeScript `Columns` 类型，避免手写泛型漂移。
+> **推荐优先使用 `defineSchema()` + `db.schemaTable()`**：单一事实来源自动推导 TypeScript `Keys` 类型（`InferSchemaKeys`），避免手写泛型漂移。
 
 ```ts
 import { KVDB, defineSchema } from "kvdb-sdk";
@@ -256,41 +257,48 @@ const stats = await queue.getStats(); // { waiting, active, delayed, completed, 
 await queue.retryFailed();
 await queue.clean({ olderThanMs: 86_400_000, states: ["completed", "failed"] });
 
-// 启动托管 Worker
-const worker = db.worker(queue, async (job) => {
-  return await processOrder(job.payload.orderId);
-}, { concurrency: 4, pollIntervalMs: 500, autoHeartbeat: true }).start();
+// 启动托管 Worker（processor 支持可选 AbortSignal；close 支持 shutdownTimeoutMs 默认 30s）
+const worker = db.worker(queue, async (job, signal) => {
+  return await processOrder(job.payload.orderId, signal);
+}, { concurrency: 4, pollIntervalMs: 500, autoHeartbeat: true, shutdownTimeoutMs: 30_000 }).start();
 
-// 分布式 Cron（5 段表达式）或固定间隔
-await queue.schedule("daily-sync", "0 0 * * *", { orderId: "sync" });
+// 分布式 Cron（默认 UTC 时区，支持任意 IANA 时区如 "Asia/Shanghai"）或固定间隔
+await queue.schedule("daily-sync", "0 0 * * *", { orderId: "sync" }, { timezone: "UTC" });
 await queue.unschedule("daily-sync");
 await worker.close();
 ```
 
 ### 6.4 锁 / 限流 / 幂等 / PubSub / Blob / Metrics / Keyv
 ```ts
-// 1. 分布式锁（LockHandle 支持 await using）
-await db.withLock("lock:ord:1", async (lock) => { /* ... */ }, { ttlMs: 10_000, waitTimeoutMs: 5_000 });
+// 1. 分布式锁（LockHandle 支持 await using、单调 fencingToken、租约丢失 signal 与 onLost）
+await db.withLock("lock:ord:1", async (lock) => {
+  if (lock.signal.aborted) return;
+  /* lock.fencingToken 可用于防脑裂写入 */
+}, { ttlMs: 10_000, waitTimeoutMs: 5_000 });
 
-// 2. 滑动窗口限流
-const limiter = db.rateLimiter({ windowMs: 60_000, limit: 100 });
-const r = await limiter.consume("ip:1.2.3.4", 1); // { allowed, remaining, resetMs, current, limit }
+// 2. 滑动窗口限流（prefix 隔离同表不同限流器；拒绝时 current 不含未消耗 tokens）
+const limiter = db.rateLimiter({ windowMs: 60_000, limit: 100, prefix: "api" });
+const r = await limiter.consume("ip:1.2.3.4", 1); // { allowed, remaining, resetMs, retryAfterMs, current, limit }
 
-// 3. 幂等守护
-await db.idempotent(`pay:${orderId}`, async () => charge(orderId), { ttlMs: 86_400_000 });
+// 3. 幂等守护（支持 fingerprint 防载荷串用；strictLease 默认 true，丢租约抛 KvdbIdempotencyError）
+await db.idempotent(`pay:${orderId}`, async () => charge(orderId), {
+  ttlMs: 86_400_000,
+  fingerprint: requestHash,
+});
 
-// 4. Pub/Sub & Watch（Subscription 支持 await using）
+// 4. Pub/Sub & Watch（Subscription 支持 await using；onError 可观测错误）
 await using sub = await users.watch("u1", (evt) => console.log(evt.type, evt.key, evt.value));
-const ps = db.pubsub();
+const ps = db.pubsub({ onError: (err, ctx) => console.error(ctx, err) });
 await using msgSub = await ps.subscribe("alerts", (payload) => console.log(payload));
 await ps.publish("alerts", { level: "warn" });
 
-// 5. 大对象分块（禁止与 softDelete: true 混用）
+// 5. 大对象分块（自动 SHA-256 校验；禁止与 softDelete: true 混用；定期回收孤立分块）
 await assets.putBlobStream("archive.bin", readableStream, { chunkSize: 256 * 1024 });
 for await (const chunk of assets.getBlobStream("archive.bin")) { /* O(1) RAM */ }
+await BlobStorage.gcOrphans(assets, { graceMs: 5 * 60_000 });
 
 // 6. 可观测性指标 & Keyv 适配
-const metrics = db.getMetrics();
+const metrics = db.getMetrics(); // 含 errors 计数
 const keyvAdapter = users.asKeyv();
 ```
 
@@ -299,12 +307,13 @@ const keyvAdapter = users.asKeyv();
 ## 7. 结构化错误处理 (`isKvdbError`)
 
 ```ts
-import { isKvdbError, KvdbNotFoundError, KvdbConflictError } from "kvdb-sdk";
+import { isKvdbError, isWriteContentionError, KvdbNotFoundError, KvdbConflictError } from "kvdb-sdk";
 
 try {
   await users.getOrThrow("missing");
 } catch (err) {
   if (isKvdbError(err, "NOT_FOUND")) { /* 精准判别 detailCode 或 code */ }
+  if (isWriteContentionError(err)) { /* 跨 5 驱动统一识别写竞争/死锁/重复键 */ }
   if (err instanceof KvdbConflictError) { /* insert 冲突 */ }
 }
 ```
@@ -314,15 +323,16 @@ try {
 
 ## 8. 高频踩坑清单（AI 生成代码前必查）
 
-1. **`table.set` 没有单对象重载**：写 `table.set(key, value, { keys })`，或用 `table.insert(value)`。
-2. **`updateRecord` 回调签名**：接收 `{ value, keys, expiresAt? } | undefined`，返回 `{ value?, keys?, ttlMs?, autoSyncKeys? }`（v1.0.0 已移除 `columns` 兼容别名）。
-3. **统一术语约定**：v1.0.0 全面统一使用 **`keys`**（`schema.keys`、`set(..., { keys })`、`record.keys`、`insert().keys`、`where: { keys: ..., value: ... }`、`KeyDefinition`、`validateMultiKeySchema`、`validateKeyValues`）。
-4. **`Queue` API 命名**：入队是 `push()` 不是 `add()`；载荷字段是 `job.payload` 不是 `job.data`；`priority` **越小越优先**。
-5. **`Cache.wrap` 第三参数**：必须是 `{ ttlMs, refreshThreshold? }` 对象；`MemoryStore` 只收 `{ max }`。
-6. **动态加非空列**：`addKey` 设 `nullable: false` 时必须带 `default`。
-7. **禁止在无索引 KV 表大范围 `find`**：高频查询请用 `defineSchema` + `schemaTable`（配合 `path` 自动同步），并用 `explain()` 确认是否命中物理列。
-8. **`autoBatch` 默认开启**：外部 SQL 直读前需 `await table.flush()`；停机务必 `await db.close()` 或用 `await using`。
-9. **`BlobStorage` 与 `softDelete: true` 互斥**：不要在同一张表混用。
+1. **`table.set` 没有单对象重载，且禁止传 `undefined`**：写 `table.set(key, value, { keys })`，或用 `table.insert(value)`；删除必须显式调用 `table.delete(key)`（`set(k, undefined)` 抛 `KvdbSerializationError`）。
+2. **`updateRecord` 回调签名**：接收 `{ value, keys, expiresAt? } | undefined`，返回 `{ value?, keys?, ttlMs?, autoSyncKeys? }`（已彻底移除 `columns`、`InferSchemaColumns`、`QueueColumns`）。
+3. **统一术语约定**：全仓统一使用 **`keys`**（`schema.keys`、`set(..., { keys })`、`record.keys`、`insert().keys`、`where: { keys: ..., value: ... }`、`InferSchemaKeys`、`QueueKeys`、`KeyDefinition`、`validateMultiKeySchema`、`validateKeyValues`）。
+4. **`Queue` & `Cron` 规则**：入队是 `push()` 不是 `add()`；载荷字段是 `job.payload` 不是 `job.data`；`priority` **越小越优先**；`Cron` **默认 `"UTC"` 时区**。
+5. **`Cache` 生命周期与参数**：谁创建谁关闭（外部传入的 `new Cache(...)` 不会被 `db.close()` / `dropTable()` 关闭）；`Cache.wrap` 第三参数必须是 `{ ttlMs, refreshThreshold? }` 对象；`MemoryStore` 只收 `{ max }`。
+6. **严格序列化**：禁止写入 `Set` / `Map` / `RegExp` / `Error` / `Uint8Array` 等非 JSON 内置对象（直接抛 `KvdbSerializationError`，不再静默存成 `{}`）；`SQL $eq` 不接受对象/数组；`$like` 最多 12 个通配段。
+7. **动态加非空列**：`addKey` 设 `nullable: false` 时必须带 `default`。
+8. **禁止在无索引 KV 表大范围 `find`**：高频查询请用 `defineSchema` + `schemaTable`（配合 `path` 自动同步），并用 `explain()` 确认是否命中物理列。
+9. **`autoBatch` 默认开启且 `adaptive: true`**：空闲单笔写微任务 ~0ms 刷盘，高并发自动切回 20ms / 50 条窗口折叠；关键表（订单/支付等）可按表传 `autoBatch: false` 直写落盘；外部 SQL 直读前需 `await table.flush()`；停机务必 `await db.close()` 或用 `await using`（`close()` 会抛出未成功的 flush 错误）。
+10. **`BlobStorage` 与 `softDelete: true` 互斥**：不要在同一张表混用。
 
 ---
 

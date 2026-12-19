@@ -14,6 +14,7 @@ export class MetricsCollector {
   private reads = 0;
   private writes = 0;
   private deletes = 0;
+  private errors = 0;
   private cacheHits = 0;
   private cacheMisses = 0;
   private locksAcquired = 0;
@@ -35,18 +36,21 @@ export class MetricsCollector {
 
   recordRead(durationMs: number, success = true, key?: string, namespace?: string, operation = "read"): void {
     this.reads++;
+    if (!success) this.errors++;
     this.addSample(durationMs);
     this.emit({ type: "read", durationMs, success, key, namespace, operation });
   }
 
   recordWrite(durationMs: number, success = true, key?: string, namespace?: string, operation = "write"): void {
     this.writes++;
+    if (!success) this.errors++;
     this.addSample(durationMs);
     this.emit({ type: "write", durationMs, success, key, namespace, operation });
   }
 
   recordDelete(durationMs: number, success = true, key?: string, namespace?: string, operation = "delete"): void {
     this.deletes++;
+    if (!success) this.errors++;
     this.addSample(durationMs);
     this.emit({ type: "delete", durationMs, success, key, namespace, operation });
   }
@@ -59,16 +63,23 @@ export class MetricsCollector {
     }
   }
 
-  recordLock(acquired: boolean, contended: boolean): void {
+  recordLock(acquired: boolean, contended: boolean, durationMs?: number): void {
     if (acquired) {
       this.locksAcquired++;
     }
     if (contended) {
       this.locksContended++;
     }
+    const recordedDuration =
+      durationMs !== undefined && Number.isFinite(durationMs) && durationMs >= 0
+        ? durationMs
+        : 0;
+    if (durationMs !== undefined) {
+      this.addSample(durationMs);
+    }
     this.emit({
       type: "lock",
-      durationMs: 0,
+      durationMs: recordedDuration,
       success: acquired,
     });
   }
@@ -89,6 +100,7 @@ export class MetricsCollector {
       reads: this.reads,
       writes: this.writes,
       deletes: this.deletes,
+      errors: this.errors,
       cacheHits: this.cacheHits,
       cacheMisses: this.cacheMisses,
       cacheHitRatio,
@@ -103,6 +115,7 @@ export class MetricsCollector {
     this.reads = 0;
     this.writes = 0;
     this.deletes = 0;
+    this.errors = 0;
     this.cacheHits = 0;
     this.cacheMisses = 0;
     this.locksAcquired = 0;

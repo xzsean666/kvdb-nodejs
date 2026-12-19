@@ -56,6 +56,26 @@ export interface TableDxHost<Value, Columns extends Record<string, unknown>> {
 }
 
 const UPDATE_WHERE_MISSING = Symbol("kvdb.table.updateWhereMissing");
+const DEFAULT_BATCH_MUTATION_CONCURRENCY = 32;
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results: R[] = new Array(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      results[idx] = await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 export async function runUpdateMany<Value, Columns extends Record<string, unknown>>(
   host: TableDxHost<Value, Columns>,
@@ -71,20 +91,10 @@ export async function runUpdateMany<Value, Columns extends Record<string, unknow
     options.concurrency !== undefined && Number.isFinite(options.concurrency)
       ? Math.floor(options.concurrency)
       : 8;
-  const concurrency = Math.max(1, Math.min(32, rawConc));
-  const results: Value[] = new Array(updates.length);
-  let nextIdx = 0;
-
-  const workers = Array.from({ length: Math.min(concurrency, updates.length) }, async () => {
-    while (true) {
-      const idx = nextIdx++;
-      if (idx >= updates.length) break;
-      const item = updates[idx]!;
-      results[idx] = await host.update(item.key, item.patch, item.options);
-    }
-  });
-  await Promise.all(workers);
-  return results;
+  const concurrency = Math.max(1, Math.min(DEFAULT_BATCH_MUTATION_CONCURRENCY, rawConc));
+  return runWithConcurrency(updates, concurrency, (item) =>
+    host.update(item.key, item.patch, item.options),
+  );
 }
 
 export async function runUpdateWhere<Value, Columns extends Record<string, unknown>>(
@@ -111,15 +121,22 @@ export async function runUpdateWhere<Value, Columns extends Record<string, unkno
     : undefined;
 
   const flushBatch = async (slice: string[]): Promise<number> => {
-    const outcomes = await Promise.all(
-      slice.map(async (k) => {
+    const updateOpts = options.includeDeleted ? { includeDeleted: true } : undefined;
+    const outcomes = await runWithConcurrency(
+      slice,
+      DEFAULT_BATCH_MUTATION_CONCURRENCY,
+      async (k) => {
         try {
-          await host.update(k, (curr) => {
-            if (curr === undefined) {
-              throw UPDATE_WHERE_MISSING;
-            }
-            return mutator(curr, k);
-          });
+          await host.update(
+            k,
+            (curr) => {
+              if (curr === undefined) {
+                throw UPDATE_WHERE_MISSING;
+              }
+              return mutator(curr, k);
+            },
+            updateOpts,
+          );
           return 1;
         } catch (err) {
           if (err === UPDATE_WHERE_MISSING || host.isMissingUpdateTarget(err)) {
@@ -127,7 +144,7 @@ export async function runUpdateWhere<Value, Columns extends Record<string, unkno
           }
           throw err;
         }
-      }),
+      },
     );
     let n = 0;
     for (const item of outcomes) n += item;
@@ -182,7 +199,11 @@ export async function runDeleteWhere<Value, Columns extends Record<string, unkno
 
   const flushBatch = async (batch: string[]): Promise<number> => {
     if (options.hard && host.softDeleteEnabled) {
-      const counts = await Promise.all(batch.map((k) => host.hardDelete(k)));
+      const counts = await runWithConcurrency(
+        batch,
+        DEFAULT_BATCH_MUTATION_CONCURRENCY,
+        (k) => host.hardDelete(k),
+      );
       let n = 0;
       for (const ok of counts) if (ok) n++;
       return n;

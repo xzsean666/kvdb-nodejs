@@ -69,12 +69,42 @@ function formatMethodName(name: string | symbol, isPrivate: boolean): string {
   return `sym:${formatSymbol(name)}`;
 }
 
+function assertMethodDecoratorContext(
+  context: unknown,
+): asserts context is ClassMethodDecoratorContext {
+  if (
+    typeof context !== "object" ||
+    context === null ||
+    (context as { kind?: unknown }).kind !== "method"
+  ) {
+    throw new KvdbConfigError(
+      "@Cacheable/@CacheClear require TC39 standard method decorators (TS 5.x default). Disable experimentalDecorators.",
+    );
+  }
+}
+
+function validateCacheKeyOption(
+  cacheKey: unknown,
+  required: boolean,
+): asserts cacheKey is string | CacheKeyBuilder | undefined {
+  if (!required && cacheKey === undefined) return;
+  if (typeof cacheKey !== "string" && typeof cacheKey !== "function") {
+    throw new KvdbConfigError(
+      required
+        ? "@CacheClear requires cacheKey to be a string or a function (args, thisArg) => string"
+        : "cacheKey option must be a string or a function (args, thisArg) => string",
+    );
+  }
+}
+
 /** Cache the result of an (async) method, keyed by class+method+arguments. */
 export function Cacheable(options: CacheableOptions = {}) {
+  validateCacheKeyOption(options.cacheKey, false);
   return function <This, Args extends unknown[], Return>(
     target: (this: This, ...args: Args) => Return,
     context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
   ): (this: This, ...args: Args) => Promise<Awaited<Return>> {
+    assertMethodDecoratorContext(context);
     const methodName = formatMethodName(context.name, Boolean(context.private));
     const isStatic = Boolean(context.static);
     return async function (this: This, ...args: Args): Promise<Awaited<Return>> {
@@ -101,16 +131,19 @@ export interface CacheClearOptions {
 
 /** Run the method, then evict a cache key. */
 export function CacheClear(options: CacheClearOptions) {
+  validateCacheKeyOption(options?.cacheKey, true);
   return function <This, Args extends unknown[], Return>(
     target: (this: This, ...args: Args) => Return,
     context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
   ): (this: This, ...args: Args) => Promise<Awaited<Return>> {
+    assertMethodDecoratorContext(context);
     const methodName = formatMethodName(context.name, Boolean(context.private));
     const isStatic = Boolean(context.static);
     return async function (this: This, ...args: Args): Promise<Awaited<Return>> {
       const cache = requireCache(options.cache);
+      const key = resolveKey(options.cacheKey, this, methodName, args, isStatic);
       const result = (await target.apply(this, args)) as Awaited<Return>;
-      await cache.delete(resolveKey(options.cacheKey, this, methodName, args, isStatic));
+      await cache.delete(key);
       return result;
     };
   };

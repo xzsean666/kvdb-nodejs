@@ -29,7 +29,10 @@ export class TableCacheCoordinator<Value> {
   private readonly queryCacheEpochKey: string;
   private readonly instanceQueryNonce = randomBytes(6).toString("hex");
   private localQueryEpoch = 0;
+  private lastQueryEpochValue: string | undefined;
   private queryCacheDirty = false;
+  private mutationSeq = 0;
+  private evictedWatermark = 0;
   private globalMutationVersion = 0;
   private readonly keyMutationVersions = new Map<string, number>();
 
@@ -49,24 +52,36 @@ export class TableCacheCoordinator<Value> {
     }
   }
 
+  private schemaCachePrefix(): string {
+    return `schema:${this.config.schemaName ?? `${this.config.scope.tablePrefix}${this.config.scope.namespace}`}:`;
+  }
+
   cacheKey(key: string, isSchema: boolean): string {
     return isSchema
-      ? `schema:${this.config.scope.tablePrefix}${this.config.schemaName ?? this.config.scope.namespace}:${key}`
+      ? `${this.schemaCachePrefix()}${key}`
       : toPhysicalKey(this.config.scope, key);
   }
 
   private nextQueryEpoch(): string {
     this.localQueryEpoch += 1;
-    return `${Date.now()}-${this.instanceQueryNonce}-${this.localQueryEpoch}`;
+    const epoch = `${Date.now()}-${this.instanceQueryNonce}-${this.localQueryEpoch}`;
+    this.lastQueryEpochValue = epoch;
+    return epoch;
   }
 
   private async getQueryCacheEpoch(): Promise<string> {
     if (!this.cache) return "0";
+    const startLocalEpoch = this.localQueryEpoch;
     const existing = await this.cache.get<string>(this.queryCacheEpochKey);
     if (existing) return existing;
+    if (this.localQueryEpoch !== startLocalEpoch && this.lastQueryEpochValue) {
+      return this.lastQueryEpochValue;
+    }
     const fresh = this.nextQueryEpoch();
-    await this.cache.set(this.queryCacheEpochKey, fresh, Infinity);
-    return fresh;
+    if (this.lastQueryEpochValue === fresh) {
+      await this.cache.set(this.queryCacheEpochKey, fresh, Infinity);
+    }
+    return this.lastQueryEpochValue ?? fresh;
   }
 
   async queryCacheKey(
@@ -148,30 +163,54 @@ export class TableCacheCoordinator<Value> {
     if (toDelete.length > 0) await this.cache.deleteMany(toDelete);
   }
 
+  async invalidateCachePrefix(prefix: string): Promise<void> {
+    if (!this.cache) return;
+    if (this.config.isInTransaction() && this.config.registerTxCacheInvalidation) {
+      this.config.registerTxCacheInvalidation(async () => {
+        this.bumpAllMutations();
+        await this.cache!.deleteByPrefix(prefix);
+      });
+      return;
+    }
+    await this.cache.deleteByPrefix(prefix);
+  }
+
   async invalidateAllTableCaches(isSchema: boolean): Promise<void> {
     if (!this.cache) return;
     await this.invalidateQueryCache();
     const pointPrefix = isSchema
-      ? `schema:${this.config.scope.tablePrefix}${this.config.schemaName ?? this.config.scope.namespace}:`
+      ? this.schemaCachePrefix()
       : namespacePrefix(this.config.scope);
-    await this.cache.deleteByPrefix(pointPrefix);
+    await this.invalidateCachePrefix(pointPrefix);
   }
 
   bumpKeyMutation(strKey: string): void {
-    const next = (this.keyMutationVersions.get(strKey) ?? 0) + 1;
-    if (this.keyMutationVersions.size > 10_000) {
-      this.keyMutationVersions.clear();
-      this.globalMutationVersion++;
+    const next = ++this.mutationSeq;
+    if (this.keyMutationVersions.size >= 10_000) {
+      // Evict oldest ~25% in insertion order; evictedWatermark prevents token reuse
+      // without invalidating unaffected hot keys.
+      const toEvict = Math.floor(this.keyMutationVersions.size / 4);
+      let removed = 0;
+      for (const [oldKey, oldSeq] of this.keyMutationVersions) {
+        this.keyMutationVersions.delete(oldKey);
+        if (oldSeq > this.evictedWatermark) this.evictedWatermark = oldSeq;
+        if (++removed >= toEvict) break;
+      }
     }
+    this.keyMutationVersions.delete(strKey);
     this.keyMutationVersions.set(strKey, next);
   }
 
   bumpAllMutations(): void {
     this.globalMutationVersion++;
     this.keyMutationVersions.clear();
+    this.evictedWatermark = 0;
   }
 
   mutationToken(strKey: string): string {
-    return `${this.globalMutationVersion}:${this.keyMutationVersions.get(strKey) ?? 0}`;
+    const ver = this.keyMutationVersions.get(strKey);
+    return ver !== undefined
+      ? `${this.globalMutationVersion}:${ver}`
+      : `${this.globalMutationVersion}:~${this.evictedWatermark}`;
   }
 }

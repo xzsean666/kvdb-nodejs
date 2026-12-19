@@ -508,7 +508,7 @@ describe("TASK-029: Auto Batch & Write Coalescing Engine", () => {
       });
 
       const table = hookedDb.table<string>("crypto_table", {
-        autoBatch: { maxBatchSize: 10, maxWaitMs: 500 },
+        autoBatch: { maxBatchSize: 10, maxWaitMs: 500, adaptive: false },
       });
 
       // Write into buffer (not flushed yet)

@@ -43,14 +43,6 @@ export function unwrapSoftDeleted<T>(value: unknown): T | undefined {
   if (obj[SOFT_DELETE_WRAPPER_KEY] === true) {
     return obj._value as T;
   }
-  // Backward compatibility with legacy { _value, _deletedAt } wrappers
-  if (
-    Object.hasOwn(obj, "_value") &&
-    Object.keys(obj).length === 2 &&
-    (obj._value === null || typeof obj._value !== "object" || Array.isArray(obj._value))
-  ) {
-    return obj._value as T;
-  }
   const copy: Record<string, unknown> = { ...obj };
   delete copy._deletedAt;
   return copy as T;

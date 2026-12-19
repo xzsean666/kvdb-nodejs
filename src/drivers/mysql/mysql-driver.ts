@@ -28,7 +28,7 @@ import {
   normalizeTableSchema,
   schemasEqual,
 } from "../../core/table-schema.js";
-import { expiresAtFromTtl } from "../../core/expiry.js";
+import { expiresAtFromTtl, isImmediateExpiryTtl } from "../../core/expiry.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
@@ -38,12 +38,17 @@ import {
   simpleHash,
 } from "../shared/schema-helpers.js";
 import { streamSqlCursor } from "../shared/sql-cursor.js";
-import { purgeRegisteredSqlTables, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
+import {
+  SavepointQueue,
+  purgeRegisteredSqlTables,
+  runWithAsyncSavepoint,
+} from "../shared/sql-driver-utils.js";
 import {
   MysqlSchemaTable,
   buildMysqlUpsertUpdate as buildUpsertUpdate,
   mysqlDefault,
   mysqlType,
+  type MysqlTxFrame,
 } from "./mysql-schema-table.js";
 
 export interface MysqlPoolOptions {
@@ -178,8 +183,7 @@ export class MysqlDriver implements Driver {
   readonly provider: ProviderName = "mysql";
   readonly capabilities: DriverCapabilities = MYSQL_CAPABILITIES;
   private readonly dialect = new MysqlDialect("value");
-  private readonly txContext = new AsyncLocalStorage<PoolConnection>();
-  private readonly nestedTxChains = new WeakMap<PoolConnection, Promise<void>>();
+  private readonly txContext = new AsyncLocalStorage<MysqlTxFrame>();
 
   constructor(
     private readonly pool: Pool,
@@ -193,7 +197,7 @@ export class MysqlDriver implements Driver {
   }
 
   private get queryable(): Pick<Pool, "query"> {
-    return this.txContext.getStore() ?? this.pool;
+    return this.txContext.getStore()?.conn ?? this.pool;
   }
 
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
@@ -202,30 +206,31 @@ export class MysqlDriver implements Driver {
 
   private async runWithTxConn<T>(
     fn: (conn: PoolConnection) => Promise<T>,
-    serializeNested = false,
+    bindContext = false,
   ): Promise<T> {
     const existing = this.txContext.getStore();
     if (existing) {
-      const runNested = () =>
-        runWithAsyncSavepoint((sql) => existing.query(sql), "kvdb_sp", () => fn(existing));
-      if (!serializeNested) {
-        return runNested();
-      }
-      const prevChain = this.nestedTxChains.get(existing) ?? Promise.resolve();
-      const nextChain = prevChain.then(runNested, runNested);
-      this.nestedTxChains.set(
-        existing,
-        nextChain.then(
-          () => undefined,
-          () => undefined,
+      return existing.savepointQueue.run(() =>
+        runWithAsyncSavepoint(
+          (sql) => existing.conn.query(sql),
+          "kvdb_sp",
+          () =>
+            bindContext
+              ? this.txContext.run(
+                  { conn: existing.conn, savepointQueue: new SavepointQueue() },
+                  () => fn(existing.conn),
+                )
+              : fn(existing.conn),
         ),
       );
-      return nextChain;
     }
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
-      const res = await this.txContext.run(conn, () => fn(conn));
+      const res = await this.txContext.run(
+        { conn, savepointQueue: new SavepointQueue() },
+        () => fn(conn),
+      );
       await conn.commit();
       return res;
     } catch (err) {
@@ -551,6 +556,12 @@ export class MysqlDriver implements Driver {
           }
 
           const next = mutate(current);
+          if (isImmediateExpiryTtl(next.ttlMs)) {
+            if (current !== undefined) {
+              await conn.query(`DELETE FROM \`${this.table}\` WHERE \`key\` = ?`, [key]);
+            }
+            return;
+          }
           const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now) ?? null;
 
           if (current !== undefined) {
@@ -575,9 +586,15 @@ export class MysqlDriver implements Driver {
           mysqlErr?.errno === 1213 ||
           mysqlErr?.code === "ER_DUP_ENTRY" ||
           mysqlErr?.code === "ER_LOCK_DEADLOCK";
-        if (isRetryableConflict && !this.txContext.getStore() && attempt + 1 < MAX_INSERT_RACE_ATTEMPTS) {
-          await new Promise((resolve) => setTimeout(resolve, 1 + Math.floor(Math.random() * 5)));
-          continue;
+        if (isRetryableConflict && !this.txContext.getStore()) {
+          if (attempt + 1 < MAX_INSERT_RACE_ATTEMPTS) {
+            await new Promise((resolve) => setTimeout(resolve, 1 + Math.floor(Math.random() * 5)));
+            continue;
+          }
+          throw new KvdbConnectionError(
+            `update("${key}") exceeded ${MAX_INSERT_RACE_ATTEMPTS} attempts under write contention`,
+            { cause: err, detailCode: "WRITE_CONTENTION" },
+          );
         }
         throw err;
       }

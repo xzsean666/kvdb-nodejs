@@ -45,8 +45,9 @@ const plan = await users.explain({ where: { "profile.age": { $gt: 18 } } });
 ```
 
 > **Defaults & Gotchas at a Glance**
-> - **Recommended path**: `KVDB.open(...)` → `defineSchema(...)` + `db.schemaTable(...)` → `insert()` / `getBy()` / `find()`. In **v1.0.0**, **`keys`** is the single canonical term everywhere (`schema.keys`, `set(k, v, { keys })`, `record.keys`, `where: { keys: ..., value: ... }`, `insert().keys`, `updateRecord()`). The legacy `columns` alias has been removed.
-> - **`autoBatch` is ON by default** (20ms / 50 writes). Reads through the SDK see pending writes immediately; call `await table.flush()` before reading from an external SQL client.
+> - **Recommended path (v2.0.0 — zero historical baggage)**: `KVDB.open(...)` → `defineSchema(...)` + `db.schemaTable(...)` → `insert()` / `getBy()` / `find()`. **`keys`** is the single canonical term everywhere (legacy `columns` aliases and `InferSchemaColumns`/`QueueColumns` have been removed).
+> - **`autoBatch` is ON by default with `adaptive: true`**: idle/single writes flush on the next microtask (~0ms latency, minimizing exposure window), while concurrent bursts automatically coalesce into the 20ms / 50-write batch window. `KVDB.close()` surfaces any flush failure instead of swallowing it. For strict immediate per-write durability on critical tables (e.g. orders/payments), pass `autoBatch: false`; call `await table.flush()` before reading from an external SQL client.
+> - **Explicit deletes & strict defaults**: `table.set(k, undefined)` throws `KvdbSerializationError` (use `table.delete(k)`); caller-passed `Cache` instances are owned and closed by the caller; `idempotent()` defaults to `strictLease: true`; `RateLimiter` reports pre-rejection `current` + `retryAfterMs`; `Cron` defaults to `"UTC"`.
 > - **Queue `priority`**: lower number = higher priority (`-10` runs before `0` and `10`).
 > - **Strict URL schemes**: `KVDB.open()` throws `KvdbConfigError` on unrecognized `scheme://` URLs (e.g. `postgre://...`) instead of silently creating a local SQLite file.
 
@@ -140,7 +141,7 @@ const order = await db.idempotent("payment:tx_987654", async () => {
 ```
 
 ### 5. Distributed Cron Scheduler
-Standard 5-segment Cron scheduling with Exactly-Once guarantees across clusters:
+Standard 5-segment Cron scheduling built on `Queue` (at-least-once delivery with best-effort `jobId` deduplication; keep nodes in UTC with NTP sync):
 
 ```ts
 await emailQueue.schedule("weekly-report", "0 9 * * 1", { type: "weekly" });

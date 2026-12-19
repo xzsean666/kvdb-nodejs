@@ -37,6 +37,9 @@ export class MysqlDialect implements SqlDialect {
     if (typeof valueHint === "boolean") {
       return `(CASE WHEN JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) = 'BOOLEAN' THEN (JSON_EXTRACT(${sourceCol}, '${jPath}') = true) ELSE NULL END)`;
     }
+    if (typeof valueHint === "string") {
+      return `(CASE WHEN JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(${sourceCol}, '${jPath}')) ELSE NULL END)`;
+    }
     return `(CASE WHEN JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) = 'NULL' THEN NULL ELSE JSON_UNQUOTE(JSON_EXTRACT(${sourceCol}, '${jPath}')) END)`;
   }
 

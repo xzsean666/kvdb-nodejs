@@ -15,6 +15,12 @@ export interface RateLimiterOptions {
    * Internal table name used to store rate limit counters. Default: "_kvdb_rate_limits".
    */
   tableName?: string;
+
+  /**
+   * Optional namespace prefix prepended to user keys so multiple limiters sharing
+   * the same table and `windowMs` do not collide. Default: "".
+   */
+  prefix?: string;
 }
 
 export interface RateLimitResult {
@@ -37,6 +43,12 @@ export interface RateLimitResult {
    * Milliseconds until the current sliding window completely rolls over.
    */
   readonly resetMs: number;
+
+  /**
+   * Recommended milliseconds to wait before retrying (`0` when allowed, positive when denied).
+   * Useful for constructing standard HTTP `Retry-After` headers.
+   */
+  readonly retryAfterMs: number;
 
   /**
    * Estimated current total consumption across the sliding window.

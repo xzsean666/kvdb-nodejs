@@ -111,6 +111,7 @@ export {
   KvdbConflictError,
   KvdbTimeoutError,
   isKvdbError,
+  isWriteContentionError,
 } from "./core/errors.js";
 export type { KvdbErrorCode, KvdbDetailCode } from "./core/errors.js";
 
@@ -130,7 +131,7 @@ export type {
   InferKeyType,
   InferPrimaryKeyType,
   InferKeysRecord,
-  InferSchemaColumns,
+  InferSchemaKeys,
   NormalizedSchema,
 } from "./core/table-schema.js";
 export {
@@ -163,7 +164,7 @@ export type {
 
 // Reliable Queue Subsystem (TASK-028-QUEUE).
 export { Queue, QUEUE_TABLE_SCHEMA } from "./queue/queue.js";
-export type { QueueColumns } from "./queue/queue.js";
+export type { QueueKeys } from "./queue/queue.js";
 export { Worker } from "./queue/worker.js";
 export type { WorkerEvents } from "./queue/worker.js";
 export type {

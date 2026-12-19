@@ -11,6 +11,7 @@ export interface DatabaseMetrics {
   readonly reads: number;
   readonly writes: number;
   readonly deletes: number;
+  readonly errors: number;
   readonly cacheHits: number;
   readonly cacheMisses: number;
   readonly cacheHitRatio: number;

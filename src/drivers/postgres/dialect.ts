@@ -39,6 +39,8 @@ export class PostgresDialect implements SqlDialect {
         return this.typedCast(sourceCol, json, text, "number", "numeric");
       case "boolean":
         return this.typedCast(sourceCol, json, text, "boolean", "boolean");
+      case "string":
+        return `(CASE WHEN jsonb_typeof((${sourceCol})::jsonb #> ${json}) = 'string' THEN ${text} END)`;
       default:
         return text;
     }

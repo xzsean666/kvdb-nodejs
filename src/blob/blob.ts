@@ -1,13 +1,31 @@
 // Chunked Blob Storage implementation (docs/SPEC.md §26)
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Table } from "../core/table.js";
 import type { BlobMeta, BlobOptions } from "./types.js";
-import { KvdbError } from "../core/errors.js";
+import { KvdbError, KvdbSerializationError } from "../core/errors.js";
 
-const DEFAULT_CHUNK_SIZE = 256 * 1024; // 256 KB
+const DEFAULT_CHUNK_SIZE = 262_144; // 256 KB
 const DEFAULT_MAX_BLOB_SIZE = 100 * 1024 * 1024; // 100 MB
+const DEFAULT_GC_GRACE_MS = 5 * 60_000; // 5 minutes
+const GC_BATCH_SIZE = 200;
 const MAX_UPLOAD_CONCURRENCY = 4;
 const MAX_CHUNKS_SAFETY_CAP = 100_000;
+const VERSIONED_CHUNK_RE = /^_blob:(.+):v:([^:]+):chunk:\d+$/;
+const LEGACY_CHUNK_RE = /^_blob:(.+):chunk:\d+$/;
+const TIMESTAMPED_VERSION_RE =
+  /^(\d{10,16})-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function makeBlobVersion(now: number): string {
+  return `${now}-${randomUUID()}`;
+}
+
+function parseVersionTimestamp(version: string | undefined): number | undefined {
+  if (!version) return undefined;
+  const match = TIMESTAMPED_VERSION_RE.exec(version);
+  if (!match) return undefined;
+  const ts = Number(match[1]);
+  return Number.isSafeInteger(ts) && ts > 0 ? ts : undefined;
+}
 
 function chunkKey(key: string, index: number, version?: string): string {
   return version ? `_blob:${key}:v:${version}:chunk:${index}` : `_blob:${key}:chunk:${index}`;
@@ -48,9 +66,9 @@ function validateBlobOptions(options: BlobOptions): {
   }
   if (
     options.ttlMs !== undefined &&
-    (typeof options.ttlMs !== "number" || Number.isNaN(options.ttlMs) || options.ttlMs <= 0)
+    (typeof options.ttlMs !== "number" || !Number.isFinite(options.ttlMs) || options.ttlMs <= 0)
   ) {
-    throw new KvdbError("CONFIG", `ttlMs must be a positive number, got ${options.ttlMs}`);
+    throw new KvdbError("CONFIG", `ttlMs must be a positive finite number, got ${options.ttlMs}`);
   }
   return {
     chunkSize,
@@ -109,8 +127,9 @@ export class BlobStorage {
     }
 
     const previousMeta = await this.getBlobMeta(table, key);
-    const version = randomUUID();
     const now = Date.now();
+    const version = makeBlobVersion(now);
+    const checksum = createHash("sha256").update(buffer).digest("hex");
     const expiresAt =
       options.ttlMs !== undefined && Number.isFinite(options.ttlMs)
         ? now + options.ttlMs
@@ -124,6 +143,7 @@ export class BlobStorage {
       contentType: options.contentType,
       createdAt: now,
       version,
+      checksum,
     };
 
     const writtenChunkKeys: string[] = [];
@@ -162,8 +182,13 @@ export class BlobStorage {
       if (writtenChunkKeys.length > 0) {
         let safeToCleanup = !metaWriteAttempted;
         if (metaWriteAttempted) {
-          const currentMeta = await this.getBlobMeta(table, key).catch(() => undefined);
-          safeToCleanup = currentMeta?.version !== version;
+          try {
+            const currentMeta = await this.getBlobMeta(table, key);
+            safeToCleanup = currentMeta?.version !== version;
+          } catch {
+            // Read failed: leave chunks intact to avoid corrupting a possibly committed blob
+            safeToCleanup = false;
+          }
         }
         if (safeToCleanup) {
           await table.deleteMany(writtenChunkKeys).catch(() => {});
@@ -189,8 +214,9 @@ export class BlobStorage {
     validateBlobKey(key);
     const { chunkSize, maxBlobSize, skipCache } = validateBlobOptions(options);
     const previousMeta = await this.getBlobMeta(table, key);
-    const version = randomUUID();
     const now = Date.now();
+    const version = makeBlobVersion(now);
+    const hasher = createHash("sha256");
     const expiresAt =
       options.ttlMs !== undefined && Number.isFinite(options.ttlMs)
         ? now + options.ttlMs
@@ -198,7 +224,6 @@ export class BlobStorage {
 
     const writtenChunkKeys: string[] = [];
     const inFlight = new Set<Promise<void>>();
-    const allTasks: Promise<void>[] = [];
     let firstError: unknown;
     let pendingBuffers: Buffer[] = [];
     let pendingLen = 0;
@@ -230,7 +255,6 @@ export class BlobStorage {
         .finally(() => {
           inFlight.delete(task);
         });
-      allTasks.push(task);
       inFlight.add(task);
       if (inFlight.size >= MAX_UPLOAD_CONCURRENCY) {
         await Promise.race(inFlight);
@@ -259,6 +283,7 @@ export class BlobStorage {
             `Blob stream size ${totalBytes} bytes exceeds maximum allowed limit of ${maxBlobSize} bytes`,
           );
         }
+        hasher.update(piece);
 
         pendingBuffers.push(piece);
         pendingLen += piece.length;
@@ -280,7 +305,9 @@ export class BlobStorage {
         await scheduleSliceUpload(Buffer.alloc(0));
       }
 
-      await Promise.allSettled(allTasks);
+      if (inFlight.size > 0) {
+        await Promise.allSettled(Array.from(inFlight));
+      }
       if (firstError !== undefined) {
         throw firstError;
       }
@@ -293,6 +320,7 @@ export class BlobStorage {
         contentType: options.contentType,
         createdAt: now,
         version,
+        checksum: hasher.digest("hex"),
       };
       metaWriteAttempted = true;
       await table.set(`_blob:${key}:meta`, meta as unknown as V, {
@@ -301,12 +329,19 @@ export class BlobStorage {
       await this.cleanupReplacedVersion(table, key, previousMeta, version);
       return meta;
     } catch (err) {
-      await Promise.allSettled(allTasks);
+      if (inFlight.size > 0) {
+        await Promise.allSettled(Array.from(inFlight));
+      }
       if (writtenChunkKeys.length > 0) {
         let safeToCleanup = !metaWriteAttempted;
         if (metaWriteAttempted) {
-          const currentMeta = await this.getBlobMeta(table, key).catch(() => undefined);
-          safeToCleanup = currentMeta?.version !== version;
+          try {
+            const currentMeta = await this.getBlobMeta(table, key);
+            safeToCleanup = currentMeta?.version !== version;
+          } catch {
+            // Read failed: leave chunks intact to avoid corrupting a possibly committed blob
+            safeToCleanup = false;
+          }
         }
         if (safeToCleanup) {
           await table.deleteMany(writtenChunkKeys).catch(() => {});
@@ -344,13 +379,24 @@ export class BlobStorage {
     }
 
     if (meta.size === 0) {
-      return meta.totalChunks <= 1 ? Buffer.alloc(0) : undefined;
+      if (meta.totalChunks > 1) return undefined;
+      const empty = Buffer.alloc(0);
+      if (meta.checksum !== undefined) {
+        const actual = createHash("sha256").update(empty).digest("hex");
+        if (actual !== meta.checksum) {
+          throw new KvdbSerializationError(
+            `Blob "${key}" checksum mismatch: expected ${meta.checksum}, got ${actual}`,
+          );
+        }
+      }
+      return empty;
     }
 
     const chunkKeys = buildChunkKeys(key, meta.totalChunks, meta.version);
     const chunks = await table.getMany(chunkKeys, { skipCache: true });
 
     const output = Buffer.allocUnsafe(meta.size);
+    const hasher = meta.checksum !== undefined ? createHash("sha256") : undefined;
     let offset = 0;
 
     for (let i = 0; i < chunks.length; i++) {
@@ -372,6 +418,7 @@ export class BlobStorage {
           `Corrupted blob "${key}": base64 decode mismatch at chunk ${i} (expected ${chunkLen} bytes, wrote ${written})`,
         );
       }
+      hasher?.update(output.subarray(offset, offset + written));
       offset += written;
       chunks[i] = undefined;
     }
@@ -381,6 +428,15 @@ export class BlobStorage {
         "QUERY",
         `Corrupted blob "${key}": expected ${meta.size} bytes, got ${offset}`,
       );
+    }
+
+    if (hasher) {
+      const actual = hasher.digest("hex");
+      if (actual !== meta.checksum) {
+        throw new KvdbSerializationError(
+          `Blob "${key}" checksum mismatch: expected ${meta.checksum}, got ${actual}`,
+        );
+      }
     }
 
     return output;
@@ -413,6 +469,14 @@ export class BlobStorage {
           `Corrupted blob "${key}": expected 0 bytes with ${meta.totalChunks} chunks`,
         );
       }
+      if (meta.checksum !== undefined) {
+        const actual = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
+        if (actual !== meta.checksum) {
+          throw new KvdbSerializationError(
+            `Blob "${key}" checksum mismatch: expected ${meta.checksum}, got ${actual}`,
+          );
+        }
+      }
       return;
     }
 
@@ -425,6 +489,7 @@ export class BlobStorage {
       return table.getMany(keys, { skipCache: true });
     };
 
+    const hasher = meta.checksum !== undefined ? createHash("sha256") : undefined;
     let totalRead = 0;
     let currentPromise: Promise<unknown[]> | undefined = fetchBatch(0);
     let nextPromise: Promise<unknown[]> | undefined;
@@ -442,6 +507,7 @@ export class BlobStorage {
             throw new KvdbError("QUERY", `Missing or expired blob chunk for key "${key}"`);
           }
           const buf = Buffer.from(raw, "base64");
+          hasher?.update(buf);
           totalRead += buf.length;
           yield buf;
         }
@@ -458,6 +524,15 @@ export class BlobStorage {
         "QUERY",
         `Corrupted blob "${key}": expected ${meta.size} bytes, got ${totalRead}`,
       );
+    }
+
+    if (hasher) {
+      const actual = hasher.digest("hex");
+      if (actual !== meta.checksum) {
+        throw new KvdbSerializationError(
+          `Blob "${key}" checksum mismatch: expected ${meta.checksum}, got ${actual}`,
+        );
+      }
     }
   }
 
@@ -500,9 +575,105 @@ export class BlobStorage {
       (meta.version !== undefined || latestMeta.createdAt === meta.createdAt)
     ) {
       await table.delete(metaKey);
+      return true;
     }
 
-    return true;
+    return false;
+  }
+
+  /**
+   * Safely remove orphaned `_blob:*:chunk:*` records whose parent `_blob:*:meta`
+   * no longer exists or references a different `version`.
+   *
+   * Chunks whose version timestamp is newer than `graceMs` (default 5 minutes)
+   * are always skipped so in-flight uploads are never touched. Legacy chunks
+   * without an embedded timestamp are only removed when `graceMs === 0` or when
+   * a newer parent metadata record has existed for at least `graceMs`.
+   */
+  static async gcOrphans<V, C extends Record<string, unknown>>(
+    table: Table<V, C>,
+    options: { graceMs?: number } = {},
+  ): Promise<number> {
+    assertBlobSupported(table);
+    const graceMs = options.graceMs !== undefined ? options.graceMs : DEFAULT_GC_GRACE_MS;
+    if (typeof graceMs !== "number" || !Number.isFinite(graceMs) || graceMs < 0) {
+      throw new KvdbError("CONFIG", `graceMs must be a non-negative finite number, got ${graceMs}`);
+    }
+
+    const now = Date.now();
+    const candidatesByBlob = new Map<string, Array<{ fullKey: string; version?: string; hasTimestamp: boolean }>>();
+
+    for await (const fullKey of table.keys("_blob:")) {
+      let blobKey: string | undefined;
+      let version: string | undefined;
+      const versionedMatch = VERSIONED_CHUNK_RE.exec(fullKey);
+      if (versionedMatch) {
+        blobKey = versionedMatch[1];
+        version = versionedMatch[2];
+      } else {
+        const legacyMatch = LEGACY_CHUNK_RE.exec(fullKey);
+        if (legacyMatch) {
+          blobKey = legacyMatch[1];
+          version = undefined;
+        }
+      }
+      if (!blobKey) continue;
+
+      const chunkTs = parseVersionTimestamp(version);
+      if (chunkTs !== undefined && now - chunkTs < graceMs) {
+        // Recent upload — skip immediately so in-flight uploads are never touched.
+        continue;
+      }
+
+      let list = candidatesByBlob.get(blobKey);
+      if (!list) {
+        list = [];
+        candidatesByBlob.set(blobKey, list);
+      }
+      list.push({ fullKey, version, hasTimestamp: chunkTs !== undefined });
+    }
+
+    if (candidatesByBlob.size === 0) return 0;
+
+    const blobKeys = Array.from(candidatesByBlob.keys());
+    const orphanKeys: string[] = [];
+
+    for (let i = 0; i < blobKeys.length; i += GC_BATCH_SIZE) {
+      const batchBlobKeys = blobKeys.slice(i, i + GC_BATCH_SIZE);
+      const metaKeys = batchBlobKeys.map((k) => `_blob:${k}:meta`);
+      const metas = (await table.getMany(metaKeys, { skipCache: true })) as unknown as Array<
+        BlobMeta | undefined
+      >;
+
+      for (let j = 0; j < batchBlobKeys.length; j++) {
+        const blobKey = batchBlobKeys[j]!;
+        const meta = metas[j];
+        const chunks = candidatesByBlob.get(blobKey);
+        if (!chunks) continue;
+
+        for (const chunk of chunks) {
+          if (meta && meta.version === chunk.version) {
+            continue;
+          }
+          if (!chunk.hasTimestamp && graceMs > 0) {
+            // Without an embedded chunk timestamp, only reclaim once a replacing meta
+            // has been committed for at least graceMs to protect legacy in-flight uploads.
+            if (!meta || now - meta.createdAt < graceMs) {
+              continue;
+            }
+          }
+          orphanKeys.push(chunk.fullKey);
+        }
+      }
+    }
+
+    let deleted = 0;
+    for (let i = 0; i < orphanKeys.length; i += GC_BATCH_SIZE) {
+      const batch = orphanKeys.slice(i, i + GC_BATCH_SIZE);
+      deleted += await table.deleteMany(batch);
+    }
+
+    return deleted;
   }
 
   private static async cleanupReplacedVersion<V, C extends Record<string, unknown>>(

@@ -162,11 +162,11 @@ describe("TASK-044: Core Semantics, Lifecycle & Query Consistency", () => {
     expect(() => getNextCronTime("0abc 0 * * *", Date.UTC(2026, 0, 1))).toThrow();
     expect(() => getNextCronTime("0 0 * * *", Number.NaN)).toThrow();
 
-    // Both DOM=15 and DOW=1 (Monday): matches either the 15th or any Monday (Vixie OR)
-    const from = new Date(2026, 5, 1, 0, 0, 0, 0).getTime(); // June 1, 2026 is Monday
+    // Both DOM=15 and DOW=1 (Monday): matches either the 15th or any Monday (Vixie OR, UTC default)
+    const from = Date.UTC(2026, 5, 1, 0, 0, 0, 0); // June 1, 2026 is Monday
     const next = new Date(getNextCronTime("0 12 15 * 1", from));
-    expect(next.getDate()).toBe(1);
-    expect(next.getHours()).toBe(12);
+    expect(next.getUTCDate()).toBe(1);
+    expect(next.getUTCHours()).toBe(12);
   });
 
   it("Query evaluator & SQLite compiler align on $ne: null and string lexicographic comparison", async () => {

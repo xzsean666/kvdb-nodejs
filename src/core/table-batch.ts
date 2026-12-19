@@ -10,6 +10,7 @@ import { serializeFast } from "./serializer.js";
 import { resolveSchemaKeysForSet, validateKeyValues } from "./table-schema.js";
 import type { BatchFlushPayload, BatchFlushResult, BatchSetItem, WriteBatcher } from "./batcher.js";
 import type { AutoBatchOptions } from "./batcher.js";
+import { isImmediateExpiryTtl } from "./expiry.js";
 import { safeClone } from "./table-mutations.js";
 
 export interface BatchContext<Value> {
@@ -36,7 +37,8 @@ export function readBatchOverlay<Value>(
   if (entry.type === "set" && entry.item) {
     const isExpired =
       entry.item.ttlMs !== undefined &&
-      Date.now() - (entry.item.enqueuedAt ?? 0) >= entry.item.ttlMs;
+      (isImmediateExpiryTtl(entry.item.ttlMs) ||
+        Date.now() - (entry.item.enqueuedAt ?? 0) >= entry.item.ttlMs);
     if (!isExpired) {
       return { handled: true, value: safeClone(entry.item.value as Value) };
     }
@@ -75,7 +77,7 @@ async function syncBatchCacheSets<Value>(
   for (const item of sets) {
     if (ctx.writeBatcher?.hasPending(item.key)) continue;
     const ttlMs = remainingBatchTtl(item);
-    if (ttlMs !== undefined && ttlMs <= 0) {
+    if (isImmediateExpiryTtl(ttlMs)) {
       expiredKeys.push(ctx.cacheKey(String(item.key), isSchema));
       continue;
     }
@@ -96,7 +98,11 @@ async function syncBatchCacheDeletes<Value>(
   isSchema: boolean,
 ): Promise<void> {
   if (!ctx.cache || keys.length === 0) return;
-  await ctx.cache.deleteMany(keys.map((key) => ctx.cacheKey(String(key), isSchema)));
+  const keysToDelete = ctx.writeBatcher
+    ? keys.filter((key) => !ctx.writeBatcher!.hasPending(key))
+    : keys;
+  if (keysToDelete.length === 0) return;
+  await ctx.cache.deleteMany(keysToDelete.map((key) => ctx.cacheKey(String(key), isSchema)));
 }
 
 export async function flushTableBatch<Value>(
@@ -134,7 +140,7 @@ export async function flushTableBatch<Value>(
           await driver!.set(cKey, raw, ttlMs);
         }
         if (ctx.cache && !ctx.writeBatcher?.hasPending(op.key)) {
-          if (ttlMs !== undefined && ttlMs <= 0) {
+          if (isImmediateExpiryTtl(ttlMs)) {
             await ctx.cache.delete(cKey);
           } else if (!op.item.skipCache) {
             await ctx.cache.set(cKey, op.item.value, ttlMs);

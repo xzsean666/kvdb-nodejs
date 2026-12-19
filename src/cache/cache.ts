@@ -128,11 +128,19 @@ export class Cache {
     this.bumpKeyVersion(key);
   }
 
-  private beginGlobalOp(): void {
+  private beginGlobalOp(inFlightPrefix?: string): void {
     this.activeGlobalOps++;
     this.globalVersion++;
     this.keyVersions.clear();
-    this.inFlightMisses.clear();
+    if (inFlightPrefix === undefined) {
+      this.inFlightMisses.clear();
+    } else {
+      for (const k of this.inFlightMisses.keys()) {
+        if (k.startsWith(inFlightPrefix)) {
+          this.inFlightMisses.delete(k);
+        }
+      }
+    }
   }
 
   private endGlobalOp(): void {
@@ -181,7 +189,7 @@ export class Cache {
         : await Promise.all(tierKeys.map((k) => store.get(k)));
 
       const nextPending: number[] = [];
-      const toBackfill: { key: string; entry: RawEntry; startVersion: string }[] = [];
+      const toBackfill = new Map<string, { key: string; entry: RawEntry; startVersion: string }>();
       for (let i = 0; i < entries.length; i++) {
         const idx = pendingIndices[i]!;
         const entry = entries[i];
@@ -204,12 +212,14 @@ export class Cache {
           }
         } else {
           rawHits[idx] = entry;
-          if (tier > 0) toBackfill.push({ key, entry, startVersion: startVersions![i]! });
+          if (tier > 0 && !toBackfill.has(key)) {
+            toBackfill.set(key, { key, entry, startVersion: startVersions![i]! });
+          }
         }
       }
-      if (toBackfill.length > 0) {
+      if (toBackfill.size > 0) {
         await Promise.all(
-          toBackfill.map(({ key, entry, startVersion }) =>
+          Array.from(toBackfill.values(), ({ key, entry, startVersion }) =>
             this.backfill(key, entry, tier, startVersion),
           ),
         );
@@ -218,6 +228,21 @@ export class Cache {
     }
 
     return rawHits.map((hit) => (hit === undefined ? undefined : deserialize<V>(hit.value)));
+  }
+
+  private async bestEffortInvalidate(stores: readonly KVStore[], keys: readonly string[]): Promise<void> {
+    if (stores.length === 0 || keys.length === 0) return;
+    await Promise.allSettled(
+      stores.map(async (store) => {
+        if (keys.length > 1 && store.deleteMany) {
+          await store.deleteMany([...keys]);
+          return;
+        }
+        for (const k of keys) {
+          await store.delete(k);
+        }
+      }),
+    );
   }
 
   async set<V>(key: string, value: V, ttlOrOpts?: number | { ttlMs?: number }): Promise<void> {
@@ -232,7 +257,19 @@ export class Cache {
     this.beginWrite(key);
     this.inFlightMisses.delete(key);
     try {
-      await Promise.all(this.stores.map((store) => store.set(key, text, effectiveTtl)));
+      const results = await Promise.allSettled(
+        this.stores.map(async (store) => store.set(key, text, effectiveTtl)),
+      );
+      const firstRejected = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (firstRejected) {
+        await this.bestEffortInvalidate(
+          this.stores.filter((_, i) => results[i]!.status === "fulfilled"),
+          [key],
+        );
+        throw firstRejected.reason;
+      }
     } finally {
       this.endWrite(key);
     }
@@ -271,22 +308,38 @@ export class Cache {
     }
     try {
       if (toDelete.length > 0) {
-        await Promise.all(
+        const delResults = await Promise.allSettled(
           this.stores.map(async (store) => {
             if (store.deleteMany) return store.deleteMany(toDelete);
             for (const k of toDelete) await store.delete(k);
             return 0;
           }),
         );
+        const firstDelRejected = delResults.find(
+          (result): result is PromiseRejectedResult => result.status === "rejected",
+        );
+        if (firstDelRejected) {
+          throw firstDelRejected.reason;
+        }
       }
       if (toWrite.length > 0) {
-        await Promise.all(
-          this.stores.map((store) =>
+        const writeResults = await Promise.allSettled(
+          this.stores.map(async (store) =>
             store.setMany
               ? store.setMany(toWrite)
               : Promise.all(toWrite.map((e) => store.set(e.key, e.value, e.ttlMs))),
           ),
         );
+        const firstWriteRejected = writeResults.find(
+          (result): result is PromiseRejectedResult => result.status === "rejected",
+        );
+        if (firstWriteRejected) {
+          await this.bestEffortInvalidate(
+            this.stores.filter((_, i) => writeResults[i]!.status === "fulfilled"),
+            toWrite.map((e) => e.key),
+          );
+          throw firstWriteRejected.reason;
+        }
       }
     } finally {
       for (const k of trackedKeys) this.endWrite(k);
@@ -298,8 +351,20 @@ export class Cache {
     this.beginWrite(key);
     this.inFlightMisses.delete(key);
     try {
-      const results = await Promise.all(this.stores.map((store) => store.delete(key)));
-      return results.some(Boolean);
+      const results = await Promise.allSettled(
+        this.stores.map(async (store) => store.delete(key)),
+      );
+      const firstRejected = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (firstRejected) {
+        await this.bestEffortInvalidate(
+          this.stores.filter((_, i) => results[i]!.status === "fulfilled"),
+          [key],
+        );
+        throw firstRejected.reason;
+      }
+      return results.some((r) => r.status === "fulfilled" && r.value);
     } finally {
       this.endWrite(key);
     }
@@ -332,7 +397,7 @@ export class Cache {
 
   async deleteByPrefix(prefix: string): Promise<number> {
     this.assertOpen();
-    this.beginGlobalOp();
+    this.beginGlobalOp(prefix);
     try {
       const results = await Promise.all(
         this.stores.map(async (store) => {
@@ -473,7 +538,11 @@ export class Cache {
       ) {
         return;
       }
-      await this.stores[tier]!.set(key, entry.value, ttlMs);
+      try {
+        await this.stores[tier]!.set(key, entry.value, ttlMs);
+      } catch {
+        // Best-effort backfill: a transient higher-tier failure must not fail a valid hit.
+      }
     }
   }
 
@@ -509,9 +578,16 @@ export class Cache {
     this.activeWrites.clear();
     this.keyVersions.clear();
     this.activeGlobalOps = 0;
-    this.closePromise = Promise.all(
-      this.stores.map((store) => store.close?.()),
-    ).then(() => undefined);
+    this.closePromise = Promise.allSettled(
+      this.stores.map(async (store) => store.close?.()),
+    ).then((results) => {
+      const firstRejected = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (firstRejected) {
+        throw firstRejected.reason;
+      }
+    });
     return this.closePromise;
   }
 }

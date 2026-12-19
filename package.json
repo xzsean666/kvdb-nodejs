@@ -1,9 +1,10 @@
 {
   "name": "kvdb-sdk",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "High-performance, multi-driver, extensible KV Database SDK for Node.js — unified data interface, JSON query, and an independent cache system.",
   "type": "module",
   "license": "MIT",
+  "sideEffects": false,
   "engines": {
     "node": ">=22.13.0"
   },
@@ -124,10 +125,10 @@
     "lint": "tsc --noEmit --noUnusedLocals --noUnusedParameters"
   },
   "peerDependencies": {
-    "ioredis": "*",
-    "mongodb": "*",
-    "mysql2": "*",
-    "pg": "*"
+    "ioredis": ">=5",
+    "mongodb": ">=6",
+    "mysql2": ">=3",
+    "pg": ">=8"
   },
   "peerDependenciesMeta": {
     "ioredis": {
@@ -163,10 +164,19 @@
     "key-value",
     "database",
     "sqlite",
+    "node-sqlite",
     "postgresql",
+    "mysql",
     "mongodb",
+    "redis",
     "cache",
     "json-query",
+    "multi-key",
+    "queue",
+    "distributed-lock",
+    "rate-limiter",
+    "pubsub",
+    "decorators",
     "typescript"
   ],
   "pnpm": {

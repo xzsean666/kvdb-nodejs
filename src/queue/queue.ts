@@ -18,7 +18,7 @@ import type {
 import * as queueSchedule from "./queue-schedule.js";
 import * as queueAdmin from "./queue-admin.js";
 
-export interface QueueColumns extends Record<string, unknown> {
+export interface QueueKeys extends Record<string, unknown> {
   state: JobState;
   priority: number;
   runAt: number;
@@ -68,11 +68,11 @@ function validateJobOptions(options: JobOptions): void {
   }
 }
 
-export const QUEUE_TABLE_SCHEMA: TableSchema<QueueColumns> = {
+export const QUEUE_TABLE_SCHEMA: TableSchema<QueueKeys> = {
   primaryKey: { name: "id", type: "string" },
   keys: QUEUE_COLUMNS,
   indexes: [
-    { name: "queue_poll_idx", keys: ["state", "runAt", "priority"] },
+    { name: "queue_poll_idx", keys: ["state", "priority", "runAt"] },
     { name: "queue_clean_idx", keys: ["state", "updatedAt"] },
   ],
 };
@@ -81,7 +81,7 @@ export class Queue<Payload = unknown, Result = unknown> {
   private readonly defaultVisibilityTimeoutMs: number;
   private readonly defaultMaxAttempts: number;
   private readonly defaultBackoff: BackoffOptions;
-  private readonly table: Table<JobData<Payload, Result>, QueueColumns>;
+  private readonly table: Table<JobData<Payload, Result>, QueueKeys>;
   private readonly encodedQueueName: string;
   private readonly host: queueSchedule.QueueScheduleHost<Payload, Result> &
     queueAdmin.QueueAdminHost<Payload, Result>;
@@ -111,7 +111,7 @@ export class Queue<Payload = unknown, Result = unknown> {
     this.defaultBackoff = options.defaultBackoff ?? { type: "exponential", delayMs: 1000 };
     this.encodedQueueName = encodeURIComponent(name);
 
-    this.table = this.db.table<JobData<Payload, Result>, QueueColumns>(
+    this.table = this.db.table<JobData<Payload, Result>, QueueKeys>(
       `_kvdb_queue_${name}`,
       {
         schema: QUEUE_TABLE_SCHEMA,
@@ -164,7 +164,7 @@ export class Queue<Payload = unknown, Result = unknown> {
       return { item, opts, id: opts.jobId ?? randomUUID(), explicitId: opts.jobId !== undefined };
     });
 
-    const toWrite: Array<{ key: string; value: JobData<Payload, Result>; keys: QueueColumns }> = [];
+    const toWrite: Array<{ key: string; value: JobData<Payload, Result>; keys: QueueKeys }> = [];
     const results: Job<Payload, Result>[] = new Array(candidates.length);
     const explicitBatchResults = new Map<string, Job<Payload, Result>>();
 
@@ -200,71 +200,96 @@ export class Queue<Payload = unknown, Result = unknown> {
    */
   async pop(options: { visibilityTimeoutMs?: number } = {}): Promise<Job<Payload, Result> | undefined> {
     const visibilityMs = options.visibilityTimeoutMs ?? this.defaultVisibilityTimeoutMs;
-    const now = Date.now();
+    if (typeof visibilityMs !== "number" || !Number.isFinite(visibilityMs) || visibilityMs <= 0) {
+      throw new KvdbQueueError(
+        `Queue pop visibilityTimeoutMs must be a positive finite number, got ${visibilityMs}`,
+      );
+    }
+    const CANDIDATE_LIMIT = 50;
+    const MAX_POP_ROUNDS = 4;
+    const initialNow = Date.now();
+    const seenIds = new Set<string>();
+    let offset = 0;
 
-    const candidates = await this.table.findRecords({
-      where: {
-        $or: [
-          { state: "waiting", runAt: { $lte: now } },
-          { state: "delayed", runAt: { $lte: now } },
-          { state: "active", lockExpiresAt: { $lte: now } }, // Recover expired lease
+    for (let round = 0; round < MAX_POP_ROUNDS; round++) {
+      const now = round === 0 ? initialNow : Date.now();
+      const candidates = await this.table.findRecords({
+        where: {
+          $or: [
+            { state: "waiting", runAt: { $lte: now } },
+            { state: "delayed", runAt: { $lte: now } },
+            { state: "active", lockExpiresAt: { $lte: now } }, // Recover expired lease
+          ],
+        },
+        sort: [
+          { path: "priority", direction: "asc" },
+          { path: "runAt", direction: "asc" },
+          { path: "createdAt", direction: "asc" },
         ],
-      },
-      sort: [
-        { path: "priority", direction: "asc" },
-        { path: "runAt", direction: "asc" },
-        { path: "createdAt", direction: "asc" },
-      ],
-      limit: 25,
-    });
+        limit: CANDIDATE_LIMIT,
+        offset,
+      });
 
-    for (const record of candidates) {
-      const jobId = String(record.key);
-      const lockToken = randomUUID();
-      let deadLettered = false;
+      if (candidates.length === 0) break;
 
-      try {
-        const updated = await this.table.updateRecord(jobId, (current) => {
-          if (!current) throw JOB_NOT_FOUND;
-          const updateNow = Date.now();
-          const rec = current.keys;
-          const isExpiredLease =
-            rec.state === "active" && typeof rec.lockExpiresAt === "number" && rec.lockExpiresAt <= updateNow;
-          if (rec.state !== "waiting" && rec.state !== "delayed" && !isExpiredLease) {
-            throw JOB_ALREADY_CLAIMED;
-          }
-
-          const currentAttempts = rec.attempts ?? 0;
-          const maxAttempts = rec.maxAttempts ?? this.defaultMaxAttempts;
-          if (isExpiredLease && currentAttempts >= maxAttempts) {
-            deadLettered = true;
-            return {
-              value: { ...current.value, error: "Job exceeded maxAttempts after lease expiration" },
-              keys: { state: "failed", lockToken: null, lockExpiresAt: null, updatedAt: updateNow },
-            };
-          }
-
-          return {
-            value: current.value,
-            keys: {
-              state: "active",
-              lockToken,
-              lockExpiresAt: updateNow + visibilityMs,
-              attempts: currentAttempts + 1,
-              updatedAt: updateNow,
-            },
-          };
-        });
-
-        // Proactively schedule next recurring occurrence on claim or dead-letter
-        await queueSchedule.triggerNextSchedule(this.host, jobId);
-        if (deadLettered) continue;
-
-        return this.toJob({ key: jobId, value: updated.value, keys: updated.keys });
-      } catch (err) {
-        if (err === JOB_NOT_FOUND || err === JOB_ALREADY_CLAIMED) continue;
-        throw err;
+      const freshCandidates = candidates.filter((r) => !seenIds.has(String(r.key)));
+      if (freshCandidates.length === 0) {
+        if (candidates.length < CANDIDATE_LIMIT) break;
+        offset += CANDIDATE_LIMIT;
+        continue;
       }
+
+      for (const record of freshCandidates) {
+        const jobId = String(record.key);
+        seenIds.add(jobId);
+        const lockToken = randomUUID();
+        let deadLettered = false;
+
+        try {
+          const updated = await this.table.updateRecord(jobId, (current) => {
+            if (!current) throw JOB_NOT_FOUND;
+            const updateNow = Date.now();
+            const rec = current.keys;
+            const isExpiredLease =
+              rec.state === "active" && typeof rec.lockExpiresAt === "number" && rec.lockExpiresAt <= updateNow;
+            if (rec.state !== "waiting" && rec.state !== "delayed" && !isExpiredLease) {
+              throw JOB_ALREADY_CLAIMED;
+            }
+
+            const currentAttempts = rec.attempts ?? 0;
+            const maxAttempts = rec.maxAttempts ?? this.defaultMaxAttempts;
+            if (isExpiredLease && currentAttempts >= maxAttempts) {
+              deadLettered = true;
+              return {
+                value: { ...current.value, error: "Job exceeded maxAttempts after lease expiration" },
+                keys: { state: "failed", lockToken: null, lockExpiresAt: null, updatedAt: updateNow },
+              };
+            }
+
+            return {
+              value: current.value,
+              keys: {
+                state: "active",
+                lockToken,
+                lockExpiresAt: updateNow + visibilityMs,
+                attempts: currentAttempts + 1,
+                updatedAt: updateNow,
+              },
+            };
+          });
+
+          // Proactively schedule next recurring occurrence on claim or dead-letter
+          await queueSchedule.triggerNextSchedule(this.host, jobId);
+          if (deadLettered) continue;
+
+          return this.toJob({ key: jobId, value: updated.value, keys: updated.keys });
+        } catch (err) {
+          if (err === JOB_NOT_FOUND || err === JOB_ALREADY_CLAIMED) continue;
+          throw err;
+        }
+      }
+
+      if (candidates.length < CANDIDATE_LIMIT) break;
     }
 
     return undefined;
@@ -407,6 +432,11 @@ export class Queue<Payload = unknown, Result = unknown> {
   async heartbeat(jobId: string, lockToken: string, extendMs?: number): Promise<boolean> {
     const now = Date.now();
     const duration = extendMs ?? this.defaultVisibilityTimeoutMs;
+    if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
+      throw new KvdbQueueError(
+        `Queue heartbeat extendMs must be a positive finite number, got ${duration}`,
+      );
+    }
     try {
       await this.table.updateRecord(jobId, (current) => {
         if (
@@ -474,7 +504,7 @@ export class Queue<Payload = unknown, Result = unknown> {
     payload: Payload,
     options: JobOptions,
     now: number,
-  ): { data: JobData<Payload, Result>; columns: QueueColumns; job: Job<Payload, Result> } {
+  ): { data: JobData<Payload, Result>; columns: QueueKeys; job: Job<Payload, Result> } {
     const delayMs = options.delayMs ?? 0;
     const base = {
       state: (delayMs > 0 ? "delayed" : "waiting") as JobState,
@@ -491,7 +521,7 @@ export class Queue<Payload = unknown, Result = unknown> {
       backoff: options.backoff ?? this.defaultBackoff,
       removeOnComplete: options.removeOnComplete,
     };
-    const columns: QueueColumns = { ...base, lockToken: null, lockExpiresAt: null };
+    const columns: QueueKeys = { ...base, lockToken: null, lockExpiresAt: null };
     const job: Job<Payload, Result> = { id, ...base, payload };
     return { data, columns, job };
   }
@@ -499,7 +529,7 @@ export class Queue<Payload = unknown, Result = unknown> {
   private async upsertExplicitJob(
     id: string,
     data: JobData<Payload, Result>,
-    columns: QueueColumns,
+    columns: QueueKeys,
   ): Promise<Job<Payload, Result> | undefined> {
     let existingJob: Job<Payload, Result> | undefined;
     await this.table.updateRecord(id, (current) => {
@@ -517,7 +547,7 @@ export class Queue<Payload = unknown, Result = unknown> {
     return existingJob;
   }
 
-  private toJob(record: PhysicalRecord<QueueColumns, JobData<Payload, Result>>): Job<Payload, Result> {
+  private toJob(record: PhysicalRecord<QueueKeys, JobData<Payload, Result>>): Job<Payload, Result> {
     return {
       id: String(record.key),
       state: (record.keys.state ?? "waiting") as JobState,

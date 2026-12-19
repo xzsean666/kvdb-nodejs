@@ -109,9 +109,9 @@ describe("TASK-047: Security, Isolation & Concurrency Hardening", () => {
     });
     expect(r2).toBe("fresh-result");
 
-    // Now Executor 1 finally completes with "stale-result"
+    // Now Executor 1 finally completes after losing its lease -> strictLease throws by default
     resolveSlow("stale-result");
-    expect(await p1).toBe("stale-result");
+    await expect(p1).rejects.toThrow(KvdbIdempotencyError);
 
     // Stored idempotent result MUST remain "fresh-result"
     const r3 = await db.idempotent("op-1", async () => "should-not-run", {
@@ -134,14 +134,14 @@ describe("TASK-047: Security, Isolation & Concurrency Hardening", () => {
     expect((await limiter.consume("ip1", 2)).allowed).toBe(true);
     expect((await limiter.consume("ip1", 1)).allowed).toBe(true);
 
-    // Over-limit attempts must be rejected WITHOUT inflating persisted counter past 3
+    // Over-limit attempts must be rejected WITHOUT inflating counter past 3
     const denied1 = await limiter.consume("ip1", 1);
     expect(denied1.allowed).toBe(false);
-    expect(denied1.current).toBe(4);
+    expect(denied1.current).toBe(3);
 
     const denied2 = await limiter.consume("ip1", 5);
     expect(denied2.allowed).toBe(false);
-    expect(denied2.current).toBe(8);
+    expect(denied2.current).toBe(3);
 
     const checked = await limiter.check("ip1");
     expect(checked.current).toBe(3);

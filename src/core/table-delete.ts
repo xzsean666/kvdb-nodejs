@@ -95,8 +95,13 @@ export async function runDelete<Value>(
     return updated;
   }
 
-  // Sync fast-path: atomic in single-threaded JS when no active per-key lock is held.
-  if (host.writeBatcher && !host.isInTransaction() && !host.hasActiveUpdate(strKey)) {
+  // Sync fast-path: atomic in single-threaded JS when no active per-key lock or backpressure flush is needed.
+  if (
+    host.writeBatcher &&
+    host.writeBatcher.pendingCount < host.writeBatcher.maxBufferSize &&
+    !host.isInTransaction() &&
+    !host.hasActiveUpdate(strKey)
+  ) {
     host.bumpKeyMutation(strKey);
     const ok = await host.writeBatcher.enqueueDelete(key);
     if (ok) host.notifyWatch(strKey, undefined, "delete");
@@ -169,7 +174,7 @@ export async function runClear<Value>(host: TableWriteHost<Value>): Promise<void
     await host.awaitAllActiveUpdates();
   }
   if (host.writeBatcher && !host.isInTransaction()) await host.writeBatcher.flush();
-  host.bumpAllMutations();
+  if (!host.isInTransaction()) host.bumpAllMutations();
   const schema = await host.schemaDriver();
   if (schema) {
     await schema.clear();
@@ -209,89 +214,94 @@ export async function runDeleteMany<Value>(
       return count;
     }
 
-    const deletedAt = Date.now();
     const strKeys = uniqueKeys.map(String);
-    for (const sk of strKeys) host.bumpKeyMutation(sk);
+    const markedCount = await host.runWithActiveUpdateLocks(strKeys, async () => {
+      await host.flushPendingBatchIfAny();
+      const deletedAt = Date.now();
+      for (const sk of strKeys) host.bumpKeyMutation(sk);
 
-    const isSchema = Boolean(schema);
-    const driver = schema ? undefined : await host.getDriver();
-    const physicalKeys = isSchema ? [] : strKeys.map((sk) => toPhysicalKey(host.scope, sk));
-    const existing = schema
-      ? await schema.getRecords!(uniqueKeys)
-      : driver!.getMany
-        ? await driver!.getMany(physicalKeys)
-        : await Promise.all(physicalKeys.map((pk) => driver!.get(pk)));
+      const isSchema = Boolean(schema);
+      const driver = schema ? undefined : await host.getDriver();
+      const physicalKeys = isSchema ? [] : strKeys.map((sk) => toPhysicalKey(host.scope, sk));
+      const existing = schema
+        ? await schema.getRecords!(uniqueKeys)
+        : driver!.getMany
+          ? await driver!.getMany(physicalKeys)
+          : await Promise.all(physicalKeys.map((pk) => driver!.get(pk)));
 
-    const toMark: Array<{
-      key: string | number;
-      cKey: string;
-      strKey: string;
-      value: string;
-      columns?: Record<string, unknown>;
-      ttlMs?: number;
-      rawVal: Value;
-    }> = [];
-    for (let i = 0; i < existing.length; i++) {
-      const entry = existing[i];
-      if (!entry) continue;
-      const val = deserialize<Value>(entry.value);
-      if (isSoftDeletedValue(val)) continue;
-      const softDeleted = markSoftDeleted(val, deletedAt);
-      const strKey = strKeys[i]!;
-      toMark.push({
-        key: isSchema ? uniqueKeys[i]! : physicalKeys[i]!,
-        cKey: isSchema ? host.cacheKey(strKey, true) : physicalKeys[i]!,
-        strKey,
-        value: serializeFast(softDeleted as JsonValue),
-        columns:
-          isSchema && "columns" in entry
-            ? (entry as { columns: Record<string, unknown> }).columns
-            : undefined,
-        ttlMs: ttlFromExpiry(entry.expiresAt),
-        rawVal: softDeleted as Value,
-      });
-    }
+      const toMark: Array<{
+        key: string | number;
+        cKey: string;
+        strKey: string;
+        value: string;
+        columns?: Record<string, unknown>;
+        ttlMs?: number;
+        rawVal: Value;
+      }> = [];
+      for (let i = 0; i < existing.length; i++) {
+        const entry = existing[i];
+        if (!entry) continue;
+        const val = deserialize<Value>(entry.value);
+        if (isSoftDeletedValue(val)) continue;
+        const softDeleted = markSoftDeleted(val, deletedAt);
+        const strKey = strKeys[i]!;
+        toMark.push({
+          key: isSchema ? uniqueKeys[i]! : physicalKeys[i]!,
+          cKey: isSchema ? host.cacheKey(strKey, true) : physicalKeys[i]!,
+          strKey,
+          value: serializeFast(softDeleted as JsonValue),
+          columns:
+            isSchema && "columns" in entry
+              ? (entry as { columns: Record<string, unknown> }).columns
+              : undefined,
+          ttlMs: ttlFromExpiry(entry.expiresAt),
+          rawVal: softDeleted as Value,
+        });
+      }
 
-    if (toMark.length > 0) {
-      if (schema) {
-        const schemaItems = toMark.map((m) => ({
-          key: m.key,
-          value: m.value,
-          columns: m.columns!,
-          ttlMs: m.ttlMs,
-        }));
-        if (schema.setRecords) await schema.setRecords(schemaItems);
-        else {
-          for (const item of schemaItems) {
-            await schema.setRecord(item.key, item.value, item.columns, item.ttlMs);
+      if (toMark.length > 0) {
+        if (schema) {
+          const schemaItems = toMark.map((m) => ({
+            key: m.key,
+            value: m.value,
+            columns: m.columns!,
+            ttlMs: m.ttlMs,
+          }));
+          if (schema.setRecords) await schema.setRecords(schemaItems);
+          else {
+            for (const item of schemaItems) {
+              await schema.setRecord(item.key, item.value, item.columns, item.ttlMs);
+            }
+          }
+        } else {
+          const kvItems = toMark.map((m) => ({
+            key: String(m.key),
+            value: m.value,
+            ttlMs: m.ttlMs,
+          }));
+          if (driver!.setMany) await driver!.setMany(kvItems);
+          else {
+            for (const item of kvItems) await driver!.set(item.key, item.value, item.ttlMs);
           }
         }
-      } else {
-        const kvItems = toMark.map((m) => ({
-          key: String(m.key),
-          value: m.value,
-          ttlMs: m.ttlMs,
-        }));
-        if (driver!.setMany) await driver!.setMany(kvItems);
-        else {
-          for (const item of kvItems) await driver!.set(item.key, item.value, item.ttlMs);
-        }
+        await host.syncCacheBatch(
+          toMark.map((item) => ({ cKey: item.cKey, value: item.rawVal, ttlMs: item.ttlMs })),
+        );
+        await host.invalidateQueryCache();
+        for (const item of toMark) host.notifyWatch(item.strKey, undefined, "delete");
       }
-      await host.syncCacheBatch(
-        toMark.map((item) => ({ cKey: item.cKey, value: item.rawVal, ttlMs: item.ttlMs })),
-      );
-      await host.invalidateQueryCache();
-      for (const item of toMark) host.notifyWatch(item.strKey, undefined, "delete");
-    }
+
+      return toMark.length;
+    });
 
     host.metrics?.recordDelete(
       performance.now() - start,
-      toMark.length > 0,
+      markedCount > 0,
       undefined,
       host.namespace,
       "deleteMany",
     );
-    return toMark.length;
+    return markedCount;
   }
 
   const schema = await host.schemaDriver();
@@ -366,11 +376,11 @@ export async function runDeleteByPrefix<Value>(
     return live.length === 0 ? 0 : runDeleteMany(host, live.map((item) => item.key));
   }
   const driver = await host.getDriver();
-  host.bumpAllMutations();
+  if (!host.isInTransaction()) host.bumpAllMutations();
   const physicalPrefix = toPhysicalPrefix(host.scope, prefix);
   const count = await driver.deleteByPrefix(physicalPrefix);
   if (count > 0) {
-    if (host.cache) await host.cache.deleteByPrefix(physicalPrefix);
+    await host.invalidateCachePrefix(physicalPrefix);
     await host.invalidateQueryCache();
   }
   return count;

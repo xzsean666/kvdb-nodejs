@@ -135,7 +135,8 @@ function canonicalize(
           arrayStr += "null";
         } else {
           pathStack.push(i);
-          arrayStr += canonicalize(item, seen, pathStack, canonical);
+          const serializedItem = resolveSerializableProperty(item, seen, pathStack, canonical);
+          arrayStr += serializedItem ?? "null";
           pathStack.pop();
         }
       }
@@ -153,15 +154,41 @@ function canonicalize(
       return canonicalize(object.valueOf(), seen, pathStack, canonical);
     }
 
-    // Respect a custom toJSON (Date, etc.) before treating as a plain object.
+    // Respect a custom toJSON (Date, Buffer, etc.) before rejecting non-plain built-ins.
     const maybeToJson = (object as { toJSON?: () => unknown }).toJSON;
     if (typeof maybeToJson === "function") {
       pathStack.push("toJSON()");
       try {
-        return canonicalize(maybeToJson.call(object), seen, pathStack, canonical);
+        const jsonVal = maybeToJson.call(object);
+        if (jsonVal === undefined) {
+          throw new KvdbSerializationError(
+            `toJSON() returned undefined at ${formatPath(pathStack)}`,
+          );
+        }
+        return canonicalize(jsonVal, seen, pathStack, canonical);
       } finally {
         pathStack.pop();
       }
+    }
+
+    // Reject non-JSON built-in objects that would otherwise silently collapse to "{}"
+    // or lose type/data fidelity when stored as JSON text.
+    if (
+      object instanceof Map ||
+      object instanceof Set ||
+      object instanceof RegExp ||
+      object instanceof Error ||
+      object instanceof WeakMap ||
+      object instanceof WeakSet ||
+      object instanceof Promise ||
+      object instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer !== "undefined" && object instanceof SharedArrayBuffer) ||
+      ArrayBuffer.isView(object)
+    ) {
+      const typeName = object.constructor?.name || "NonPlainObject";
+      throw new KvdbSerializationError(
+        `${typeName} is not JSON-serializable at ${formatPath(pathStack)}; convert it to a JSON value first`,
+      );
     }
 
     const keys = Object.keys(object as Record<string, unknown>);
@@ -176,8 +203,9 @@ function canonicalize(
       const propertyValue = (object as Record<string, unknown>)[k];
       if (propertyValue !== undefined) {
         pathStack.push(k);
-        const serializedProp = canonicalize(propertyValue, seen, pathStack, canonical);
+        const serializedProp = resolveSerializableProperty(propertyValue, seen, pathStack, canonical);
         pathStack.pop();
+        if (serializedProp === undefined) continue;
         if (!first) objStr += ",";
         objStr += `${JSON.stringify(k)}:${serializedProp}`;
         first = false;
@@ -187,5 +215,22 @@ function canonicalize(
   } finally {
     seen.delete(object);
   }
+}
+
+function resolveSerializableProperty(
+  value: unknown,
+  seen: WeakSet<object>,
+  pathStack: (string | number)[],
+  canonical: boolean,
+): string | undefined {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const maybeToJson = (value as { toJSON?: () => unknown }).toJSON;
+    if (typeof maybeToJson === "function") {
+      const jsonVal = maybeToJson.call(value);
+      if (jsonVal === undefined) return undefined;
+      return canonicalize(jsonVal, seen, pathStack, canonical);
+    }
+  }
+  return canonicalize(value, seen, pathStack, canonical);
 }
 

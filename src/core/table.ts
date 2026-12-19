@@ -13,13 +13,14 @@ import { toPhysicalKey, type KeyScope } from "./key.js";
 import { TableCacheCoordinator } from "./table-cache.js";
 import type { HookRuntime } from "../plugins/runtime.js";
 import type { AutoIndexManager } from "./auto-index.js";
-import type {
-  TableSchema,
-  MultiKeySchema,
-  PhysicalRecord,
-  KeyDefinition,
-  TableIndexDefinition,
-  MultiKeyIndexDefinition,
+import {
+  normalizeTableSchema,
+  type TableSchema,
+  type MultiKeySchema,
+  type PhysicalRecord,
+  type KeyDefinition,
+  type TableIndexDefinition,
+  type MultiKeyIndexDefinition,
 } from "./table-schema.js";
 import { WriteBatcher, DEFAULT_AUTOBATCH_OPTIONS, type AutoBatchOptions } from "./batcher.js";
 import { isSoftDeletedValue } from "./soft-delete.js";
@@ -100,8 +101,10 @@ export class Table<
   private readonly writeHost: TableWriteHost<Value>;
   private readonly dxHost: TableDxHost<Value, Columns>;
   private schemaDriverPromise: Promise<SchemaTableDriver | undefined> | undefined;
+  private currentSchema: TableSchema | MultiKeySchema | undefined;
 
   constructor(private readonly deps: TableDependencies) {
+    this.currentSchema = deps.schema ? cloneTableSchema(deps.schema) : undefined;
     this.cacheCoord = new TableCacheCoordinator<Value>({
       cache: deps.cache,
       ownsCache: deps.ownsCache,
@@ -165,10 +168,12 @@ export class Table<
     };
     this.writeHost = {
       ...baseHost,
-      getSchema: () => this.deps.schema,
+      getSchema: () => this.currentSchema,
       inFlightGetOrSet: this.inFlightGetOrSet,
       bumpKeyMutation: (strKey) => this.cacheCoord.bumpKeyMutation(strKey),
       bumpAllMutations: () => this.cacheCoord.bumpAllMutations(),
+      mutationToken: (strKey) => this.cacheCoord.mutationToken(strKey),
+      invalidateCachePrefix: (prefix) => this.cacheCoord.invalidateCachePrefix(prefix),
       syncCacheOnWrite: (cKey, value, ttlMs, skipCache) => this.cacheCoord.syncCacheOnWrite(cKey, value, ttlMs, skipCache),
       syncCacheBatch: (items) => this.cacheCoord.syncCacheBatch(items),
       invalidateQueryCache: () => this.cacheCoord.invalidateQueryCache(),
@@ -177,6 +182,7 @@ export class Table<
       hasActivePubSub: () => Boolean(this.deps.getPubSub?.(false)),
       emitWriteEffects: (items) => this.emitWriteEffects(items),
       runWithActiveUpdateLock: (strKey, fn) => this.runWithActiveUpdateLock(strKey, fn),
+      runWithActiveUpdateLocks: (strKeys, fn) => this.runWithActiveUpdateLocks(strKeys, fn),
       get: (key, options) => this.get(key, options),
       getByPrefix: (prefix) => this.getByPrefix(prefix),
     };
@@ -209,7 +215,7 @@ export class Table<
   /** Count of write operations waiting in the auto-batch buffer. */
   get pendingBatchCount(): number { return this.writeBatcher?.pendingCount ?? 0; }
   /** The physical schema associated with this table, if any. */
-  get schema(): TableSchema | MultiKeySchema | undefined { return this.deps.schema; }
+  get schema(): TableSchema | MultiKeySchema | undefined { return this.currentSchema; }
   /** Whether logical soft delete is enabled for this table. */
   get softDeleteEnabled(): boolean { return Boolean(this.deps.softDelete); }
   /** Whether this table is an internal coordination table. */
@@ -235,8 +241,7 @@ export class Table<
     this.writeBatcher?.clear(error);
   }
 
-  private notifyWatch(key: string, value: Value | undefined, type: "set" | "delete"): void {
-    if (this.namespace.startsWith("_kvdb_") || this.namespace.startsWith("__kvdb_")) return;
+  private dispatchWatch(key: string, value: Value | undefined, type: "set" | "delete"): void {
     const ps = this.deps.getPubSub?.(false);
     if (!ps) return;
     const evt: TableWatchEvent<Value> = { key, value, type, timestamp: Date.now() };
@@ -244,8 +249,39 @@ export class Table<
     ps.publish(`_watch:${this.namespace}:*`, evt).catch(() => {});
   }
 
+  private notifyWatch(key: string, value: Value | undefined, type: "set" | "delete"): void {
+    if (this.namespace.startsWith("_kvdb_") || this.namespace.startsWith("__kvdb_")) return;
+    if (this.inTransaction && this.deps.registerTxCacheInvalidation) {
+      this.deps.registerTxCacheInvalidation(async () => {
+        this.dispatchWatch(key, value, type);
+      });
+      return;
+    }
+    this.dispatchWatch(key, value, type);
+  }
+
   private async emitWriteEffects(items: ReadonlyArray<WriteEffectItem<Value>>): Promise<void> {
     await this.cacheCoord.syncCacheBatch(items);
+    if (this.inTransaction && this.deps.registerTxCacheInvalidation) {
+      const snapshot = items.slice();
+      this.deps.registerTxCacheInvalidation(async () => {
+        if (this.deps.hooks.has("afterWrite")) {
+          for (const item of snapshot) {
+            await this.deps.hooks.run("afterWrite", {
+              namespace: this.namespace,
+              key: item.strKey,
+              value: item.value as JsonValue,
+              ttlMs: item.ttlMs,
+            });
+          }
+        }
+        if (!this.namespace.startsWith("_kvdb_") && !this.namespace.startsWith("__kvdb_")) {
+          for (const item of snapshot) this.dispatchWatch(item.strKey, item.value, "set");
+        }
+      });
+      await this.cacheCoord.invalidateQueryCache();
+      return;
+    }
     if (this.deps.hooks.has("afterWrite")) {
       for (const item of items) {
         await this.deps.hooks.run("afterWrite", {
@@ -312,6 +348,33 @@ export class Table<
     return next;
   }
 
+  private async runWithActiveUpdateLocks<T>(strKeys: readonly string[], fn: () => Promise<T>): Promise<T> {
+    if (strKeys.length === 0) return fn();
+    if (strKeys.length === 1) return this.runWithActiveUpdateLock(strKeys[0]!, fn);
+    const sorted = Array.from(new Set(strKeys)).sort();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const priors: Promise<unknown>[] = [];
+    for (const k of sorted) {
+      const prev = this.activeUpdates.get(k);
+      if (prev) priors.push(prev.catch(() => {}));
+      const chained = prev ? prev.catch(() => {}).then(() => gate) : gate;
+      this.activeUpdates.set(k, chained);
+      const cleanup = () => {
+        if (this.activeUpdates.get(k) === chained) this.activeUpdates.delete(k);
+      };
+      void chained.then(cleanup, cleanup);
+    }
+    try {
+      if (priors.length > 0) await Promise.all(priors);
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
   private async flushPendingBatchIfAny(): Promise<void> {
     if (this.inTransaction) return;
     if (this.writeBatcher && (this.writeBatcher.pendingCount > 0 || this.writeBatcher.isFlushingNow)) {
@@ -322,16 +385,16 @@ export class Table<
   private async schemaDriver(): Promise<SchemaTableDriver | undefined> {
     if (this.schemaDriverPromise) return this.schemaDriverPromise;
     this.schemaDriverPromise = (async () => {
-      if (!this.deps.schema && !this.deps.schemaName) return undefined;
+      if (!this.currentSchema && !this.deps.schemaName) return undefined;
       const driver = await this.deps.getDriver();
       if (!driver.openSchemaTable) {
-        if (this.deps.schema) {
+        if (this.currentSchema) {
           throw new KvdbError("UNSUPPORTED", "Driver does not support physical schema tables");
         }
         return undefined;
       }
-      if (this.deps.schema) {
-        return await driver.openSchemaTable(this.deps.schemaName ?? this.namespace, this.deps.schema);
+      if (this.currentSchema) {
+        return await driver.openSchemaTable(this.deps.schemaName ?? this.namespace, this.currentSchema);
       }
       try {
         return await driver.openSchemaTable(this.deps.schemaName ?? this.namespace, undefined);
@@ -648,6 +711,7 @@ export class Table<
 
   /** Dynamically add a secondary key to this table and evolve underlying physical schema. */
   async addKey(name: string, definition: KeyDefinition): Promise<void> {
+    await this.awaitAllActiveUpdates();
     await this.flushPendingBatchIfAny();
     const schemaDriver = await this.schemaDriver();
     if (!schemaDriver) {
@@ -660,12 +724,13 @@ export class Table<
       throw new KvdbError("UNSUPPORTED", "Driver does not support dynamic key addition");
     }
     await schemaDriver.addKey(name, definition);
-    this.deps.schema = schemaDriver.schema;
+    this.currentSchema = normalizeTableSchema(schemaDriver.schema);
     await this.cacheCoord.invalidateQueryCache();
   }
 
   /** Dynamically add an index to this table. */
   async addIndex(definition: TableIndexDefinition | MultiKeyIndexDefinition): Promise<void> {
+    await this.awaitAllActiveUpdates();
     await this.flushPendingBatchIfAny();
     const schemaDriver = await this.schemaDriver();
     if (!schemaDriver) {
@@ -678,7 +743,7 @@ export class Table<
       throw new KvdbError("UNSUPPORTED", "Driver does not support dynamic index addition");
     }
     await schemaDriver.addIndex(definition);
-    this.deps.schema = schemaDriver.schema;
+    this.currentSchema = normalizeTableSchema(schemaDriver.schema);
   }
 
   /** Return a standards-compliant Keyv / Cache-Manager storage adapter view of this table. */
@@ -730,4 +795,22 @@ export class Table<
   async deleteBlob(key: string): Promise<boolean> {
     return BlobStorage.deleteBlob(this, key);
   }
+}
+
+function cloneTableSchema(schema: TableSchema | MultiKeySchema): TableSchema | MultiKeySchema {
+  return {
+    ...schema,
+    ...(schema.primaryKey ? { primaryKey: { ...schema.primaryKey } } : {}),
+    keys: Object.fromEntries(
+      Object.entries(schema.keys).map(([k, def]) => [
+        k,
+        typeof def.index === "object" && def.index !== null
+          ? { ...def, index: { ...def.index } }
+          : { ...def },
+      ]),
+    ),
+    ...(schema.indexes
+      ? { indexes: schema.indexes.map((idx) => ({ ...idx, keys: [...idx.keys] })) }
+      : {}),
+  };
 }

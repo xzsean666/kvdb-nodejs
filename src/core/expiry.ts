@@ -6,6 +6,11 @@
 
 import type { RawEntry } from "../cache/types.js";
 
+/** True when a TTL means the entry expires immediately (zero, negative, or NaN). */
+export function isImmediateExpiryTtl(ttlMs: number | undefined): boolean {
+  return ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0);
+}
+
 /** Convert a relative TTL (ms) into an absolute expiry timestamp, if provided. */
 export function expiresAtFromTtl(ttlMs: number | undefined, nowMs: number): number | undefined {
   if (ttlMs === undefined || ttlMs === Infinity) return undefined;

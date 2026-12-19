@@ -127,62 +127,146 @@ export function parseCronExpression(expression: string): ParsedCron {
   };
 }
 
-/**
- * Compute the next matching timestamp (strictly greater than fromTimestamp)
- * for a given cron expression.
- */
-export function getNextCronTime(expression: string, fromTimestamp: number = Date.now()): number {
-  if (typeof fromTimestamp !== "number" || !Number.isFinite(fromTimestamp)) {
-    throw new KvdbConfigError(`Invalid cron reference timestamp: ${String(fromTimestamp)}`);
+const WEEKDAY_MAP = new Map<string, number>([
+  ["Sun", 0],
+  ["Mon", 1],
+  ["Tue", 2],
+  ["Wed", 3],
+  ["Thu", 4],
+  ["Fri", 5],
+  ["Sat", 6],
+]);
+
+interface ZonedParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  dayOfWeek: number;
+}
+
+function createTimezoneFormatter(timezone: string): Intl.DateTimeFormat {
+  if (typeof timezone !== "string" || timezone.trim().length === 0) {
+    throw new KvdbConfigError(`Invalid cron timezone: "${String(timezone)}"`);
   }
-  const parsed = parseCronExpression(expression);
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      weekday: "short",
+    });
+  } catch (cause) {
+    throw new KvdbConfigError(`Invalid cron timezone: "${timezone}"`, { cause });
+  }
+}
 
-  // Advance by 1 full minute, zeroing seconds and milliseconds
-  const date = new Date(fromTimestamp);
-  date.setSeconds(0, 0);
-  date.setMinutes(date.getMinutes() + 1);
+function getZonedParts(formatter: Intl.DateTimeFormat, ts: number): ZonedParts {
+  const parts = formatter.formatToParts(new Date(ts));
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  let dayOfWeek = 0;
+  for (const part of parts) {
+    switch (part.type) {
+      case "year":
+        year = Number.parseInt(part.value, 10);
+        break;
+      case "month":
+        month = Number.parseInt(part.value, 10);
+        break;
+      case "day":
+        day = Number.parseInt(part.value, 10);
+        break;
+      case "hour": {
+        const h = Number.parseInt(part.value, 10);
+        hour = h === 24 ? 0 : h;
+        break;
+      }
+      case "minute":
+        minute = Number.parseInt(part.value, 10);
+        break;
+      case "weekday":
+        dayOfWeek = WEEKDAY_MAP.get(part.value) ?? 0;
+        break;
+    }
+  }
+  return { year, month, day, hour, minute, dayOfWeek };
+}
 
-  // Real 5-year timestamp horizon (prevents millions of iterations on impossible dates like Feb 30)
+function advanceToZonedWallTime(
+  formatter: Intl.DateTimeFormat,
+  currentTs: number,
+  currentOffsetMs: number,
+  targetWallUtc: number,
+): number {
+  let candidate = targetWallUtc - currentOffsetMs;
+  const check = getZonedParts(formatter, candidate);
+  const checkWallUtc = Date.UTC(check.year, check.month - 1, check.day, check.hour, check.minute);
+  const drift = targetWallUtc - checkWallUtc;
+  if (drift !== 0) {
+    candidate += drift;
+  }
+  return candidate > currentTs ? candidate : currentTs + 60_000;
+}
+
+function getNextCronTimeInTimezone(
+  expression: string,
+  parsed: ParsedCron,
+  fromTimestamp: number,
+  timezone: string,
+): number {
+  const formatter = createTimezoneFormatter(timezone);
+  let ts = Math.floor(fromTimestamp / 60_000) * 60_000 + 60_000;
+
   const maxTimestamp = fromTimestamp + 5 * 366 * 86_400_000;
   const maxIterations = 500_000;
   let iterations = 0;
 
   while (iterations++ < maxIterations) {
-    const ts = date.getTime();
     if (Number.isNaN(ts) || ts > maxTimestamp) {
       break;
     }
 
-    const month = date.getMonth() + 1; // 1-12
-    if (!parsed.months.has(month)) {
-      date.setMonth(date.getMonth() + 1, 1);
-      date.setHours(0, 0, 0, 0);
+    const parts = getZonedParts(formatter, ts);
+    const currentWallUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
+    const currentOffsetMs = currentWallUtc - ts;
+
+    if (!parsed.months.has(parts.month)) {
+      const nextYear = parts.month === 12 ? parts.year + 1 : parts.year;
+      const nextMonth = parts.month === 12 ? 1 : parts.month + 1;
+      const targetWallUtc = Date.UTC(nextYear, nextMonth - 1, 1, 0, 0);
+      ts = advanceToZonedWallTime(formatter, ts, currentOffsetMs, targetWallUtc);
       continue;
     }
 
-    const dayOfMonth = date.getDate(); // 1-31
-    const dayOfWeek = date.getDay(); // 0-6
-    const domMatch = parsed.daysOfMonth.has(dayOfMonth);
-    const dowMatch = parsed.daysOfWeek.has(dayOfWeek);
+    const domMatch = parsed.daysOfMonth.has(parts.day);
+    const dowMatch = parsed.daysOfWeek.has(parts.dayOfWeek);
     // Standard Vixie cron: if both DOM and DOW are restricted, match either (OR); otherwise match both (AND)
     const dayMatches =
       !parsed.domWildcard && !parsed.dowWildcard ? domMatch || dowMatch : domMatch && dowMatch;
 
     if (!dayMatches) {
-      date.setDate(date.getDate() + 1);
-      date.setHours(0, 0, 0, 0);
+      const targetWallUtc = Date.UTC(parts.year, parts.month - 1, parts.day + 1, 0, 0);
+      ts = advanceToZonedWallTime(formatter, ts, currentOffsetMs, targetWallUtc);
       continue;
     }
 
-    const hour = date.getHours(); // 0-23
-    if (!parsed.hours.has(hour)) {
-      date.setHours(date.getHours() + 1, 0, 0, 0);
+    if (!parsed.hours.has(parts.hour)) {
+      const targetWallUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour + 1, 0);
+      ts = advanceToZonedWallTime(formatter, ts, currentOffsetMs, targetWallUtc);
       continue;
     }
 
-    const minute = date.getMinutes(); // 0-59
-    if (!parsed.minutes.has(minute)) {
-      date.setMinutes(date.getMinutes() + 1);
+    if (!parsed.minutes.has(parts.minute)) {
+      ts += 60_000;
       continue;
     }
 
@@ -190,4 +274,22 @@ export function getNextCronTime(expression: string, fromTimestamp: number = Date
   }
 
   throw new KvdbConfigError(`Could not find a matching execution time for cron "${expression}" within 5 years`);
+}
+
+/**
+ * Compute the next matching timestamp (strictly greater than fromTimestamp)
+ * for a given cron expression. Defaults to `"UTC"` for deterministic multi-node
+ * scheduling across containers and regions.
+ */
+export function getNextCronTime(
+  expression: string,
+  fromTimestamp: number = Date.now(),
+  timezone: string = "UTC",
+): number {
+  if (typeof fromTimestamp !== "number" || !Number.isFinite(fromTimestamp)) {
+    throw new KvdbConfigError(`Invalid cron reference timestamp: ${String(fromTimestamp)}`);
+  }
+  const parsed = parseCronExpression(expression);
+
+  return getNextCronTimeInTimezone(expression, parsed, fromTimestamp, timezone);
 }

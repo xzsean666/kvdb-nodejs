@@ -23,6 +23,26 @@ export interface IdempotentOptions {
    * Table name used to store idempotency state records. Default: "_kvdb_idempotency".
    */
   tableName?: string;
+
+  /**
+   * Optional request fingerprint (e.g., SHA-256 of normalized request payload).
+   * If an existing pending or resolved record carries a stored fingerprint that
+   * differs from the caller's fingerprint, `KvdbIdempotencyError` is thrown.
+   */
+  fingerprint?: string;
+
+  /**
+   * When `true`, throws `KvdbIdempotencyError` if this executor loses its claim
+   * before persisting the resolved result (e.g., after stalling past `timeoutMs`).
+   * Default: `true`.
+   */
+  strictLease?: boolean;
+
+  /**
+   * Optional AbortSignal to cancel waiting for an in-flight duplicate execution.
+   * Throws `KvdbIdempotencyError` if aborted while waiting.
+   */
+  signal?: AbortSignal;
 }
 
 export type IdempotencyStatus = "pending" | "resolved" | "rejected";
@@ -33,4 +53,5 @@ export interface IdempotencyRecord<T = unknown> {
   error?: string;
   createdAt: number;
   claimToken?: string;
+  fingerprint?: string;
 }

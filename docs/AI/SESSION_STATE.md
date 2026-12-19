@@ -7,9 +7,9 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: Milestone 12 — v1.0.0 大版本跨越（彻底移除 `columns` 兼容别名，全面统一 `keys`；修复 MySQL 显式 JSON `null` 语义；全仓架构与类型安全收口）
-- **当前 Task**: `TASK-001` ~ `TASK-073` 全部完成
-- **当前状态**: **DONE**（`package.json` 已升级至 `1.0.0`；`pnpm lint` 0 错误；Docker 5 引擎实库测试、构建与 27 个示例全量验证）
+- **当前 Goal**: v2.0.0 — 零历史包袱、数据安全优先、全组件生产可靠性加固（默认开启已加固的 `autoBatch` 且关键表支持 `autoBatch: false`、`close()` 不吞 flush 错误、`set(k, undefined)` 显式报错、外部 `Cache` 所有权隔离、懒加载 `node:sqlite`、全驱动死锁修复、扩展组件生产保障）
+- **当前 Task**: `TASK-001` ~ `TASK-073` + v2.0.0 全面审计与加固全部完成
+- **当前状态**: **DONE**（`package.json` 已升级至 `2.0.0`；`pnpm lint` 0 错误；`pnpm build` 无顶层 `node:sqlite`；`pnpm test` 52 passed / 6 skipped / 454 passed；27/27 示例通过）
 
 ---
 

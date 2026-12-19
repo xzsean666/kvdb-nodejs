@@ -107,7 +107,7 @@ describe("Production Audit Remediation Suite (TASK-033)", () => {
     await tenantB.close();
   });
 
-  it("P1: closes shared and per-table caches when db.close() is called", async () => {
+  it("P1: preserves caller-owned external caches on db.close()", async () => {
     const closeSpyA = vi.fn(async () => {});
     const closeSpyB = vi.fn(async () => {});
 
@@ -130,8 +130,12 @@ describe("Production Audit Remediation Suite (TASK-033)", () => {
 
     await db.close();
 
-    expect(closeSpyA).toHaveBeenCalled();
-    expect(closeSpyB).toHaveBeenCalled();
+    expect(closeSpyA).not.toHaveBeenCalled();
+    expect(closeSpyB).not.toHaveBeenCalled();
+    await instanceCache.close();
+    await tableCache.close();
+    expect(closeSpyA).toHaveBeenCalledTimes(1);
+    expect(closeSpyB).toHaveBeenCalledTimes(1);
   });
 
   it("P1: Queue getStats() returns accurate counts with bounded query execution", async () => {

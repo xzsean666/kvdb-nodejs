@@ -9,6 +9,7 @@
 import type { SqlDialect, SortTargetExpr } from "../../query/compiler.js";
 import type { FieldPath, SortValueType } from "../../query/ast.js";
 import type { JsonValue } from "../../types/json.js";
+import { stableStringify } from "../../core/serializer.js";
 
 export class SqliteDialect implements SqlDialect {
   private readonly column: string;
@@ -82,7 +83,7 @@ export class SqliteDialect implements SqlDialect {
         params.push(item);
         return `EXISTS (SELECT 1 FROM json_each(${args}) AS je WHERE je.type = 'text' AND je.value = ?)`;
       }
-      params.push(JSON.stringify(item));
+      params.push(stableStringify(item));
       return `EXISTS (SELECT 1 FROM json_each(${args}) AS je WHERE je.type IN ('object', 'array') AND json(je.value) = json(?))`;
     });
     return `(json_type(${typeArgs}) = 'array' AND ${checks.join(" AND ")})`;

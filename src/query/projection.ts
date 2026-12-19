@@ -8,6 +8,11 @@ import { KvdbQueryError } from "../core/errors.js";
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_SELECT_PATHS = 64;
 const MAX_ARRAY_INDEX = 10_000;
+const MAX_PROJECTION_DEPTH = 64;
+
+function isValidArrayIndex(index: number): boolean {
+  return Number.isSafeInteger(index) && index >= 0 && index <= MAX_ARRAY_INDEX;
+}
 
 /** Parse and validate an array of dotted field paths for query projection (`select`). */
 export function parseSelectPaths(select?: string[]): FieldPath[] | undefined {
@@ -37,15 +42,35 @@ export function parseSelectPaths(select?: string[]): FieldPath[] | undefined {
   });
 }
 
-function cloneProjectedContainer(value: unknown): unknown {
+function cloneProjectedContainer(
+  value: unknown,
+  seen = new WeakSet<object>(),
+  depth = 0,
+): unknown {
   if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map(cloneProjectedContainer);
-  const copy: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (DANGEROUS_KEYS.has(k)) continue;
-    copy[k] = cloneProjectedContainer(v);
+  if (depth > MAX_PROJECTION_DEPTH) {
+    throw new KvdbQueryError(
+      `Maximum projection nesting depth of ${MAX_PROJECTION_DEPTH} exceeded`,
+    );
   }
-  return copy;
+  const obj = value as object;
+  if (seen.has(obj)) {
+    throw new KvdbQueryError("Circular reference detected in projected value");
+  }
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      return obj.map((item) => cloneProjectedContainer(item, seen, depth + 1));
+    }
+    const copy: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (DANGEROUS_KEYS.has(k)) continue;
+      copy[k] = cloneProjectedContainer(v, seen, depth + 1);
+    }
+    return copy;
+  } finally {
+    seen.delete(obj);
+  }
 }
 
 /** Insert a value at `path` into an output plain object while blocking prototype pollution. */
@@ -54,51 +79,54 @@ export function setProjectedValue(
   path: FieldPath,
   value: unknown,
 ): void {
-  let dst: Record<string, unknown> = out;
-  for (let i = 0; i < path.segments.length; i++) {
-    const seg = path.segments[i]!;
-    if (!("key" in seg)) break;
-    const k = seg.key;
-    if (DANGEROUS_KEYS.has(k)) break;
-    if (i === path.segments.length - 1) {
-      dst[k] = cloneProjectedContainer(value);
+  const segments = path.segments;
+  if (segments.length === 0 || !("key" in segments[0]!)) return;
+  for (const seg of segments) {
+    if ("key" in seg) {
+      if (DANGEROUS_KEYS.has(seg.key)) return;
+    } else if (!isValidArrayIndex(seg.index)) {
+      return;
+    }
+  }
+
+  let dst: Record<string, unknown> | unknown[] = out;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const isLast = i === segments.length - 1;
+    const nextIsArray = !isLast && "index" in segments[i + 1]!;
+
+    if ("key" in seg) {
+      if (Array.isArray(dst)) return;
+      if (isLast) {
+        dst[seg.key] = cloneProjectedContainer(value);
+        return;
+      }
+      const existing = Object.prototype.hasOwnProperty.call(dst, seg.key) ? dst[seg.key] : undefined;
+      if (nextIsArray) {
+        if (!Array.isArray(existing)) dst[seg.key] = [];
+        dst = dst[seg.key] as unknown[];
+      } else {
+        if (typeof existing !== "object" || existing === null || Array.isArray(existing)) {
+          dst[seg.key] = {};
+        }
+        dst = dst[seg.key] as Record<string, unknown>;
+      }
     } else {
-      const nextSeg = path.segments[i + 1]!;
-      if (!("key" in nextSeg)) {
-        // Guard against negative or huge sparse array indices
-        if (
-          !Number.isSafeInteger(nextSeg.index) ||
-          nextSeg.index < 0 ||
-          nextSeg.index > MAX_ARRAY_INDEX
-        ) {
-          break;
-        }
-        // Array element projection: place at requested index or preserve existing array slot
-        if (!Array.isArray(dst[k])) {
-          dst[k] = [];
-        }
-        const arr = dst[k] as unknown[];
-        if (i + 1 === path.segments.length - 1) {
-          arr[nextSeg.index] = cloneProjectedContainer(value);
-        } else {
-          if (typeof arr[nextSeg.index] !== "object" || arr[nextSeg.index] === null) {
-            arr[nextSeg.index] = {};
-          }
-          dst = arr[nextSeg.index] as Record<string, unknown>;
-          i++;
-          continue;
-        }
-        break;
+      if (!Array.isArray(dst)) return;
+      if (isLast) {
+        dst[seg.index] = cloneProjectedContainer(value);
+        return;
       }
-      if (
-        !Object.prototype.hasOwnProperty.call(dst, k) ||
-        typeof dst[k] !== "object" ||
-        dst[k] === null ||
-        Array.isArray(dst[k])
-      ) {
-        dst[k] = {};
+      const existing = dst[seg.index];
+      if (nextIsArray) {
+        if (!Array.isArray(existing)) dst[seg.index] = [];
+        dst = dst[seg.index] as unknown[];
+      } else {
+        if (typeof existing !== "object" || existing === null || Array.isArray(existing)) {
+          dst[seg.index] = {};
+        }
+        dst = dst[seg.index] as Record<string, unknown>;
       }
-      dst = dst[k] as Record<string, unknown>;
     }
   }
 }

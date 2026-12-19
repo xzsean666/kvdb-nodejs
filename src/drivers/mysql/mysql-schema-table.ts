@@ -7,7 +7,7 @@ import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
 import { MysqlDialect } from "./dialect.js";
-import { KvdbConfigError } from "../../core/errors.js";
+import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import type {
   TableSchema,
   KeyDefinition,
@@ -19,7 +19,7 @@ import {
   evolveSchemaAddKey,
   evolveSchemaAddIndex,
 } from "../../core/table-schema.js";
-import { expiresAtFromTtl } from "../../core/expiry.js";
+import { expiresAtFromTtl, isImmediateExpiryTtl } from "../../core/expiry.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
 import { serialize, deserialize } from "../../core/serializer.js";
 import {
@@ -31,7 +31,12 @@ import {
   validateQueryColumns,
 } from "../shared/schema-helpers.js";
 import { streamSqlCursor } from "../shared/sql-cursor.js";
-import { runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
+import { SavepointQueue, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
+
+export interface MysqlTxFrame {
+  conn: PoolConnection;
+  savepointQueue: SavepointQueue;
+}
 
 type MysqlErrorLike = { code?: string; errno?: number; message?: string };
 
@@ -57,8 +62,8 @@ export function mysqlType(type: string): string {
   }
 }
 
-export function mysqlDefault(value: unknown): string {
-  return formatSqlDefault(value, { escapeBackslash: true });
+export function mysqlDefault(value: unknown, isJsonColumn?: boolean): string {
+  return formatSqlDefault(value, { escapeBackslash: true, isJsonColumn });
 }
 
 export function buildMysqlUpsertUpdate(
@@ -88,13 +93,13 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     private readonly logicalName: string,
     schema: TableSchema<Columns>,
     private readonly useRowAlias: boolean = false,
-    private readonly txContext?: AsyncLocalStorage<PoolConnection>,
+    private readonly txContext?: AsyncLocalStorage<MysqlTxFrame>,
   ) {
     this.schema = schema;
   }
 
   private get queryable(): Pick<Pool, "query"> {
-    return this.txContext?.getStore() ?? this.pool;
+    return this.txContext?.getStore()?.conn ?? this.pool;
   }
 
   private buildDialect(): MysqlDialect {
@@ -109,7 +114,11 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
   private async runWithTxConn<T>(fn: (conn: PoolConnection) => Promise<T>): Promise<T> {
     const existing = this.txContext?.getStore();
     if (existing) {
-      return runWithAsyncSavepoint((sql) => existing.query(sql), "kvdb_ssp", () => fn(existing));
+      return existing.savepointQueue.run(() =>
+        runWithAsyncSavepoint((sql) => existing.conn.query(sql), "kvdb_ssp", () =>
+          fn(existing.conn),
+        ),
+      );
     }
     const conn = await this.pool.getConnection();
     try {
@@ -545,6 +554,12 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
           }
 
           const next = mutate(current);
+          if (isImmediateExpiryTtl(next.ttlMs)) {
+            if (current !== undefined) {
+              await conn.query(`DELETE FROM \`${this.table}\` WHERE \`${pk}\` = ?`, [key]);
+            }
+            return;
+          }
           const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now);
           const cols =
             next.columns !== undefined
@@ -599,9 +614,15 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
           mysqlErr?.errno === 1213 ||
           mysqlErr?.code === "ER_DUP_ENTRY" ||
           mysqlErr?.code === "ER_LOCK_DEADLOCK";
-        if (isRetryableConflict && !this.txContext?.getStore() && attempt + 1 < MAX_INSERT_RACE_ATTEMPTS) {
-          await new Promise((resolve) => setTimeout(resolve, 1 + Math.floor(Math.random() * 5)));
-          continue;
+        if (isRetryableConflict && !this.txContext?.getStore()) {
+          if (attempt + 1 < MAX_INSERT_RACE_ATTEMPTS) {
+            await new Promise((resolve) => setTimeout(resolve, 1 + Math.floor(Math.random() * 5)));
+            continue;
+          }
+          throw new KvdbConnectionError(
+            `updateRecord("${key}") exceeded ${MAX_INSERT_RACE_ATTEMPTS} attempts under write contention`,
+            { cause: err, detailCode: "WRITE_CONTENTION" },
+          );
         }
         throw err;
       }
@@ -681,9 +702,20 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
       throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
     }
     const idxName = sharedSafeIndexName(rawIdxName, 64);
-    await this.queryable.query(
-      `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (${cols.map((c) => `\`${c}\``).join(", ")})`,
-    );
+    try {
+      await this.queryable.query(
+        `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (${cols.map((c) => `\`${c}\``).join(", ")})`,
+      );
+    } catch (err: unknown) {
+      const mysqlErr = err as MysqlErrorLike | null | undefined;
+      if (
+        mysqlErr?.errno !== 1061 &&
+        mysqlErr?.code !== "ER_DUP_KEYNAME" &&
+        !String(mysqlErr?.message).includes("Duplicate key name")
+      ) {
+        throw err;
+      }
+    }
 
     this.schema = evolved as unknown as TableSchema<Columns>;
     await this.queryable.query(

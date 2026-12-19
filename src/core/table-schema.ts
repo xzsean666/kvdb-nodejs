@@ -80,7 +80,7 @@ export type InferKeysRecord<T extends Record<string, KeyDefinition>> = {
     : InferKeyType<T[K]["type"]>;
 };
 
-export type InferSchemaColumns<S> =
+export type InferSchemaKeys<S> =
   S extends MultiKeySchema<infer K, PrimaryKeyType> ? K :
   S extends TableSchema<infer C> ? C :
   Record<string, unknown>;
@@ -553,7 +553,7 @@ export function evolveSchemaAddIndex(
 
   const newIndex = {
     name: resolvedName,
-    keys: cols,
+    keys: [...cols],
     unique: index.unique,
   };
 

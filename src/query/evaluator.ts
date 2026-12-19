@@ -160,20 +160,22 @@ function evaluateCompare(
   }
 }
 
-/** Linear-time SQL LIKE matcher (`%` = 0+ chars, `_` = 1 char), immune to ReDoS. */
+/** Linear-time SQL LIKE matcher (`%` = 0+ chars, `_` = 1 Unicode code point), immune to ReDoS. */
 function matchSqlLike(text: string, pattern: string): boolean {
+  const textChars = Array.from(text);
+  const patternChars = Array.from(pattern);
   let ti = 0;
   let pi = 0;
   let starIdx = -1;
   let matchIdx = 0;
 
-  while (ti < text.length) {
-    const pch = pattern[pi];
+  while (ti < textChars.length) {
+    const pch = patternChars[pi];
     if (pch === "%") {
-      while (pattern[pi + 1] === "%") pi++;
+      while (patternChars[pi + 1] === "%") pi++;
       starIdx = pi++;
       matchIdx = ti;
-    } else if (pch === "_" || pch === text[ti]) {
+    } else if (pch === "_" || pch === textChars[ti]) {
       pi++;
       ti++;
     } else if (starIdx !== -1) {
@@ -183,8 +185,8 @@ function matchSqlLike(text: string, pattern: string): boolean {
       return false;
     }
   }
-  while (pattern[pi] === "%") pi++;
-  return pi === pattern.length;
+  while (patternChars[pi] === "%") pi++;
+  return pi === patternChars.length;
 }
 
 function isEqual(a: unknown, b: unknown, seen = new WeakSet<object>(), depth = 0): boolean {

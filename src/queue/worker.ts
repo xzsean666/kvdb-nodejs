@@ -25,11 +25,15 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
   readonly pollIntervalMs: number;
   readonly visibilityTimeoutMs: number;
   readonly autoHeartbeat: boolean;
+  readonly shutdownTimeoutMs: number;
 
   private isRunning = false;
   private isPaused = false;
   private hadWork = false;
-  private activeJobs = new Map<string, { job: Job<Payload, Result>; heartbeatTimer?: NodeJS.Timeout }>();
+  private activeJobs = new Map<
+    string,
+    { job: Job<Payload, Result>; controller: AbortController; heartbeatTimer?: NodeJS.Timeout }
+  >();
   private activePromises = new Set<Promise<void>>();
   private dispatchPromise?: Promise<void>;
   private closePromise?: Promise<void>;
@@ -58,6 +62,11 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
         ? Math.max(1000, Math.floor(rawVisibility))
         : 30_000;
     this.autoHeartbeat = options.autoHeartbeat ?? true;
+    const rawShutdownTimeout = options.shutdownTimeoutMs ?? 30_000;
+    this.shutdownTimeoutMs =
+      typeof rawShutdownTimeout === "number" && Number.isFinite(rawShutdownTimeout)
+        ? Math.max(0, Math.floor(rawShutdownTimeout))
+        : 30_000;
   }
 
   get running(): boolean {
@@ -123,15 +132,41 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
         this.dispatchPromise = undefined;
       }
 
-      // Await all in-flight jobs
+      // Await all in-flight jobs up to shutdownTimeoutMs
       if (this.activePromises.size > 0) {
-        await Promise.allSettled(Array.from(this.activePromises));
+        const allJobs = Promise.allSettled(Array.from(this.activePromises));
+        let shutdownTimer: NodeJS.Timeout | undefined;
+        let timedOut = false;
+        const timeoutPromise = new Promise<void>((resolve) => {
+          shutdownTimer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, this.shutdownTimeoutMs);
+          shutdownTimer.unref?.();
+        });
+        await Promise.race([allJobs, timeoutPromise]);
+        if (shutdownTimer) {
+          clearTimeout(shutdownTimer);
+        }
+        if (timedOut && this.activePromises.size > 0) {
+          const remaining = this.activePromises.size;
+          const abortReason = new Error(`Worker shutdown timed out after ${this.shutdownTimeoutMs}ms`);
+          for (const entry of this.activeJobs.values()) {
+            entry.controller.abort(abortReason);
+          }
+          this.emitErrorSafe(
+            new Error(
+              `Worker shutdown timed out after ${this.shutdownTimeoutMs}ms with ${remaining} active job(s) still running`,
+            ),
+          );
+        }
       }
 
       // Clean up any remaining heartbeat timers
       for (const entry of this.activeJobs.values()) {
         if (entry.heartbeatTimer) {
           clearInterval(entry.heartbeatTimer);
+          entry.heartbeatTimer = undefined;
         }
       }
       this.activeJobs.clear();
@@ -235,28 +270,47 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
     }
   }
 
+  private emitErrorSafe(err: unknown): void {
+    if (this.listenerCount("error") > 0) {
+      this.emit("error", err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
   private spawnJob(job: Job<Payload, Result>): void {
     const execKey = `${job.id}:${job.lockToken ?? ""}`;
-    const jobEntry: { job: Job<Payload, Result>; heartbeatTimer?: NodeJS.Timeout } = { job };
+    const controller = new AbortController();
+    const jobEntry: {
+      job: Job<Payload, Result>;
+      controller: AbortController;
+      heartbeatTimer?: NodeJS.Timeout;
+    } = { job, controller };
 
     if (this.autoHeartbeat && job.lockToken) {
-      const interval = Math.max(500, Math.floor(this.visibilityTimeoutMs / 2));
+      const interval = Math.max(250, Math.floor(this.visibilityTimeoutMs / 3));
       let heartbeatInFlight = false;
+      let consecutiveFailures = 0;
       jobEntry.heartbeatTimer = setInterval(() => {
         if (heartbeatInFlight || !jobEntry.heartbeatTimer) return;
         heartbeatInFlight = true;
         void this.queue
           .heartbeat(job.id, job.lockToken!, this.visibilityTimeoutMs)
           .then((ok) => {
+            consecutiveFailures = 0;
             if (!ok) {
               if (jobEntry.heartbeatTimer) {
                 clearInterval(jobEntry.heartbeatTimer);
                 jobEntry.heartbeatTimer = undefined;
               }
+              jobEntry.controller.abort(new Error(`Lease lost for job "${job.id}"`));
               this.emit("leaseLost", job);
             }
           })
-          .catch(() => {})
+          .catch((hbErr) => {
+            consecutiveFailures++;
+            if (consecutiveFailures >= 2 && this.isRunning) {
+              this.emitErrorSafe(hbErr);
+            }
+          })
           .finally(() => {
             heartbeatInFlight = false;
           });
@@ -272,7 +326,7 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
         let result!: Result;
         let processed = false;
         try {
-          result = await this.processor(job);
+          result = await this.processor(job, controller.signal);
           processed = true;
         } catch (err) {
           if (jobEntry.heartbeatTimer) {

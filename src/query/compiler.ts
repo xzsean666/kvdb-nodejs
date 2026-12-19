@@ -150,7 +150,6 @@ function compileCompare(
       if (list) list.push(item);
       else groups.set(t, [item]);
     }
-    const hasMultipleGroups = groups.size > 1;
     if (op === "$in") {
       const parts: string[] = [];
       if (hasNull) {
@@ -160,7 +159,7 @@ function compileCompare(
         const left = dialect.scalarAt(path, group[0]);
         const placeholders = group.map((item) => bind(dialect, params, item)).join(", ");
         const expr =
-          groupType === "string" && dialect.isString && hasMultipleGroups
+          groupType === "string" && dialect.isString
             ? `(${dialect.isString(path)} AND ${left} IN (${placeholders}))`
             : `${left} IN (${placeholders})`;
         parts.push(expr);
@@ -178,7 +177,7 @@ function compileCompare(
       const left = dialect.scalarAt(path, group[0]);
       const placeholders = group.map((item) => bind(dialect, params, item)).join(", ");
       const notStringGuard =
-        groupType === "string" && dialect.isString && hasMultipleGroups
+        groupType === "string" && dialect.isString
           ? `NOT (${dialect.isString(path)}) OR `
           : "";
       parts.push(`(${left} IS NULL OR ${notStringGuard}${left} NOT IN (${placeholders}))`);
@@ -197,8 +196,10 @@ function compileCompare(
         `$ne does not support object or array operands on SQL backends at "${path.source}"`,
       );
     }
-    // Mongo $ne also matches when the field is absent/null.
-    return `(${left} IS NULL OR ${left} <> ${bind(dialect, params, value)})`;
+    // Mongo $ne also matches when the field is absent/null or a different type.
+    const notStringGuard =
+      typeof value === "string" && dialect.isString ? `NOT (${dialect.isString(path)}) OR ` : "";
+    return `(${left} IS NULL OR ${notStringGuard}${left} <> ${bind(dialect, params, value)})`;
   }
 
   if (op === "$startsWith" || op === "$contains" || op === "$like") {
@@ -257,10 +258,19 @@ function compileCompare(
   if ((value === null || value === undefined) && op === "$eq") {
     return `${left} IS NULL`;
   }
-  if (value === null || value === undefined || typeof value === "object") {
+  if (value === null || value === undefined) {
     return "1=0";
   }
-  return `${left} ${sqlOperator} ${bind(dialect, params, value)}`;
+  if (typeof value === "object") {
+    throw new KvdbQueryError(
+      `${String(op)} does not support object or array operands on SQL backends at "${path.source}"`,
+    );
+  }
+  const expr = `${left} ${sqlOperator} ${bind(dialect, params, value)}`;
+  if (typeof value === "string" && dialect.isString) {
+    return `(${dialect.isString(path)} AND ${expr})`;
+  }
+  return expr;
 }
 
 function bind(dialect: SqlDialect, params: unknown[], value: JsonValue): string {

@@ -3,11 +3,11 @@
 import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
-import { KvdbConfigError } from "../core/errors.js";
+import { KvdbConfigError, KvdbQueueError } from "../core/errors.js";
 import { getNextCronTime } from "../schedule/cron-parser.js";
 import type { CronOrInterval, ScheduledJob, ScheduleOptions } from "../schedule/types.js";
 import type { Job, JobData, JobOptions } from "./types.js";
-import type { QueueColumns } from "./queue.js";
+import type { QueueKeys } from "./queue.js";
 
 const SCHED_SKIP = Symbol("kvdb.queue.schedSkip");
 
@@ -20,7 +20,7 @@ export interface QueueScheduleHost<Payload, Result> {
   readonly name: string;
   readonly encodedQueueName: string;
   readonly db: KVDB;
-  readonly table: Table<JobData<Payload, Result>, QueueColumns>;
+  readonly table: Table<JobData<Payload, Result>, QueueKeys>;
   scheduleTable?: Table<StoredSchedule<Payload>>;
   validateJobOptions(options: JobOptions): void;
   push(payload: Payload, options?: JobOptions): Promise<Job<Payload, Result>>;
@@ -68,16 +68,27 @@ export async function schedule<Payload, Result>(
 
   if (typeof cronOrInterval === "string") {
     cron = cronOrInterval;
-  } else {
+  } else if (cronOrInterval && typeof cronOrInterval === "object") {
     cron = cronOrInterval.cron;
     everyMs = cronOrInterval.everyMs;
-  }
-
-  if (!cron && (typeof everyMs !== "number" || !Number.isFinite(everyMs) || everyMs <= 0)) {
+  } else {
     throw new KvdbConfigError("Schedule requires a valid cron expression or positive finite everyMs interval");
   }
 
-  const nextRunAt = cron ? getNextCronTime(cron, now) : now + everyMs!;
+  if (cron !== undefined && (typeof cron !== "string" || cron.trim().length === 0)) {
+    throw new KvdbConfigError("Schedule cron expression must be a non-empty string");
+  }
+  if (
+    everyMs !== undefined &&
+    (typeof everyMs !== "number" || !Number.isFinite(everyMs) || everyMs <= 0)
+  ) {
+    throw new KvdbConfigError(`Schedule everyMs must be a positive finite number, got ${String(everyMs)}`);
+  }
+  if (!cron && everyMs === undefined) {
+    throw new KvdbConfigError("Schedule requires a valid cron expression or positive finite everyMs interval");
+  }
+
+  const nextRunAt = cron ? getNextCronTime(cron, now, options.timezone) : now + everyMs!;
 
   const scheduleToken = randomUUID();
   const scheduledJob: StoredSchedule<Payload> = {
@@ -142,8 +153,8 @@ export async function unschedule<Payload, Result>(
     if (chunk.length > 0) {
       await host.table.deleteMany(chunk);
     }
-  } catch {
-    // Best-effort cancellation of future queued occurrences
+  } catch (err) {
+    throw new KvdbQueueError(`Failed to cancel queued occurrences for schedule "${name}"`, { cause: err });
   }
   return deleted;
 }
@@ -186,12 +197,14 @@ export async function triggerNextSchedule<Payload, Result>(
   const schedKey = scheduleKey(host.encodedQueueName, scheduleName);
   const scheduleTable = getScheduleTable(host);
   let claimedSched: StoredSchedule<Payload> | undefined;
+  let previousLastTriggeredJobId: string | undefined;
   try {
     await scheduleTable.update(schedKey, (curr) => {
       if (!curr || curr.lastTriggeredJobId === jobId) {
         throw SCHED_SKIP;
       }
       claimedSched = curr;
+      previousLastTriggeredJobId = curr.lastTriggeredJobId;
       return { ...curr, lastTriggeredJobId: jobId };
     });
   } catch (err) {
@@ -201,29 +214,46 @@ export async function triggerNextSchedule<Payload, Result>(
   }
   if (!claimedSched) return;
 
-  const now = Date.now();
-  let nextRunAt = 0;
-  if (claimedSched.cron) {
-    nextRunAt = getNextCronTime(claimedSched.cron, now);
-  } else if (
-    typeof claimedSched.everyMs === "number" &&
-    Number.isFinite(claimedSched.everyMs) &&
-    claimedSched.everyMs > 0
-  ) {
-    nextRunAt = now + claimedSched.everyMs;
-  }
-
-  if (nextRunAt > 0) {
-    // Guard against resurrection if unschedule() or a replacement schedule() ran concurrently
-    const stillActive = await scheduleTable.get(schedKey);
-    if (!stillActive || stillActive.scheduleToken !== claimedSched.scheduleToken) {
-      return;
+  try {
+    const now = Date.now();
+    let nextRunAt = 0;
+    if (claimedSched.cron) {
+      nextRunAt = getNextCronTime(claimedSched.cron, now, claimedSched.options?.timezone);
+    } else if (
+      typeof claimedSched.everyMs === "number" &&
+      Number.isFinite(claimedSched.everyMs) &&
+      claimedSched.everyMs > 0
+    ) {
+      nextRunAt = now + claimedSched.everyMs;
     }
-    const nextJobId = `${scheduleJobPrefix(host.encodedQueueName, scheduleName)}${nextRunAt}`;
-    await host.push(claimedSched.payload, {
-      ...claimedSched.options,
-      jobId: nextJobId,
-      delayMs: Math.max(0, nextRunAt - now),
-    });
+
+    if (nextRunAt > 0) {
+      // Guard against resurrection if unschedule() or a replacement schedule() ran concurrently
+      const stillActive = await scheduleTable.get(schedKey);
+      if (!stillActive || stillActive.scheduleToken !== claimedSched.scheduleToken) {
+        return;
+      }
+      const nextJobId = `${scheduleJobPrefix(host.encodedQueueName, scheduleName)}${nextRunAt}`;
+      await host.push(claimedSched.payload, {
+        ...claimedSched.options,
+        jobId: nextJobId,
+        delayMs: Math.max(0, nextRunAt - now),
+      });
+    }
+  } catch (err) {
+    // Revert lastTriggeredJobId so a transient failure does not permanently kill the schedule
+    await scheduleTable
+      .update(schedKey, (curr) => {
+        if (
+          !curr ||
+          curr.scheduleToken !== claimedSched!.scheduleToken ||
+          curr.lastTriggeredJobId !== jobId
+        ) {
+          throw SCHED_SKIP;
+        }
+        return { ...curr, lastTriggeredJobId: previousLastTriggeredJobId };
+      })
+      .catch(() => {});
+    throw err;
   }
 }

@@ -36,6 +36,8 @@ describe("Comprehensive Optimizations & Bug Fixes Regression Suite", () => {
     expect(await b.get("k2")).toEqual({ tag: "beta" });
 
     await db.close();
+    expect(closeSpy).not.toHaveBeenCalled();
+    await sharedCache.close();
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 

@@ -7,6 +7,7 @@
 import { LRUCache } from "lru-cache";
 import type { KVStore, RawEntry } from "../types.js";
 import { expiresAtFromTtl, isExpired } from "../../core/expiry.js";
+import { KvdbConfigError } from "../../core/errors.js";
 
 export interface MemoryStoreOptions {
   /** Maximum number of entries before least-recently-used eviction. Default 1000. */
@@ -17,7 +18,13 @@ export class MemoryStore implements KVStore {
   private readonly entries: LRUCache<string, RawEntry>;
 
   constructor(options: MemoryStoreOptions = {}) {
-    this.entries = new LRUCache<string, RawEntry>({ max: options.max ?? 1000 });
+    const max = options.max ?? 1000;
+    if (typeof max !== "number" || !Number.isSafeInteger(max) || max <= 0) {
+      throw new KvdbConfigError(
+        `Invalid MemoryStore max option: expected positive safe integer, got ${String(options.max)}`,
+      );
+    }
+    this.entries = new LRUCache<string, RawEntry>({ max, perf: Date });
   }
 
   get(key: string): RawEntry | undefined {
@@ -35,7 +42,13 @@ export class MemoryStore implements KVStore {
       this.entries.delete(key);
       return;
     }
-    this.entries.set(key, { value, expiresAt: expiresAtFromTtl(ttlMs, Date.now()) });
+    const now = Date.now();
+    const expiresAt = expiresAtFromTtl(ttlMs, now);
+    if (this.entries.size >= this.entries.max && !this.entries.has(key)) {
+      this.entries.purgeStale();
+    }
+    const lruTtl = expiresAt !== undefined ? Math.max(1, expiresAt - now) : 0;
+    this.entries.set(key, { value, expiresAt }, { ttl: lruTtl });
   }
 
   delete(key: string): boolean {

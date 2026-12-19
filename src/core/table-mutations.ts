@@ -31,6 +31,10 @@ export interface UpdateOptions<Columns = Record<string, unknown>, Value = unknow
    * Base value used when upserting a non-existent key.
    */
   default?: Value | (() => Value);
+  /**
+   * Allow updating logically soft-deleted records when softDelete is enabled.
+   */
+  includeDeleted?: boolean;
 }
 
 /**

@@ -36,7 +36,7 @@ describe("parseWhere -> AST", () => {
 describe("compileWhere (SQLite)", () => {
   it("compiles equality", () => {
     const { sql, params } = compile({ status: "active" });
-    expect(sql).toBe("json_extract(value, '$.status') = ?");
+    expect(sql).toBe("(typeof(json_extract(value, '$.status')) = 'text' AND json_extract(value, '$.status') = ?)");
     expect(params).toEqual(["active"]);
   });
 
@@ -61,7 +61,7 @@ describe("compileWhere (SQLite)", () => {
 
   it("compiles $in / empty $in", () => {
     expect(compile({ role: { $in: ["a", "b"] } }).sql).toBe(
-      "json_extract(value, '$.role') IN (?, ?)",
+      "(typeof(json_extract(value, '$.role')) = 'text' AND json_extract(value, '$.role') IN (?, ?))",
     );
     expect(compile({ role: { $in: [] } }).sql).toBe("1=0");
   });

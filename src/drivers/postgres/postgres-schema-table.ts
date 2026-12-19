@@ -7,7 +7,7 @@ import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
 import { PostgresDialect } from "./dialect.js";
-import { expiresAtFromTtl } from "../../core/expiry.js";
+import { expiresAtFromTtl, isImmediateExpiryTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
 import { serialize } from "../../core/serializer.js";
@@ -31,7 +31,12 @@ import {
   validateQueryColumns,
 } from "../shared/schema-helpers.js";
 import { streamSqlCursor } from "../shared/sql-cursor.js";
-import { runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
+import { SavepointQueue, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
+
+export interface PostgresTxFrame {
+  client: PoolClient;
+  savepointQueue: SavepointQueue;
+}
 
 export type PgSchemaRowRecord = {
   key: string | number;
@@ -67,19 +72,23 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     private readonly table: string,
     private readonly logicalName: string,
     schema: TableSchema<Columns>,
-    private readonly txContext?: AsyncLocalStorage<PoolClient>,
+    private readonly txContext?: AsyncLocalStorage<PostgresTxFrame>,
   ) {
     this.schema = schema;
   }
 
   private get queryable(): Pick<Pool, "query"> {
-    return this.txContext?.getStore() ?? this.pool;
+    return this.txContext?.getStore()?.client ?? this.pool;
   }
 
   private async runWithTxClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const existing = this.txContext?.getStore();
     if (existing) {
-      return runWithAsyncSavepoint((sql) => existing.query(sql), "kvdb_ssp", () => fn(existing));
+      return existing.savepointQueue.run(() =>
+        runWithAsyncSavepoint((sql) => existing.client.query(sql), "kvdb_ssp", () =>
+          fn(existing.client),
+        ),
+      );
     }
     const client = await this.pool.connect();
     try {
@@ -380,6 +389,12 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
           }
         }
         const next = mutate(current);
+        if (isImmediateExpiryTtl(next.ttlMs)) {
+          if (current !== undefined) {
+            await client.query(`DELETE FROM "${this.table}" WHERE "${pk}" = $1`, [key]);
+          }
+          return true;
+        }
         const names = Object.keys(this.secondaryKeys);
         const cols =
           next.columns !== undefined
@@ -428,7 +443,10 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
       });
       if (done) return;
     }
-    throw new KvdbConnectionError(`updateRecord("${key}") exceeded ${MAX_INSERT_RACE_ATTEMPTS} insert contention retries`);
+    throw new KvdbConnectionError(
+      `updateRecord("${key}") exceeded ${MAX_INSERT_RACE_ATTEMPTS} insert contention retries`,
+      { detailCode: "WRITE_CONTENTION" },
+    );
   }
 
   async delete(key: string | number): Promise<boolean> {
@@ -593,7 +611,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     const evolved = evolveSchemaAddKey(this.schema, name, definition);
     if (schemasEqual(this.schema, evolved)) return;
 
-    const colSql = `"${name}" ${pgType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined ? ` DEFAULT ${pgDefault(definition.default)}` : ""}`;
+    const colSql = `"${name}" ${pgType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined ? ` DEFAULT ${pgDefault(definition.default, definition.type === "json")}` : ""}`;
     await this.queryable.query(`ALTER TABLE "${this.table}" ADD COLUMN IF NOT EXISTS ${colSql}`);
 
     if (definition.index) {
@@ -681,10 +699,11 @@ export function pgType(type: string): string {
   }
 }
 
-export function pgDefault(value: unknown): string {
+export function pgDefault(value: unknown, isJsonColumn?: boolean): string {
   return formatSqlDefault(value, {
     trueLiteral: "TRUE",
     falseLiteral: "FALSE",
     jsonCast: "::jsonb",
+    isJsonColumn,
   });
 }

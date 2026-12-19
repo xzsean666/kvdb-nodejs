@@ -26,6 +26,11 @@ export interface PubSubOptions {
    * Default: 50ms.
    */
   pollIntervalMs?: number;
+
+  /**
+   * Optional error hook invoked when publish, poll, subscribe, or handler execution fails.
+   */
+  onError?: (err: unknown, context: "publish" | "poll" | "subscribe" | "handler") => void;
 }
 
 export type MessageHandler<T = unknown> = (payload: T, message: PubSubMessage<T>) => void | Promise<void>;

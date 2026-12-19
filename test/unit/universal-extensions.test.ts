@@ -167,7 +167,7 @@ describe("Universal High-Value Developer Extensions (TASK-035)", () => {
       const r4 = await limiter.consume("ip:127.0.0.1", 1);
       expect(r4.allowed).toBe(false);
       expect(r4.remaining).toBe(0);
-      expect(r4.current).toBe(4);
+      expect(r4.current).toBe(3);
     });
 
     it("checks rate limit without consuming tokens", async () => {
@@ -260,8 +260,8 @@ describe("Universal High-Value Developer Extensions (TASK-035)", () => {
       const now = new Date("2026-10-30T10:00:00.000Z").getTime();
       const next = getNextCronTime("0 12 * * *", now);
       const nextDate = new Date(next);
-      expect(nextDate.getHours()).toBe(12);
-      expect(nextDate.getMinutes()).toBe(0);
+      expect(nextDate.getUTCHours()).toBe(12);
+      expect(nextDate.getUTCMinutes()).toBe(0);
       expect(next > now).toBe(true);
     });
 

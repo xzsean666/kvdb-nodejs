@@ -45,6 +45,9 @@ const COMPARE_OPS: ReadonlySet<string> = new Set([
 const VALID_PATH_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9_$-]*$/;
 const COLUMN_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_QUERY_DEPTH = 64;
+const MAX_PATH_LENGTH = 256;
+const MAX_PATH_SEGMENTS = 32;
+const MAX_LIKE_PATTERN_LENGTH = 1024;
 const MAX_QUERY_WIDTH = 1000;
 const MAX_TOTAL_NODES = 2000;
 const MAX_SORT_FIELDS = 16;
@@ -137,6 +140,11 @@ function assertSafeJsonOperand(
     return;
   }
   const proto = Object.getPrototypeOf(obj);
+  if (obj instanceof Date) {
+    throw new KvdbQueryError(
+      `Date objects are not valid JSON query operands at "${label}"; pass an ISO string using .toISOString() or epoch milliseconds using .getTime()`,
+    );
+  }
   if (proto !== Object.prototype && proto !== null) {
     throw new KvdbQueryError(`Unsupported non-plain object in query operand at "${label}"`);
   }
@@ -172,9 +180,18 @@ export function parsePath(source: string): FieldPath {
   if (source.length === 0) {
     throw new KvdbQueryError("Empty field path");
   }
-  const segments: PathSegment[] = source
-    .split(".")
-    .map((part) => validatePathSegment(part, source, "path"));
+  if (source.length > MAX_PATH_LENGTH) {
+    throw new KvdbQueryError(
+      `Field path exceeds maximum length of ${MAX_PATH_LENGTH} characters`,
+    );
+  }
+  const parts = source.split(".");
+  if (parts.length > MAX_PATH_SEGMENTS) {
+    throw new KvdbQueryError(
+      `Field path exceeds maximum of ${MAX_PATH_SEGMENTS} segments`,
+    );
+  }
+  const segments: PathSegment[] = parts.map((part) => validatePathSegment(part, source, "path"));
   return { segments, source };
 }
 
@@ -340,7 +357,17 @@ function parseColumnFieldInternal(
   if (key.length === 0) {
     throw new KvdbQueryError("Empty column field path");
   }
+  if (key.length > MAX_PATH_LENGTH) {
+    throw new KvdbQueryError(
+      `Field path exceeds maximum length of ${MAX_PATH_LENGTH} characters`,
+    );
+  }
   const parts = key.split(".");
+  if (parts.length > MAX_PATH_SEGMENTS) {
+    throw new KvdbQueryError(
+      `Field path exceeds maximum of ${MAX_PATH_SEGMENTS} segments`,
+    );
+  }
   const colName = parts[0]!;
   if (DANGEROUS_PATH_SEGMENTS.has(colName)) {
     throw new KvdbQueryError(`Invalid column name "${colName}": prototype pollution prevention`);
@@ -412,6 +439,19 @@ function parseField(
       } else if (op === "$startsWith" || op === "$contains" || op === "$like") {
         if (typeof operand !== "string") {
           throw new KvdbQueryError(`${op} expects a string at "${path.source}"`);
+        }
+        if (op === "$like") {
+          if (operand.length > MAX_LIKE_PATTERN_LENGTH) {
+            throw new KvdbQueryError(
+              `$like pattern exceeds maximum length of ${MAX_LIKE_PATTERN_LENGTH} characters at "${path.source}"`,
+            );
+          }
+          const wildcardSegments = operand.split(/%+/).filter(Boolean).length;
+          if (wildcardSegments > 12) {
+            throw new KvdbQueryError(
+              `$like pattern exceeds maximum of 12 wildcard segments at "${path.source}"`,
+            );
+          }
         }
       } else {
         assertSafeJsonOperand(operand, path.source);
@@ -492,7 +532,17 @@ export function parseSort(
     const root = spec.path.split(".")[0]!;
     let path: FieldPath;
     if (knownCols.has(root)) {
+      if (spec.path.length > MAX_PATH_LENGTH) {
+        throw new KvdbQueryError(
+          `Sort path exceeds maximum length of ${MAX_PATH_LENGTH} characters`,
+        );
+      }
       const parts = spec.path.split(".");
+      if (parts.length > MAX_PATH_SEGMENTS) {
+        throw new KvdbQueryError(
+          `Sort path exceeds maximum of ${MAX_PATH_SEGMENTS} segments`,
+        );
+      }
       if (DANGEROUS_PATH_SEGMENTS.has(root) || !COLUMN_IDENTIFIER.test(root)) {
         throw new KvdbQueryError(`Invalid column name in sort path "${spec.path}"`);
       }

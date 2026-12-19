@@ -31,9 +31,16 @@ export function createKeyvAdapter<Value = unknown>(
     },
 
     async set(key: string, value: Value, ttlMs?: number): Promise<void> {
-      // Keyv treats ttl === 0 (or undefined) as "no expiry", whereas KVDB treats ttlMs <= 0 as immediate expiry.
-      const effectiveTtl = ttlMs === 0 ? undefined : ttlMs;
-      await table.set(key, value, { ttlMs: effectiveTtl });
+      // Keyv treats ttl === 0 (or undefined) as "no expiry", whereas KVDB treats ttlMs <= 0 / NaN as immediate expiry.
+      if (ttlMs === undefined || ttlMs === 0 || ttlMs === Infinity) {
+        await table.set(key, value);
+        return;
+      }
+      if (Number.isNaN(ttlMs) || ttlMs < 0) {
+        await table.delete(key);
+        return;
+      }
+      await table.set(key, value, { ttlMs });
     },
 
     async delete(key: string): Promise<boolean> {
@@ -53,8 +60,11 @@ export function createKeyvAdapter<Value = unknown>(
       return table.exists(key);
     },
 
-    async *iterator(): AsyncIterable<[string, Value]> {
+    async *iterator(namespace?: string): AsyncIterable<[string, Value]> {
+      const prefix =
+        typeof namespace === "string" && namespace.length > 0 ? `${namespace}:` : undefined;
       for await (const item of table.findCursor()) {
+        if (prefix !== undefined && !item.key.startsWith(prefix)) continue;
         yield [item.key, item.value];
       }
     },

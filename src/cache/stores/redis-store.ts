@@ -3,6 +3,7 @@
 import type { KVStore, KVEntry, RawEntry } from "../types.js";
 import { RedisDriver, type RedisDriverOptions } from "../../drivers/redis/redis-driver.js";
 import { RedisDriverFactory } from "../../drivers/redis/redis-driver.js";
+import { KvdbConnectionError } from "../../core/errors.js";
 
 export class RedisStore implements KVStore {
   private driverPromise?: Promise<RedisDriver>;
@@ -14,7 +15,7 @@ export class RedisStore implements KVStore {
 
   private async getDriver(): Promise<RedisDriver> {
     if (this.closed) {
-      throw new Error("RedisStore is closed");
+      throw new KvdbConnectionError("RedisStore is closed");
     }
     if (!this.driver) {
       if (!this.driverPromise) {
@@ -28,7 +29,7 @@ export class RedisStore implements KVStore {
       if (this.closed) {
         // Ownership of closing `d` belongs strictly to close().
         await this.closePromise;
-        throw new Error("RedisStore is closed");
+        throw new KvdbConnectionError("RedisStore is closed");
       }
       this.driver = d;
     }

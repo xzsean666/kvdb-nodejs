@@ -8,7 +8,19 @@
 // Powered by Node.js built-in `node:sqlite` (DatabaseSync), requiring ZERO
 // external native dependencies or C++ compilation.
 
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { createRequire } from "node:module";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+
+type SqliteModule = { DatabaseSync: typeof DatabaseSync };
+let cachedSqliteModule: SqliteModule | undefined;
+
+function loadNodeSqlite(): SqliteModule {
+  if (!cachedSqliteModule) {
+    const req = createRequire(import.meta.url);
+    cachedSqliteModule = req("node:sqlite") as SqliteModule;
+  }
+  return cachedSqliteModule;
+}
 import type { KVStore, RawEntry, KVEntry } from "../types.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
@@ -34,12 +46,14 @@ export class SqliteCacheStore implements KVStore {
   private readonly database: DatabaseSync;
   private readonly table: string;
   private closed = false;
+  private readonly activeIterStatements = new Set<StatementSync>();
   private readonly getManyChunkStmts = new Map<number, StatementSync>();
   private readonly deleteManyChunkStmts = new Map<number, StatementSync>();
   private readonly statements: {
     get: StatementSync;
     upsert: StatementSync;
     delete: StatementSync;
+    deleteIfExpired: StatementSync;
     deleteByPrefix: StatementSync;
   };
 
@@ -52,7 +66,8 @@ export class SqliteCacheStore implements KVStore {
 
     const file = options.file ?? ":memory:";
     try {
-      this.database = new DatabaseSync(file);
+      const { DatabaseSync: SqliteDatabaseSync } = loadNodeSqlite();
+      this.database = new SqliteDatabaseSync(file);
     } catch (cause) {
       throw new KvdbConnectionError(
         'Failed to initialize Node.js built-in "node:sqlite" cache store.',
@@ -78,6 +93,9 @@ export class SqliteCacheStore implements KVStore {
            ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`,
         ),
         delete: this.database.prepare(`DELETE FROM "${table}" WHERE key = ?`),
+        deleteIfExpired: this.database.prepare(
+          `DELETE FROM "${table}" WHERE key = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
+        ),
         deleteByPrefix: this.database.prepare(`DELETE FROM "${table}" WHERE key LIKE ? ESCAPE '\\'`),
       };
     } catch (err) {
@@ -102,8 +120,9 @@ export class SqliteCacheStore implements KVStore {
       | { value: string; expires_at: number | null }
       | undefined;
     if (row === undefined) return undefined;
-    if (row.expires_at !== null && row.expires_at <= Date.now()) {
-      this.statements.delete.run(key);
+    const now = Date.now();
+    if (row.expires_at !== null && row.expires_at <= now) {
+      this.statements.deleteIfExpired.run(key, now);
       return undefined;
     }
     return { value: row.value, expiresAt: row.expires_at ?? undefined };
@@ -182,7 +201,15 @@ export class SqliteCacheStore implements KVStore {
       }
     }
     if (expiredKeys.length > 0) {
-      this.deleteMany(expiredKeys);
+      runSqliteTransaction(
+        this.database,
+        () => {
+          for (const expiredKey of expiredKeys) {
+            this.statements.deleteIfExpired.run(expiredKey, now);
+          }
+        },
+        "IMMEDIATE",
+      );
     }
     return keys.map((k) => byKey.get(k));
   }
@@ -243,15 +270,19 @@ export class SqliteCacheStore implements KVStore {
     const statement = this.database.prepare(
       `SELECT key, value, expires_at FROM "${this.table}" WHERE ${where}`,
     );
+    this.activeIterStatements.add(statement);
     try {
       for (const row of statement.iterate(...params) as Iterable<{
         key: string;
         value: string;
         expires_at: number | null;
       }>) {
+        if (this.closed) return;
         yield [row.key, { value: row.value, expiresAt: row.expires_at ?? undefined }];
+        if (this.closed) return;
       }
     } finally {
+      this.activeIterStatements.delete(statement);
       closeStatement(statement);
     }
   }
@@ -259,6 +290,8 @@ export class SqliteCacheStore implements KVStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    for (const stmt of this.activeIterStatements) closeStatement(stmt);
+    this.activeIterStatements.clear();
     for (const stmt of this.getManyChunkStmts.values()) closeStatement(stmt);
     this.getManyChunkStmts.clear();
     for (const stmt of this.deleteManyChunkStmts.values()) closeStatement(stmt);
@@ -266,6 +299,7 @@ export class SqliteCacheStore implements KVStore {
     closeStatement(this.statements?.get);
     closeStatement(this.statements?.upsert);
     closeStatement(this.statements?.delete);
+    closeStatement(this.statements?.deleteIfExpired);
     closeStatement(this.statements?.deleteByPrefix);
     this.database.close();
   }

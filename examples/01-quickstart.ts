@@ -29,9 +29,9 @@ console.log("delete:", await users.delete("u1")); // true
 console.log("delete again:", await users.delete("u1")); // false
 console.log("get after delete:", await users.get("u1")); // undefined
 
-// Setting `undefined` is a delete (KD-7).
+// Explicit delete is required — storing `undefined` throws KvdbSerializationError.
 await users.set("u2", { name: "Bo", email: "bo@example.com" });
-await users.set("u2", undefined as never);
-console.log("undefined-is-delete:", await users.exists("u2")); // false
+await users.delete("u2");
+console.log("explicit delete:", await users.exists("u2")); // false
 
 await db.close();

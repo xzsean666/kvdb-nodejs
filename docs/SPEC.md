@@ -321,14 +321,14 @@ await tokens.find({
 
 ## 16. 可靠任务队列系统 (Queue Subsystem)
 
-KVDB 内置专为生产环境设计的**可靠任务队列子系统 (Production-Grade Reliable Queue)**。基于已有的物理 Schema Table 引擎构建，零外部消息队列中间件依赖（无需 Redis、RabbitMQ 或 BullMQ），在保证极低运维负担的同时，提供严苛的金融级可靠性与高并发安全性。
+KVDB 内置轻量级**可靠任务队列子系统 (Lightweight Reliable Queue)**。基于已有的物理 Schema Table 引擎构建，零外部消息队列中间件依赖（无需 Redis、RabbitMQ 或 BullMQ），适合中小规模异步任务与后台调度场景（不替代 BullMQ 等专业分布式队列集群）。
 
 ### 16.1 设计目标与生产级特性
 
 1. **至少交付一次保证 (At-Least-Once Delivery)**：任务在被消费处理期间不会从存储中删除；通过租约锁定机制（Visibility Timeout）确保工作节点崩溃后任务自动复活重试。
-2. **零并发争抢与防重复消费 (Atomic Lease & Split-Brain Prevention)**：
-   - 多 Worker / 跨进程抢占任务时，基于 `Table.update` 底层物理锁（SQLite 立即独占锁 / Postgres `FOR UPDATE SKIP LOCKED` / Mongo CAS 乐观锁）原子性争抢候选任务并派发独占 `lockToken`。
-   - 任何 `ack`、`nack`、`heartbeat` 必须匹配有效的 `lockToken`，杜绝因网络延迟导致的双重消费或脏提交。
+2. **租约抢占与防重复提交 (Atomic Lease & Token Guard)**：
+   - 多 Worker / 跨进程抢占任务时，基于 `Table.update` 底层并发控制（SQLite 立即独占锁 / Postgres & MySQL 重试乐观锁 / Mongo CAS 乐观锁 / Redis Lua CAS）从候选任务窗口中争抢任务并派发独占 `lockToken`（当前未实现 `FOR UPDATE SKIP LOCKED`）。
+   - 任何 `ack`、`nack`、`heartbeat` 必须匹配有效的 `lockToken`，降低网络延迟导致的过期脏提交风险。
 3. **退避重试与死信队列 (Exponential Backoff & Dead-Letter Queue)**：
    - 支持固定延时（`fixed`）或指数退避（`exponential`）重试策略。
    - 超过 `maxAttempts` 后自动进入 `failed` 死信状态，记录错误堆栈，支持后期告警与人工重放。
@@ -593,7 +593,7 @@ const result = await db.idempotent(`pay:order:${orderId}`, async () => {
 
 ## 22. 分布式 Cron 定时任务调度器 (Distributed Cron Scheduler)
 
-基于持久化 `Queue` 扩展，标准 5 段 Cron 表达式解析，原生保证集群多节点 Exactly-Once 触发：
+基于持久化 `Queue` 扩展，标准 5 段 Cron 表达式解析，采用 **At-Least-Once + 基于 `jobId` 的尽力去重（Best-Effort Dedup）** 触发语义；使用服务端宿主本地时钟计算下一次触发时间，多节点部署建议统一 UTC 时区并保持 NTP 同步：
 
 ```ts
 const queue = db.queue("reports");

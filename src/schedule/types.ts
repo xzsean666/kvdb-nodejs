@@ -8,6 +8,11 @@ export interface ScheduleOptions extends JobOptions {
    * Optional custom identifier for the scheduled job. Defaults to job name.
    */
   jobId?: string;
+  /**
+   * Optional IANA timezone identifier (e.g. "UTC", "Asia/Shanghai") for cron schedule evaluation.
+   * Defaults to the runtime's local timezone when omitted.
+   */
+  timezone?: string;
 }
 
 export interface ScheduledJob<Payload = unknown> {

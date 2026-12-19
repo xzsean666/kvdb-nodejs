@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
-import { KvdbConnectionError, KvdbIdempotencyError } from "../core/errors.js";
+import { KvdbIdempotencyError, isWriteContentionError } from "../core/errors.js";
 import type { IdempotentOptions, IdempotencyRecord } from "./types.js";
 
 const DEFAULT_IDEMPOTENCY_TABLE = "_kvdb_idempotency";
@@ -20,6 +20,40 @@ function getErrorMessage(err: unknown): unknown {
     return (err as { message?: unknown }).message;
   }
   return undefined;
+}
+
+function assertFingerprintMatches(
+  record: IdempotencyRecord | undefined,
+  fingerprint: string | undefined,
+): void {
+  if (
+    record &&
+    record.status !== "rejected" &&
+    record.fingerprint !== undefined &&
+    record.fingerprint !== fingerprint
+  ) {
+    throw new KvdbIdempotencyError(
+      "Idempotency key reused with different request fingerprint",
+    );
+  }
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export class IdempotencyManager {
@@ -77,6 +111,10 @@ export class IdempotencyManager {
     const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
+    const fingerprint = options.fingerprint;
+    const strictLease = options.strictLease ?? true;
+    const signal = options.signal;
+
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
       throw new KvdbIdempotencyError("Idempotency ttlMs must be a positive finite number");
     }
@@ -86,13 +124,31 @@ export class IdempotencyManager {
     if (!Number.isFinite(retryIntervalMs) || retryIntervalMs <= 0) {
       throw new KvdbIdempotencyError("Idempotency retryIntervalMs must be a positive finite number");
     }
+    if (fingerprint !== undefined && typeof fingerprint !== "string") {
+      throw new KvdbIdempotencyError("Idempotency fingerprint must be a string");
+    }
+    if (signal?.aborted) {
+      throw new KvdbIdempotencyError(
+        `Idempotent execution for key "${key}" aborted`,
+        { cause: signal.reason },
+      );
+    }
+
     const targetTable = this.getTable(options.tableName);
     const pendingTtlMs = Math.max(ttlMs, timeoutMs + 5000);
     const startTime = Date.now();
 
     while (true) {
-      // 1. Fast read path: if already resolved, return immediately without write contention
+      if (signal?.aborted) {
+        throw new KvdbIdempotencyError(
+          `Idempotent execution for key "${key}" aborted`,
+          { cause: signal.reason },
+        );
+      }
+
+      // 1. Fast read path: if already resolved, verify fingerprint and return immediately
       const cached = await targetTable.get(key);
+      assertFingerprintMatches(cached, fingerprint);
       if (cached?.status === "resolved") {
         return cached.result as T;
       }
@@ -106,13 +162,18 @@ export class IdempotencyManager {
         await targetTable.update(
           key,
           (curr) => {
+            assertFingerprintMatches(curr, fingerprint);
             const now = Date.now();
+            const pendingRecord: IdempotencyRecord =
+              fingerprint !== undefined
+                ? { status: "pending", createdAt: now, claimToken, fingerprint }
+                : { status: "pending", createdAt: now, claimToken };
             if (!curr || curr.status === "rejected") {
-              return { status: "pending", createdAt: now, claimToken };
+              return pendingRecord;
             }
             // If another execution has been pending for longer than timeoutMs, assume abandoned/crashed
             if (curr.status === "pending" && now - curr.createdAt > timeoutMs) {
-              return { status: "pending", createdAt: now, claimToken };
+              return pendingRecord;
             }
             existingRecord = curr;
             throw IDEMPOTENT_BUSY;
@@ -122,9 +183,7 @@ export class IdempotencyManager {
         claimed = true;
       } catch (err: unknown) {
         if (err !== IDEMPOTENT_BUSY) {
-          const isContention =
-            err instanceof KvdbConnectionError && err.message.includes("write contention");
-          if (!isContention) {
+          if (!isWriteContentionError(err)) {
             throw err;
           }
         }
@@ -209,35 +268,63 @@ export class IdempotencyManager {
               if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
                 throw CLAIM_LOST;
               }
-              return {
-                status: "resolved",
-                result,
-                createdAt: Date.now(),
-              };
+              return fingerprint !== undefined
+                ? {
+                    status: "resolved",
+                    result,
+                    createdAt: Date.now(),
+                    fingerprint,
+                  }
+                : {
+                    status: "resolved",
+                    result,
+                    createdAt: Date.now(),
+                  };
             },
             { ttlMs },
           )
           .catch((err: unknown) => {
-            if (err !== CLAIM_LOST) throw err;
+            if (err === CLAIM_LOST) {
+              if (strictLease) {
+                throw new KvdbIdempotencyError(
+                  `Idempotency lease lost for key "${key}" before result could be persisted`,
+                );
+              }
+              return;
+            }
+            throw err;
           });
         return result;
       }
 
-      // 3. Competing caller path: if existing execution was resolved, return result
+      // 3. Competing caller path: verify fingerprint and return if already resolved
+      assertFingerprintMatches(existingRecord, fingerprint);
       if (existingRecord?.status === "resolved") {
         return existingRecord.result as T;
       }
 
-      // 4. Poll until the active execution resolves, fails, becomes stale, or times out
+      // 4. Poll with jitter until the active execution resolves, fails, becomes stale, aborts, or times out
       while (Date.now() - startTime < timeoutMs) {
+        if (signal?.aborted) {
+          throw new KvdbIdempotencyError(
+            `Idempotent execution for key "${key}" aborted`,
+            { cause: signal.reason },
+          );
+        }
         const remaining = timeoutMs - (Date.now() - startTime);
         if (remaining <= 0) break;
-        const nextSleep = Math.min(retryIntervalMs, remaining);
-        if (nextSleep > 0) {
-          await new Promise((resolve) => setTimeout(resolve, nextSleep));
+        const jitteredInterval = retryIntervalMs * (Math.random() * 0.5 + 0.75);
+        const nextSleep = Math.min(jitteredInterval, remaining);
+        await sleepWithAbort(nextSleep, signal);
+        if (signal?.aborted) {
+          throw new KvdbIdempotencyError(
+            `Idempotent execution for key "${key}" aborted`,
+            { cause: signal.reason },
+          );
         }
 
         const pollRec = await targetTable.get(key);
+        assertFingerprintMatches(pollRec, fingerprint);
         if (pollRec?.status === "resolved") {
           return pollRec.result as T;
         }

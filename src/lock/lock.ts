@@ -2,32 +2,53 @@
 import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
-import { KvdbConnectionError, KvdbLockError } from "../core/errors.js";
-import type { LockHandle, LockOptions, LockRecord } from "./types.js";
+import { KvdbLockError, isWriteContentionError } from "../core/errors.js";
+import type { LockHandle, LockLossReason, LockOptions, LockRecord } from "./types.js";
 
 const DEFAULT_LOCK_TABLE = "_kvdb_locks";
 const DEFAULT_TTL_MS = 10_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 5_000;
 const DEFAULT_RETRY_INTERVAL_MS = 100;
+// Retain released/expired lock metadata long enough for monotonic fencing tokens
+// to survive lease expiry and handoffs without growing unbounded forever.
+const FENCING_RETENTION_MS = 86_400_000;
 
 const LOCK_BUSY = Symbol("kvdb.lock.busy");
 const LOCK_NOT_OWNER = Symbol("kvdb.lock.notOwner");
 const LOCK_LOST = Symbol("kvdb.lock.lost");
 
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export class LockManager {
-  private readonly db: KVDB;
   private readonly lockTable: Table<LockRecord>;
   private readonly metrics: KVDB["metrics"];
+  // Fallback monotonic sequence for native Redis 1-RTT lock fast-path (nativeAcquireLock returns boolean only).
+  private localRedisFencingSeq = 0;
 
   constructor(db: KVDB, tableName: string = DEFAULT_LOCK_TABLE) {
-    this.db = db;
     this.lockTable = db.table<LockRecord>(tableName, { autoBatch: false, cache: false, internal: true });
     this.metrics = db.metrics;
   }
 
   /**
    * Acquire a distributed lock. Returns a `LockHandle` if acquired, or `null`
-   * if the lock could not be obtained within `waitTimeoutMs`.
+   * if the lock could not be obtained within `waitTimeoutMs` or `options.signal` aborted.
    */
   async acquireLock(key: string, options: LockOptions = {}): Promise<LockHandle | null> {
     const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
@@ -45,6 +66,11 @@ export class LockManager {
       throw new KvdbLockError("Lock retryIntervalMs must be a positive finite number");
     }
 
+    if (options.signal?.aborted) {
+      this.metrics.recordLock(false, false);
+      return null;
+    }
+
     const token = randomUUID();
     const startTime = Date.now();
     let contended = false;
@@ -55,18 +81,26 @@ export class LockManager {
     const physKey = useNativeRedis ? this.lockTable.resolvePhysicalKey(key) : "";
 
     while (true) {
+      if (options.signal?.aborted) {
+        this.metrics.recordLock(false, contended);
+        return null;
+      }
+
       const now = Date.now();
       let acquired = false;
       let acquiredAt = now;
       let expiresAt = now + ttlMs;
+      let fencingToken = 0;
 
       if (useNativeRedis) {
         acquired = await driver.nativeAcquireLock!(physKey, token, ttlMs);
         if (acquired) {
           acquiredAt = Date.now();
           expiresAt = acquiredAt + ttlMs;
+          fencingToken = ++this.localRedisFencingSeq;
         }
       } else {
+        const recordTtlMs = Math.max(ttlMs * 2, FENCING_RETENTION_MS);
         try {
           await this.lockTable.update(
             key,
@@ -78,20 +112,24 @@ export class LockManager {
               }
               acquiredAt = currentTime;
               expiresAt = currentTime + ttlMs;
+              const prevFence =
+                curr && typeof curr.fencingToken === "number" && Number.isFinite(curr.fencingToken)
+                  ? curr.fencingToken
+                  : 0;
+              fencingToken = prevFence + 1;
               return {
                 token,
                 acquiredAt: currentTime,
                 expiresAt,
+                fencingToken,
               };
             },
-            { upsert: true, ttlMs },
+            { upsert: true, ttlMs: recordTtlMs },
           );
           acquired = true;
         } catch (err: unknown) {
           if (err !== LOCK_BUSY) {
-            const isContention =
-              err instanceof KvdbConnectionError && err.message.includes("write contention");
-            if (!isContention) {
+            if (!isWriteContentionError(err)) {
               throw err;
             }
           }
@@ -101,8 +139,34 @@ export class LockManager {
       if (acquired) {
         this.metrics.recordLock(true, contended);
         let active = true;
+        let lost = false;
         let heartbeatTimer: NodeJS.Timeout | undefined;
         let extendQueue: Promise<boolean> = Promise.resolve(true);
+        const abortController = new AbortController();
+
+        const markLost = (reason: LockLossReason, err?: unknown): void => {
+          if (lost) return;
+          lost = true;
+          active = false;
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = undefined;
+          }
+          if (!abortController.signal.aborted) {
+            const abortErr =
+              err instanceof Error
+                ? err
+                : new KvdbLockError(`Lock "${key}" lost (${reason})`);
+            abortController.abort(abortErr);
+          }
+          if (options.onLost) {
+            try {
+              options.onLost(reason, err);
+            } catch {
+              // Isolate user callback errors from heartbeat/extend teardown
+            }
+          }
+        };
 
         const release = async (): Promise<boolean> => {
           if (!active) return false;
@@ -111,7 +175,7 @@ export class LockManager {
             clearInterval(heartbeatTimer);
             heartbeatTimer = undefined;
           }
-          // Wait for any in-flight extend to settle before deleting/releasing the lock
+          // Wait for any in-flight extend to settle before releasing the lock
           await extendQueue.catch(() => false);
 
           if (useNativeRedis) {
@@ -122,30 +186,29 @@ export class LockManager {
             }
           }
 
-          if (driver.transaction) {
-            try {
-              return await this.db.transaction(async () => {
-                const curr = await this.lockTable.get(key);
-                if (!curr || curr.token !== token) {
-                  return false;
-                }
-                return this.lockTable.delete(key);
-              });
-            } catch {
-              return false;
-            }
-          }
-
           try {
+            // Preserve fencingToken as a tombstone with expiresAt: 0 so subsequent
+            // acquisitions keep monotonically increasing fencing tokens per key.
             await this.lockTable.update(
               key,
               (curr) => {
-                if (curr && curr.token === token) {
-                  return { ...curr, expiresAt: 0 };
+                const nowTime = Date.now();
+                if (
+                  curr &&
+                  curr.token === token &&
+                  typeof curr.expiresAt === "number" &&
+                  curr.expiresAt > nowTime
+                ) {
+                  return {
+                    token: "",
+                    acquiredAt: curr.acquiredAt,
+                    expiresAt: 0,
+                    fencingToken: curr.fencingToken ?? fencingToken,
+                  };
                 }
                 throw LOCK_NOT_OWNER;
               },
-              { ttlMs: 1 },
+              { ttlMs: Math.max(ttlMs * 2, FENCING_RETENTION_MS) },
             );
             return true;
           } catch {
@@ -168,57 +231,53 @@ export class LockManager {
                 }
                 return false;
               }
-              active = false;
-              if (heartbeatTimer) {
-                clearInterval(heartbeatTimer);
-                heartbeatTimer = undefined;
+              if (active) {
+                const reason: LockLossReason = Date.now() >= expiresAt ? "expired" : "stolen";
+                markLost(reason);
               }
               return false;
-            } catch {
-              if (Date.now() >= expiresAt) {
-                active = false;
-                if (heartbeatTimer) {
-                  clearInterval(heartbeatTimer);
-                  heartbeatTimer = undefined;
-                }
+            } catch (err: unknown) {
+              if (active && Date.now() >= expiresAt) {
+                markLost("error", err);
               }
               return false;
             }
           }
 
           let committedExp = expiresAt;
-          let lockLost = false;
+          let lossReason: LockLossReason | undefined;
           try {
             await this.lockTable.update(
               key,
               (curr) => {
                 const nowTime = Date.now();
-                if (
-                  active &&
-                  curr &&
-                  curr.token === token &&
-                  typeof curr.expiresAt === "number" &&
-                  curr.expiresAt > nowTime
-                ) {
-                  committedExp = nowTime + additionalTtlMs;
-                  return { ...curr, expiresAt: committedExp };
+                if (!active) {
+                  throw LOCK_LOST;
                 }
-                lockLost = true;
-                throw LOCK_LOST;
+                if (!curr || curr.token !== token) {
+                  lossReason = "stolen";
+                  throw LOCK_LOST;
+                }
+                if (typeof curr.expiresAt !== "number" || curr.expiresAt <= nowTime) {
+                  lossReason = "expired";
+                  throw LOCK_LOST;
+                }
+                committedExp = nowTime + additionalTtlMs;
+                return { ...curr, expiresAt: committedExp };
               },
-              { ttlMs: additionalTtlMs },
+              { ttlMs: Math.max(additionalTtlMs * 2, FENCING_RETENTION_MS) },
             );
             if (!active) {
               return false;
             }
             expiresAt = Math.max(expiresAt, committedExp);
             return true;
-          } catch {
-            if (lockLost || Date.now() >= expiresAt) {
-              active = false;
-              if (heartbeatTimer) {
-                clearInterval(heartbeatTimer);
-                heartbeatTimer = undefined;
+          } catch (err: unknown) {
+            if (active) {
+              if (err === LOCK_LOST && lossReason) {
+                markLost(lossReason);
+              } else if (Date.now() >= expiresAt) {
+                markLost("error", err);
               }
             }
             return false;
@@ -258,10 +317,12 @@ export class LockManager {
         const handle: LockHandle = {
           key,
           token,
+          fencingToken,
           acquiredAt,
           get expiresAt() {
             return expiresAt;
           },
+          signal: abortController.signal,
           extend,
           release,
           async [Symbol.asyncDispose]() {
@@ -280,9 +341,7 @@ export class LockManager {
       }
 
       const nextSleep = Math.min(retryIntervalMs, waitTimeoutMs - elapsed);
-      if (nextSleep > 0) {
-        await new Promise((resolve) => setTimeout(resolve, nextSleep));
-      }
+      await sleepWithAbort(nextSleep, options.signal);
     }
   }
 
@@ -293,11 +352,17 @@ export class LockManager {
    */
   async withLock<T>(
     key: string,
-    fn: (handle: LockHandle) => Promise<T>,
+    fn: (handle: LockHandle) => Promise<T> | T,
     options: LockOptions = {},
   ): Promise<T> {
     const handle = await this.acquireLock(key, options);
     if (!handle) {
+      if (options.signal?.aborted) {
+        throw new KvdbLockError(
+          `Lock acquisition for key "${key}" aborted`,
+          { cause: options.signal.reason },
+        );
+      }
       const waitTimeoutMs = options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
       throw new KvdbLockError(
         `Failed to acquire lock for key "${key}" within ${waitTimeoutMs}ms`,

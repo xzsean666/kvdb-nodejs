@@ -24,7 +24,7 @@ import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parsePath } from "../../query/parser.js";
 import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
 import { PostgresDialect } from "./dialect.js";
-import { expiresAtFromTtl } from "../../core/expiry.js";
+import { expiresAtFromTtl, isImmediateExpiryTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
 import {
@@ -43,8 +43,17 @@ import {
   schemaTableName,
 } from "../shared/schema-helpers.js";
 import { streamSqlCursor } from "../shared/sql-cursor.js";
-import { purgeRegisteredSqlTables, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
-import { PostgresSchemaTable, pgType, pgDefault } from "./postgres-schema-table.js";
+import {
+  SavepointQueue,
+  purgeRegisteredSqlTables,
+  runWithAsyncSavepoint,
+} from "../shared/sql-driver-utils.js";
+import {
+  PostgresSchemaTable,
+  pgType,
+  pgDefault,
+  type PostgresTxFrame,
+} from "./postgres-schema-table.js";
 
 
 const PROVIDER: ProviderName = "postgres";
@@ -135,8 +144,7 @@ export class PostgresDriver implements Driver {
   readonly provider = PROVIDER;
   readonly capabilities = CAPABILITIES;
   private readonly dialect = new PostgresDialect("value");
-  private readonly txContext = new AsyncLocalStorage<PoolClient>();
-  private readonly nestedTxChains = new WeakMap<PoolClient, Promise<void>>();
+  private readonly txContext = new AsyncLocalStorage<PostgresTxFrame>();
 
   constructor(
     private readonly pool: Pool,
@@ -148,7 +156,7 @@ export class PostgresDriver implements Driver {
   }
 
   private get queryable(): Pick<Pool, "query"> {
-    return this.txContext.getStore() ?? this.pool;
+    return this.txContext.getStore()?.client ?? this.pool;
   }
 
   private async runInTransaction<T>(
@@ -157,24 +165,28 @@ export class PostgresDriver implements Driver {
   ): Promise<T> {
     const existing = this.txContext.getStore();
     if (existing) {
-      const runNested = () =>
-        runWithAsyncSavepoint((sql) => existing.query(sql), "kvdb_sp", () => fn(existing));
-      const prevChain = this.nestedTxChains.get(existing) ?? Promise.resolve();
-      const nextChain = prevChain.then(runNested, runNested);
-      this.nestedTxChains.set(
-        existing,
-        nextChain.then(
-          () => undefined,
-          () => undefined,
+      return existing.savepointQueue.run(() =>
+        runWithAsyncSavepoint(
+          (sql) => existing.client.query(sql),
+          "kvdb_sp",
+          () =>
+            bindContext
+              ? this.txContext.run(
+                  { client: existing.client, savepointQueue: new SavepointQueue() },
+                  () => fn(existing.client),
+                )
+              : fn(existing.client),
         ),
       );
-      return nextChain;
     }
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
       const res = bindContext
-        ? await this.txContext.run(client, () => fn(client))
+        ? await this.txContext.run(
+            { client, savepointQueue: new SavepointQueue() },
+            () => fn(client),
+          )
         : await fn(client);
       await client.query("COMMIT");
       return res;
@@ -255,6 +267,12 @@ export class PostgresDriver implements Driver {
           }
         }
         const next = mutate(current);
+        if (isImmediateExpiryTtl(next.ttlMs)) {
+          if (current !== undefined) {
+            await client.query(`DELETE FROM "${this.table}" WHERE "key" = $1`, [key]);
+          }
+          return true;
+        }
         const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now) ?? null;
 
         if (current !== undefined) {
@@ -275,7 +293,10 @@ export class PostgresDriver implements Driver {
       });
       if (done) return;
     }
-    throw new KvdbConnectionError(`update("${key}") exceeded ${MAX_INSERT_RACE_ATTEMPTS} insert contention retries`);
+    throw new KvdbConnectionError(
+      `update("${key}") exceeded ${MAX_INSERT_RACE_ATTEMPTS} insert contention retries`,
+      { detailCode: "WRITE_CONTENTION" },
+    );
   }
 
   async has(key: string): Promise<boolean> {
@@ -588,7 +609,7 @@ export class PostgresDriver implements Driver {
       if (!existing) {
         const pkSql = `"${norm.primaryKey.name}" ${norm.primaryKey.type === "integer" ? "BIGINT PRIMARY KEY" : "TEXT PRIMARY KEY"}`;
         const definitions = Object.entries(norm.keys)
-          .map(([column, definition]) => `"${column}" ${pgType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined ? ` DEFAULT ${pgDefault(definition.default)}` : ""}`)
+          .map(([column, definition]) => `"${column}" ${pgType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined ? ` DEFAULT ${pgDefault(definition.default, definition.type === "json")}` : ""}`)
           .join(",\n");
         const tsDefs = norm.timestamps !== false ? ',\n          "created_at" BIGINT NOT NULL,\n          "updated_at" BIGINT NOT NULL' : '';
         await exec.query(`
@@ -644,8 +665,8 @@ export class PostgresDriver implements Driver {
     await this.pool.query(`DROP TABLE IF EXISTS "${physical}" CASCADE`);
     try {
       await this.pool.query("DELETE FROM kvdb_schema_registry WHERE logical_name = $1", [name]);
-    } catch {
-      // Ignore if registry table does not exist
+    } catch (err) {
+      if (!isMissingRelationError(err)) throw err;
     }
   }
 

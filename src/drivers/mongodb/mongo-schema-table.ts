@@ -6,8 +6,8 @@ import type { SchemaTableDriver, UpdateResult } from "../types.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileMongoFilter, compileMongoSort } from "./compiler.js";
 import { buildMongoDocProjection } from "../../query/projection.js";
-import { expiresAtFromTtl } from "../../core/expiry.js";
-import { deserialize, serializeFast } from "../../core/serializer.js";
+import { expiresAtFromTtl, isImmediateExpiryTtl } from "../../core/expiry.js";
+import { deserialize, serialize, serializeFast, stableStringify } from "../../core/serializer.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { assertPrimitiveKey } from "../../core/table-mutations.js";
 import {
@@ -37,22 +37,78 @@ export function mongoErrorCode(err: unknown): number | undefined {
   return typeof code === "number" ? code : undefined;
 }
 
+function canonicalizeJsonColumn(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  return deserialize(serialize(value));
+}
+
+function mongoScalarType(def: KeyDefinition | undefined): string | undefined {
+  switch (def?.type) {
+    case "string":
+      return "string";
+    case "integer":
+    case "number":
+      return "number";
+    case "boolean":
+      return "bool";
+    default:
+      return undefined;
+  }
+}
+
+export function buildMongoUniquePartialFilter(
+  keys: string[],
+  schemaKeys: Record<string, KeyDefinition>,
+  pkName?: string,
+): Record<string, unknown> | undefined {
+  const clauses: Record<string, unknown>[] = [];
+  for (const k of keys) {
+    if (pkName && k === pkName) continue;
+    const def = Object.hasOwn(schemaKeys, k) ? schemaKeys[k] : undefined;
+    if (!def || def.nullable === false) continue;
+    const scalarType = mongoScalarType(def);
+    if (scalarType) {
+      clauses.push({ [k]: { $type: scalarType } });
+    }
+    // Note: MongoDB `partialFilterExpression` forbids `$or` and `$type: [...]`,
+    // so arbitrary multi-type `json` columns cannot safely use a partial filter.
+  }
+  if (clauses.length === 0) return undefined;
+  if (clauses.length === 1) return clauses[0];
+  return { $and: clauses };
+}
+
 export async function createMongoIndexSafe(
   collection: Collection<SchemaDocument>,
   indexSpec: Record<string, 1 | -1>,
-  options: { name: string; unique?: boolean },
+  options: { name: string; unique?: boolean; partialFilterExpression?: Record<string, unknown> },
 ): Promise<void> {
+  const createOpts: {
+    name: string;
+    unique: boolean;
+    partialFilterExpression?: Record<string, unknown>;
+  } = {
+    unique: Boolean(options.unique),
+    name: options.name,
+  };
+  if (options.partialFilterExpression) {
+    createOpts.partialFilterExpression = options.partialFilterExpression;
+  }
   try {
-    await collection.createIndex(indexSpec, {
-      unique: Boolean(options.unique),
-      name: options.name,
-    });
+    await collection.createIndex(indexSpec, createOpts);
   } catch (err: unknown) {
     const code = mongoErrorCode(err);
     if (code !== 85 && code !== 86) {
       throw err;
     }
-    if (await hasMatchingMongoIndex(collection, indexSpec, Boolean(options.unique))) {
+    if (
+      await hasMatchingMongoIndex(
+        collection,
+        indexSpec,
+        Boolean(options.unique),
+        options.partialFilterExpression,
+      )
+    ) {
       return;
     }
     throw err;
@@ -63,6 +119,7 @@ async function hasMatchingMongoIndex(
   collection: Collection<SchemaDocument>,
   indexSpec: Record<string, 1 | -1>,
   unique: boolean,
+  partialFilterExpression?: Record<string, unknown>,
 ): Promise<boolean> {
   if (typeof (collection as { indexes?: unknown }).indexes !== "function") {
     return false;
@@ -70,6 +127,9 @@ async function hasMatchingMongoIndex(
   try {
     const existing = await collection.indexes();
     const targetEntries = Object.entries(indexSpec);
+    const targetPartial = partialFilterExpression
+      ? stableStringify(partialFilterExpression)
+      : undefined;
     return existing.some((idx) => {
       const idxKey = idx.key as Record<string, unknown> | undefined;
       if (!idxKey) return false;
@@ -79,7 +139,11 @@ async function hasMatchingMongoIndex(
         idxEntries.every(
           ([k, v], i) => k === targetEntries[i]![0] && v === targetEntries[i]![1],
         );
-      return sameKey && Boolean(idx.unique) === unique;
+      if (!sameKey || Boolean(idx.unique) !== unique) return false;
+      const existingPartial = idx.partialFilterExpression
+        ? stableStringify(idx.partialFilterExpression)
+        : undefined;
+      return existingPartial === targetPartial;
     });
   } catch {
     return false;
@@ -167,7 +231,8 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
 
     for (const [name, def] of Object.entries(this.secondaryKeys)) {
       const val = columns[name];
-      docToSet[name] = val === undefined ? applyMissingColumnDefault(def) : val;
+      const resolvedVal = val === undefined ? applyMissingColumnDefault(def) : val;
+      docToSet[name] = def.type === "json" ? canonicalizeJsonColumn(resolvedVal) : resolvedVal;
     }
 
     const sOpts = this.sessionOpts();
@@ -219,7 +284,8 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       }
       for (const [name, def] of Object.entries(this.secondaryKeys)) {
         const val = item.columns[name];
-        docToSet[name] = val === undefined ? applyMissingColumnDefault(def) : val;
+        const resolvedVal = val === undefined ? applyMissingColumnDefault(def) : val;
+        docToSet[name] = def.type === "json" ? canonicalizeJsonColumn(resolvedVal) : resolvedVal;
       }
       const update = {
         $set: docToSet,
@@ -308,11 +374,13 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       throw new KvdbConfigError(`Unknown key: ${keyName}`);
     }
 
+    const def = this.secondaryKeys[keyName]!;
+    const rawQueryVal = def.type === "json" ? canonicalizeJsonColumn(keyValue) : keyValue;
     const isOperator =
-      keyValue !== null &&
-      typeof keyValue === "object" &&
-      Object.keys(keyValue as object).some((k) => k.startsWith("$"));
-    const queryVal = isOperator ? { $eq: keyValue } : keyValue;
+      rawQueryVal !== null &&
+      typeof rawQueryVal === "object" &&
+      Object.keys(rawQueryVal as object).some((k) => k.startsWith("$"));
+    const queryVal = isOperator ? { $eq: rawQueryVal } : rawQueryVal;
 
     const sOpts = this.sessionOpts();
     const keyFilter: Filter<SchemaDocument> = { [keyName]: queryVal };
@@ -370,6 +438,26 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
         }
       }
       const next = mutate(current);
+      if (isImmediateExpiryTtl(next.ttlMs)) {
+        if (doc === null) return;
+        const delFilter: Filter<SchemaDocument> = {
+          _id: key,
+          value: doc.value,
+          expiresAt: doc.expiresAt ?? null,
+          _v: doc._v !== undefined ? doc._v : { $exists: false },
+        };
+        const delResult = sOpts
+          ? await this.collection.deleteOne(delFilter, sOpts)
+          : await this.collection.deleteOne(delFilter);
+        if (delResult.deletedCount === 1) return;
+        if (sOpts) {
+          throw new KvdbConnectionError(
+            `updateRecord("${key}") encountered write conflict inside transaction`,
+            { detailCode: "WRITE_CONTENTION" },
+          );
+        }
+        continue;
+      }
       const docToSet: Record<string, unknown> = {
         _id: key,
         value: next.value,
@@ -390,7 +478,8 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
             : {};
       for (const [name, def] of Object.entries(this.secondaryKeys)) {
         const val = cols[name];
-        docToSet[name] = val === undefined ? applyMissingColumnDefault(def) : val;
+        const resolvedVal = val === undefined ? applyMissingColumnDefault(def) : val;
+        docToSet[name] = def.type === "json" ? canonicalizeJsonColumn(resolvedVal) : resolvedVal;
       }
       if (doc === null) {
         if (typeof (this.collection as { insertOne?: unknown }).insertOne === "function") {
@@ -443,11 +532,15 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
         : await this.collection.updateOne(filter, updateDoc);
       if (result.matchedCount === 1) return;
       if (sOpts) {
-        throw new KvdbConnectionError(`updateRecord("${key}") encountered write conflict inside transaction`);
+        throw new KvdbConnectionError(
+          `updateRecord("${key}") encountered write conflict inside transaction`,
+          { detailCode: "WRITE_CONTENTION" },
+        );
       }
     }
     throw new KvdbConnectionError(
       `updateRecord("${key}") exceeded ${MAX_UPDATE_ATTEMPTS} attempts under write contention`,
+      { detailCode: "WRITE_CONTENTION" },
     );
   }
 
@@ -502,10 +595,22 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     const filter = { $and: conditions };
     const sOpts = this.sessionOpts();
     const docProjection = buildMongoDocProjection(options.select, Object.keys(this.secondaryKeys));
-    const findOpts = docProjection
+    const effectiveProjection = docProjection
+      ? {
+          ...docProjection,
+          value: {
+            $cond: {
+              if: { $eq: [{ $type: "$doc" }, "object"] },
+              then: "$$REMOVE",
+              else: "$value",
+            },
+          },
+        }
+      : undefined;
+    const findOpts = effectiveProjection
       ? sOpts
-        ? { projection: docProjection, ...sOpts }
-        : { projection: docProjection }
+        ? { projection: effectiveProjection, ...sOpts }
+        : { projection: effectiveProjection }
       : sOpts;
     let cursor = findOpts ? this.collection.find(filter, findOpts) : this.collection.find(filter);
     if (options.sort && options.sort.length > 0) cursor = cursor.sort(compileMongoSort(options.sort));
@@ -514,9 +619,11 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     const mapDoc = (doc: SchemaDocument) => ({
       key: this.parsePk(doc._id),
       value: docProjection
-        ? doc.doc !== undefined
-          ? serializeFast(doc.doc)
-          : (doc.value ?? "{}")
+        ? doc.value !== undefined
+          ? doc.value
+          : doc.doc !== undefined
+            ? serializeFast(doc.doc)
+            : "{}"
         : doc.value,
       columns: this.extractColumns(doc),
     });
@@ -602,7 +709,11 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     const sOpts = this.sessionOpts();
     if (definition.default !== undefined) {
       const filter: Filter<SchemaDocument> = { [name]: { $exists: false } };
-      const update: UpdateFilter<SchemaDocument> = { $set: { [name]: definition.default } };
+      const defaultVal =
+        definition.type === "json"
+          ? canonicalizeJsonColumn(definition.default)
+          : definition.default;
+      const update: UpdateFilter<SchemaDocument> = { $set: { [name]: defaultVal } };
       if (sOpts) await this.collection.updateMany(filter, update, sOpts);
       else await this.collection.updateMany(filter, update);
     }
@@ -610,12 +721,19 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     if (definition.index) {
       const idxOpts = typeof definition.index === "object" ? definition.index : {};
       const idxName = safeIndexName(idxOpts.name ?? `${this.physicalName}_${name}_idx`);
+      const partialFilterExpression = idxOpts.unique
+        ? buildMongoUniquePartialFilter([name], { ...this.secondaryKeys, [name]: definition }, this.pkName)
+        : undefined;
       // Do not attach session to createIndex: MongoDB disallows createIndex on existing
       // collections inside multi-document transactions on many server versions/configs.
       await createMongoIndexSafe(
         this.collection,
         { [name]: 1 },
-        { unique: Boolean(idxOpts.unique), name: idxName },
+        {
+          unique: Boolean(idxOpts.unique),
+          name: idxName,
+          ...(partialFilterExpression ? { partialFilterExpression } : {}),
+        },
       );
     }
 
@@ -631,10 +749,14 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     const cols = definition.keys;
     const idxName = safeIndexName(definition.name ?? `${this.physicalName}_${cols.join("_")}_idx`);
     const indexSpec = Object.fromEntries(cols.map((k) => [k, 1 as const]));
+    const partialFilterExpression = definition.unique
+      ? buildMongoUniquePartialFilter(cols, this.secondaryKeys, this.pkName)
+      : undefined;
     // Do not attach session to createIndex (see addKey note).
     await createMongoIndexSafe(this.collection, indexSpec, {
       unique: Boolean(definition.unique),
       name: idxName,
+      ...(partialFilterExpression ? { partialFilterExpression } : {}),
     });
 
     await this.persistEvolvedSchema(
@@ -698,11 +820,13 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       if (sOpts) {
         throw new KvdbConnectionError(
           `Concurrent schema update conflict for table "${this.logicalName}" inside transaction`,
+          { detailCode: "WRITE_CONTENTION" },
         );
       }
     }
     throw new KvdbConnectionError(
       `Exceeded ${MAX_SCHEMA_UPDATE_ATTEMPTS} retries updating schema registry for table "${this.logicalName}"`,
+      { detailCode: "WRITE_CONTENTION" },
     );
   }
 

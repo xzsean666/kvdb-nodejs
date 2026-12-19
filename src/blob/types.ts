@@ -8,6 +8,8 @@ export interface BlobMeta {
   readonly contentType?: string;
   readonly createdAt: number;
   readonly version?: string;
+  /** SHA-256 hex digest of the full blob payload. */
+  readonly checksum?: string;
 }
 
 export interface BlobOptions {

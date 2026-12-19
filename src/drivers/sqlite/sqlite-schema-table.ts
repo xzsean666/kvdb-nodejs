@@ -549,7 +549,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
         () => {
           const colSql = `${quoteIdent(name)} ${sqliteType(definition.type)}${
             definition.nullable === false ? " NOT NULL" : ""
-          }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default)}` : ""}`;
+          }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default, { isJsonColumn: definition.type === "json" })}` : ""}`;
           this.database.exec(`ALTER TABLE ${quoteIdent(this.table)} ADD COLUMN ${colSql}`);
 
           if (definition.index) {
@@ -674,7 +674,7 @@ export function createSqliteSchemaTableDdl(
       ([column, definition]) =>
         `${quoteIdent(column)} ${sqliteType(definition.type)}${
           definition.nullable === false ? " NOT NULL" : ""
-        }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default)}` : ""}`,
+        }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default, { isJsonColumn: definition.type === "json" })}` : ""}`,
     )
     .join(",\n");
   const tsDefs =

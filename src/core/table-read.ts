@@ -353,56 +353,33 @@ export async function* streamRawEntries<Value, Columns extends Record<string, un
   await host.flushPendingBatchIfAny();
   const selectPaths = parseSelectPaths(query.select);
   const filterSoftDeleted = host.softDeleteEnabled && !query.includeDeleted;
-  const needsPostPagination =
-    filterSoftDeleted && (query.limit !== undefined || query.offset !== undefined);
-  const effectiveQuery = needsPostPagination
-    ? {
-        where: query.where,
-        keys: query.keys,
-        sort: query.sort,
-        includeDeleted: query.includeDeleted,
-        select: query.select,
-        yieldEvery: query.yieldEvery,
-      }
-    : query;
-  const offset = needsPostPagination ? (query.offset ?? 0) : 0;
-  const limit = needsPostPagination ? query.limit : undefined;
-  let skipped = 0;
-  let yielded = 0;
 
   const schema = await host.schemaDriver();
   if (schema) {
     const { whereNode, findOpts } = await prepareSchemaQuery(
-      effectiveQuery,
+      query,
       schema.schema,
       host.softDeleteEnabled,
       host.namespace,
       host.hooks,
     );
+    const effectiveWhere = filterSoftDeleted ? withNotSoftDeleted(whereNode) : whereNode;
     const iterable = schema.findCursor
-      ? schema.findCursor(whereNode, findOpts)
-      : await schema.find(whereNode, findOpts);
+      ? schema.findCursor(effectiveWhere, findOpts)
+      : await schema.find(effectiveWhere, findOpts);
     for await (const row of iterable) {
       const val = deserialize<Value>(row.value);
       if (filterSoftDeleted && isSoftDeletedValue(val)) continue;
-      if (needsPostPagination && skipped < offset) {
-        skipped++;
-        continue;
-      }
       yield {
         key: row.key,
         keys: row.columns as Partial<Columns>,
         value: projectValue(val, selectPaths),
       };
-      if (needsPostPagination) {
-        yielded++;
-        if (limit !== undefined && yielded >= limit) break;
-      }
     }
     if (host.hooks.has("afterQuery")) {
       await host.hooks.run("afterQuery", {
         namespace: host.namespace,
-        where: whereNode,
+        where: effectiveWhere,
         options: findOpts,
       });
     }
@@ -411,35 +388,28 @@ export async function* streamRawEntries<Value, Columns extends Record<string, un
 
   const driver = await host.getDriver();
   const parsed = await prepareKvQuery(
-    effectiveQuery,
+    query,
     host.softDeleteEnabled,
     host.namespace,
     host.hooks,
   );
+  const effectiveWhere = filterSoftDeleted ? withNotSoftDeleted(parsed.where) : parsed.where;
   const prefix = namespacePrefix(host.scope);
   const iterable = driver.findCursor
-    ? driver.findCursor(parsed.where, parsed.options, prefix)
-    : await driver.find(parsed.where, parsed.options, prefix);
+    ? driver.findCursor(effectiveWhere, parsed.options, prefix)
+    : await driver.find(effectiveWhere, parsed.options, prefix);
   recordAutoIndexPaths(host, driver, parsed.where, parsed.options?.sort);
   for await (const entry of iterable) {
     const val = deserialize<Value>(entry.value);
     if (filterSoftDeleted && isSoftDeletedValue(val)) continue;
-    if (needsPostPagination && skipped < offset) {
-      skipped++;
-      continue;
-    }
     yield {
       key: toUserKey(host.scope, entry.key),
       keys: {} as Partial<Columns>,
       value: projectValue(val, selectPaths),
     };
-    if (needsPostPagination) {
-      yielded++;
-      if (limit !== undefined && yielded >= limit) break;
-    }
   }
   if (host.hooks.has("afterQuery")) {
-    await host.hooks.run("afterQuery", parsed);
+    await host.hooks.run("afterQuery", { ...parsed, where: effectiveWhere });
   }
 }
 
@@ -449,14 +419,6 @@ export async function runRawQuery<Value, Columns extends Record<string, unknown>
 ): Promise<PhysicalRecord<Columns, Value>[]> {
   const selectPaths = parseSelectPaths(query.select);
   const filterSoftDeleted = host.softDeleteEnabled && !query.includeDeleted;
-  const needsPostPagination =
-    filterSoftDeleted && (query.limit !== undefined || query.offset !== undefined);
-
-  if (needsPostPagination) {
-    const collected: PhysicalRecord<Columns, Value>[] = [];
-    for await (const rec of streamRawEntries<Value, Columns>(host, query)) collected.push(rec);
-    return collected;
-  }
 
   const schema = await host.schemaDriver();
   let records: PhysicalRecord<Columns, Value>[];
@@ -468,11 +430,12 @@ export async function runRawQuery<Value, Columns extends Record<string, unknown>
       host.namespace,
       host.hooks,
     );
-    const rows = await schema.find(whereNode, findOpts);
+    const effectiveWhere = filterSoftDeleted ? withNotSoftDeleted(whereNode) : whereNode;
+    const rows = await schema.find(effectiveWhere, findOpts);
     if (host.hooks.has("afterQuery")) {
       await host.hooks.run("afterQuery", {
         namespace: host.namespace,
-        where: whereNode,
+        where: effectiveWhere,
         options: findOpts,
       });
     }
@@ -489,13 +452,14 @@ export async function runRawQuery<Value, Columns extends Record<string, unknown>
       host.namespace,
       host.hooks,
     );
+    const effectiveWhere = filterSoftDeleted ? withNotSoftDeleted(parsed.where) : parsed.where;
     const entries = await driver.find(
-      parsed.where,
+      effectiveWhere,
       parsed.options,
       namespacePrefix(host.scope),
     );
     if (host.hooks.has("afterQuery")) {
-      await host.hooks.run("afterQuery", parsed);
+      await host.hooks.run("afterQuery", { ...parsed, where: effectiveWhere });
     }
     recordAutoIndexPaths(host, driver, parsed.where, parsed.options?.sort);
     records = entries.map((entry) => ({

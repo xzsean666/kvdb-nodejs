@@ -27,7 +27,7 @@ import type {
   KeyDefinition,
   TableIndexDefinition,
   MultiKeyIndexDefinition,
-  InferSchemaColumns,
+  InferSchemaKeys,
 } from "./table-schema.js";
 import { schemasEqual } from "./table-schema.js";
 import { resolveAutoBatchOptions } from "./batcher.js";
@@ -147,6 +147,7 @@ export class KVDB {
   private readonly factory: DriverFactory;
   private readonly tablePrefix: string;
   private readonly cache: Cache | undefined;
+  private readonly ownsRootCache: boolean;
   private readonly hooks: HookRuntime;
   private readonly autoIndex: AutoIndexManager | undefined;
   private readonly ttlCleanupIntervalMs: number | undefined;
@@ -191,6 +192,7 @@ export class KVDB {
     };
     this.factory = createDriverFactory(resolvedOptions);
     this.tablePrefix = options.tablePrefix ?? "";
+    this.ownsRootCache = Boolean(options.cache && !(options.cache instanceof Cache));
     this.cache = options.cache ? toCache(options.cache) : undefined;
     this.hooks = new HookRuntime();
     for (const plugin of options.plugins ?? []) this.hooks.register(plugin);
@@ -314,9 +316,9 @@ export class KVDB {
   >(
     namespace: string,
     schema: S,
-    options: Omit<TableOptions<InferSchemaColumns<S>>, "schema"> = {},
-  ): Table<Value, InferSchemaColumns<S>> {
-    return this.table<Value, InferSchemaColumns<S>>(namespace, {
+    options: Omit<TableOptions<InferSchemaKeys<S>>, "schema"> = {},
+  ): Table<Value, InferSchemaKeys<S>> {
+    return this.table<Value, InferSchemaKeys<S>>(namespace, {
       ...options,
       schema,
     });
@@ -362,7 +364,10 @@ export class KVDB {
 
     const existingStore = this.txStateStorage.getStore();
     if (existingStore) {
-      return driver.transaction(fn);
+      const savepointState = { onCommitInvalidations: [] as Array<() => Promise<void>> };
+      const res = await driver.transaction(() => this.txStateStorage.run(savepointState, fn));
+      existingStore.onCommitInvalidations.push(...savepointState.onCommitInvalidations);
+      return res;
     }
 
     for (const tbl of this.tableCache.values()) {
@@ -428,7 +433,7 @@ export class KVDB {
    */
   async withLock<T>(
     key: string,
-    fn: (handle: LockHandle) => Promise<T>,
+    fn: (handle: LockHandle) => Promise<T> | T,
     options?: LockOptions,
   ): Promise<T> {
     if (!this.lockManager) {
@@ -496,6 +501,7 @@ export class KVDB {
     if (dropped && table) {
       this.tableCache.delete(name);
       if (
+        table.ownsCache &&
         table.cache &&
         table.cache !== this.cache &&
         !Array.from(this.tableCache.values()).some((other) => other.cache === table.cache)
@@ -504,7 +510,7 @@ export class KVDB {
       }
     }
     if (dropped && this.cache) {
-      await this.cache.deleteByPrefix(`schema:${this.tablePrefix}${effectiveName}:`).catch(() => {});
+      await this.cache.deleteByPrefix(`schema:${effectiveName}:`).catch(() => {});
       await this.cache.delete(`_qce:${this.tablePrefix}${name}`).catch(() => {});
     }
     return dropped;
@@ -585,18 +591,22 @@ export class KVDB {
       }
       this.queueCache.clear();
 
-      // Flush all active tables while the driver is still open
-      await Promise.all(
-        Array.from(this.tableCache.values()).map((t) => t.flush().catch(() => {})),
+      // Flush all active tables while the driver is still open and capture any flush failures
+      // so buffered data loss is never silently swallowed during shutdown.
+      const flushResults = await Promise.allSettled(
+        Array.from(this.tableCache.values()).map((t) => t.flush()),
       );
+      const flushErrors = flushResults
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => r.reason);
       this.closed = true;
 
       // Discard any lingering batch timers/entries before clearing tables,
-      // and close each distinct per-table cache once (avoid double-closing shared caches).
+      // and close each distinct owned per-table cache once (never close caller-owned caches).
       const cachesToClose = new Set<Cache>();
       for (const table of this.tableCache.values()) {
         table.discardPendingBatch(new KvdbConnectionError("KVDB instance is closed"));
-        if (table.cache && table.cache !== this.cache) {
+        if (table.ownsCache && table.cache && table.cache !== this.cache) {
           cachesToClose.add(table.cache);
         }
       }
@@ -605,8 +615,8 @@ export class KVDB {
       }
       this.tableCache.clear();
 
-      // Close instance-level shared cache
-      if (this.cache) {
+      // Close instance-level shared cache only if KVDB created it
+      if (this.ownsRootCache && this.cache) {
         await this.cache.close().catch(() => {});
       }
 
@@ -625,6 +635,16 @@ export class KVDB {
         } catch {
           // Driver connection may have rejected; ignore close on unestablished driver
         }
+      }
+
+      if (flushErrors.length === 1) {
+        throw flushErrors[0];
+      }
+      if (flushErrors.length > 1) {
+        throw new AggregateError(
+          flushErrors,
+          `Failed to flush ${flushErrors.length} table(s) during KVDB.close()`,
+        );
       }
     })();
     return this.closePromise;

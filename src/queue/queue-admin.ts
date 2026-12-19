@@ -3,13 +3,13 @@
 import type { Table } from "../core/table.js";
 import type { PhysicalRecord } from "../core/table-schema.js";
 import type { Job, JobData, JobState, QueueStats } from "./types.js";
-import type { QueueColumns } from "./queue.js";
+import type { QueueKeys } from "./queue.js";
 
 const RETRY_SKIP = Symbol("kvdb.queue.retrySkip");
 
 export interface QueueAdminHost<Payload, Result> {
-  readonly table: Table<JobData<Payload, Result>, QueueColumns>;
-  toJob(record: PhysicalRecord<QueueColumns, JobData<Payload, Result>>): Job<Payload, Result>;
+  readonly table: Table<JobData<Payload, Result>, QueueKeys>;
+  toJob(record: PhysicalRecord<QueueKeys, JobData<Payload, Result>>): Job<Payload, Result>;
 }
 
 /**
@@ -75,7 +75,7 @@ export async function retryFailed<Payload, Result>(
   const now = Date.now();
   const buildRetryReset = (
     currentValue: JobData<Payload, Result>,
-    currentKeys: Partial<QueueColumns>,
+    currentKeys: Partial<QueueKeys>,
   ) => ({
     value: { ...currentValue, error: undefined, stack: undefined },
     keys: {

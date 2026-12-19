@@ -15,6 +15,7 @@ export type KvdbDetailCode =
   | KvdbErrorCode
   | "NOT_FOUND"
   | "CONFLICT"
+  | "WRITE_CONTENTION"
   | "TIMEOUT"
   | "LOCK"
   | "RATE_LIMIT"
@@ -146,5 +147,43 @@ export function isKvdbError(
   if (!(err instanceof KvdbError)) return false;
   if (codeOrDetail === undefined) return true;
   return err.code === codeOrDetail || err.detailCode === codeOrDetail;
+}
+
+/**
+ * Returns true if `err` represents optimistic/CAS write contention or a transient
+ * duplicate/deadlock conflict from any supported database driver.
+ */
+export function isWriteContentionError(err: unknown): boolean {
+  if (err instanceof KvdbError) {
+    if (err.detailCode === "WRITE_CONTENTION" || err.detailCode === "CONFLICT") {
+      return true;
+    }
+    if (
+      err instanceof KvdbConnectionError &&
+      (err.message.includes("write contention") || err.message.includes("insert contention"))
+    ) {
+      return true;
+    }
+  }
+  if (typeof err === "object" && err !== null) {
+    const rec = err as { code?: unknown; errno?: unknown };
+    const code = rec.code;
+    const errno = rec.errno;
+    if (
+      code === "40001" ||
+      code === "40P01" ||
+      code === "23505" ||
+      code === "ER_DUP_ENTRY" ||
+      code === "ER_LOCK_DEADLOCK" ||
+      code === "ER_LOCK_WAIT_TIMEOUT" ||
+      errno === 1062 ||
+      errno === 1213 ||
+      code === 11000 ||
+      code === 112
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 

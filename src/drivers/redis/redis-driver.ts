@@ -91,13 +91,13 @@ local limit = tonumber(ARGV[3])
 local elapsed = tonumber(ARGV[4])
 local ttlMs = tonumber(ARGV[5])
 local weight = math.max(0, 1 - (elapsed / windowMs))
-local nextCur = cur + tokens
-local estimated = prev * weight + nextCur
+local currentBefore = prev * weight + cur
+local estimated = currentBefore + tokens
 if estimated <= limit then
-  redis.call('SET', KEYS[1], tostring(nextCur), 'PX', ttlMs)
+  redis.call('SET', KEYS[1], tostring(cur + tokens), 'PX', ttlMs)
   return { 1, estimated }
 end
-return { 0, estimated }
+return { 0, currentBefore }
 `;
 
 export interface RedisDriverOptions {
@@ -180,6 +180,7 @@ export class RedisDriver implements Driver {
   private subClient: Redis | undefined;
   private subConnectPromise: Promise<Redis> | undefined;
   private readonly subChannels = new Map<string, Set<{ fn: (message: string) => void }>>();
+  private readonly subPending = new Map<string, Promise<void>>();
 
   constructor(
     private readonly client: Redis,
@@ -238,7 +239,12 @@ export class RedisDriver implements Driver {
   }
 
   async clear(): Promise<void> {
-    if (!this.prefix && this.allowFlushDbWithoutPrefix) {
+    if (!this.prefix) {
+      if (!this.allowFlushDbWithoutPrefix) {
+        throw new KvdbConfigError(
+          "Refusing to clear Redis without a keyPrefix; set allowFlushDbWithoutPrefix: true to allow FLUSHDB.",
+        );
+      }
       await this.client.flushdb();
     } else {
       await this.deleteByPrefix("");
@@ -373,7 +379,7 @@ export class RedisDriver implements Driver {
     const pattern = prefix !== undefined
       ? `${escapeRedisGlob(this.fullKey(prefix))}*`
       : `${escapeRedisGlob(this.prefix)}*`;
-    for await (const batch of this.scanKeyBatches(pattern, false)) {
+    for await (const batch of this.scanKeyBatches(pattern, true)) {
       const entries = await this.readKeysWithTtl(batch);
       for (let i = 0; i < batch.length; i++) {
         const k = batch[i];
@@ -388,7 +394,7 @@ export class RedisDriver implements Driver {
   async getByPrefix(prefix: string): Promise<KVEntry[]> {
     const pattern = `${escapeRedisGlob(this.fullKey(prefix))}*`;
     const result: KVEntry[] = [];
-    for await (const batch of this.scanKeyBatches(pattern, false)) {
+    for await (const batch of this.scanKeyBatches(pattern, true)) {
       const values = await this.client.mget(batch);
       for (let j = 0; j < batch.length; j++) {
         const k = batch[j];
@@ -437,47 +443,51 @@ export class RedisDriver implements Driver {
       const offset = options.offset ?? 0;
       const limit = options.limit ?? Infinity;
 
-      for await (const batch of this.scanKeyBatches(pattern, false)) {
+      for await (const batch of this.scanKeyBatches(pattern, true)) {
         const values = await this.client.mget(batch);
         for (let j = 0; j < batch.length; j++) {
           const k = batch[j];
           const v = values[j];
           if (k === undefined || v === null || v === undefined) continue;
+          let doc: unknown;
           try {
-            const doc = deserialize(v);
-            if (!evaluateQuery(where, doc)) continue;
-            if (skipped < offset) {
-              skipped++;
-              continue;
-            }
-            yield {
-              key: this.stripKey(k),
-              value: selectPaths ? serializeFast(projectValue(doc, selectPaths)) : v,
-            };
-            yielded++;
-            if (yielded >= limit) return;
+            doc = deserialize(v);
           } catch {
             // Skip non-JSON values
+            continue;
           }
+          if (!evaluateQuery(where, doc)) continue;
+          if (skipped < offset) {
+            skipped++;
+            continue;
+          }
+          yield {
+            key: this.stripKey(k),
+            value: selectPaths ? serializeFast(projectValue(doc, selectPaths)) : v,
+          };
+          yielded++;
+          if (yielded >= limit) return;
         }
       }
       return;
     }
 
     const candidates: Array<{ key: string; value: string; doc: unknown }> = [];
-    for await (const batch of this.scanKeyBatches(pattern, false)) {
+    for await (const batch of this.scanKeyBatches(pattern, true)) {
       const values = await this.client.mget(batch);
       for (let j = 0; j < batch.length; j++) {
         const k = batch[j];
         const v = values[j];
         if (k === undefined || v === null || v === undefined) continue;
+        let doc: unknown;
         try {
-          const doc = deserialize(v);
-          if (evaluateQuery(where, doc)) {
-            candidates.push({ key: this.stripKey(k), value: v, doc });
-          }
+          doc = deserialize(v);
         } catch {
           // Skip non-JSON values
+          continue;
+        }
+        if (evaluateQuery(where, doc)) {
+          candidates.push({ key: this.stripKey(k), value: v, doc });
         }
       }
     }
@@ -513,16 +523,19 @@ export class RedisDriver implements Driver {
       ? `${escapeRedisGlob(this.fullKey(keyPrefix))}*`
       : `${escapeRedisGlob(this.prefix)}*`;
     let total = 0;
-    for await (const batch of this.scanKeyBatches(pattern, false)) {
+    for await (const batch of this.scanKeyBatches(pattern, true)) {
       const values = await this.client.mget(batch);
       for (let j = 0; j < batch.length; j++) {
         const v = values[j];
         if (v === null || v === undefined) continue;
+        let doc: unknown;
         try {
-          if (evaluateQuery(where, deserialize(v))) total++;
+          doc = deserialize(v);
         } catch {
           // Skip non-JSON
+          continue;
         }
+        if (evaluateQuery(where, doc)) total++;
       }
     }
     return total;
@@ -582,6 +595,7 @@ export class RedisDriver implements Driver {
 
     throw new KvdbConnectionError(
       `update("${key}") exceeded ${MAX_UPDATE_ATTEMPTS} attempts under write contention`,
+      { detailCode: "WRITE_CONTENTION" },
     );
   }
 
@@ -724,8 +738,44 @@ export class RedisDriver implements Driver {
       this.subChannels.set(fullChan, handlers);
     }
     handlers.add(entry);
-    if (isFirst) {
-      await sub.subscribe(fullChan);
+
+    let subscribePromise = this.subPending.get(fullChan);
+    if (isFirst && !subscribePromise) {
+      subscribePromise = sub
+        .subscribe(fullChan)
+        .then(() => undefined)
+        .finally(() => {
+          if (this.subPending.get(fullChan) === subscribePromise) {
+            this.subPending.delete(fullChan);
+          }
+        });
+      this.subPending.set(fullChan, subscribePromise);
+    }
+
+    if (subscribePromise) {
+      try {
+        await subscribePromise;
+      } catch (err) {
+        const current = this.subChannels.get(fullChan);
+        if (current) {
+          current.delete(entry);
+          if (current.size === 0) {
+            this.subChannels.delete(fullChan);
+          }
+        }
+        throw err;
+      }
+    }
+
+    if (this.closed) {
+      const current = this.subChannels.get(fullChan);
+      if (current) {
+        current.delete(entry);
+        if (current.size === 0) {
+          this.subChannels.delete(fullChan);
+        }
+      }
+      throw new KvdbConnectionError("RedisDriver is closed");
     }
 
     return async () => {
@@ -746,6 +796,7 @@ export class RedisDriver implements Driver {
   async close(): Promise<void> {
     this.closed = true;
     this.subChannels.clear();
+    this.subPending.clear();
     if (this.subConnectPromise && !this.subClient) {
       await this.subConnectPromise.catch(() => undefined);
     }

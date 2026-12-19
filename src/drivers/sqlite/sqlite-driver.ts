@@ -9,7 +9,7 @@
 // external native dependencies or C++ compilation.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import type {
   Driver,
   DriverFactory,
@@ -54,7 +54,11 @@ import {
   safeIndexName,
   schemaTableName,
 } from "../shared/schema-helpers.js";
-import { purgeRegisteredSyncSqlTables, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
+import {
+  SavepointQueue,
+  purgeRegisteredSyncSqlTables,
+  runWithAsyncSavepoint,
+} from "../shared/sql-driver-utils.js";
 import { SqliteSchemaTable, createSqliteSchemaTableDdl } from "./sqlite-schema-table.js";
 
 const PROVIDER: ProviderName = "sqlite";
@@ -89,16 +93,26 @@ export class SqliteDriverFactory implements DriverFactory {
     const file = this.options.url ?? ":memory:";
     let database: DatabaseSync;
     try {
-      database = new DatabaseSync(file);
+      const { DatabaseSync: DatabaseSyncCtor } = await import("node:sqlite");
+      database = new DatabaseSyncCtor(file);
     } catch (cause) {
       throw new KvdbConnectionError(
         'Failed to initialize Node.js built-in "node:sqlite" database.',
         { cause },
       );
     }
-    const driver = new SqliteDriver(database, file, this.options.table ?? "kvdb_kv");
-    for (const path of this.options.indexes ?? []) driver.ensureIndex(path);
-    return driver;
+    try {
+      const driver = new SqliteDriver(database, file, this.options.table ?? "kvdb_kv");
+      for (const path of this.options.indexes ?? []) driver.ensureIndex(path);
+      return driver;
+    } catch (err) {
+      try {
+        database.close();
+      } catch {
+        // Ignore secondary close error
+      }
+      throw err;
+    }
   }
 }
 
@@ -117,9 +131,8 @@ class SqliteDriver implements Driver {
   private readonly queryStatements = new Map<string, StatementSync>();
   private readonly fullBatchStatements = new Map<string, StatementSync>();
   private readonly batchStatements = new Map<string, StatementSync>();
-  private readonly txContext = new AsyncLocalStorage<boolean>();
+  private readonly txContext = new AsyncLocalStorage<{ savepointQueue: SavepointQueue }>();
   private txChain: Promise<void> = Promise.resolve();
-  private nestedTxChain: Promise<void> = Promise.resolve();
   private activeAsyncTx = false;
   private closing = false;
 
@@ -302,8 +315,9 @@ class SqliteDriver implements Driver {
     if (this.closing) {
       throw new KvdbConnectionError("SQLite driver is closing or closed");
     }
-    if (this.txContext.getStore()) {
-      const runNested = () =>
+    const frame = this.txContext.getStore();
+    if (frame) {
+      return frame.savepointQueue.run(() =>
         runWithAsyncSavepoint(
           async (sql) => {
             if (sql.startsWith("SAVEPOINT ") || this.database.isTransaction) {
@@ -311,14 +325,9 @@ class SqliteDriver implements Driver {
             }
           },
           "kvdb_async_sp",
-          fn,
-        );
-      const nextNested = this.nestedTxChain.then(runNested, runNested);
-      this.nestedTxChain = nextNested.then(
-        () => undefined,
-        () => undefined,
+          () => this.txContext.run({ savepointQueue: new SavepointQueue() }, fn),
+        ),
       );
-      return nextNested;
     }
 
     const execute = async (): Promise<T> => {
@@ -328,7 +337,7 @@ class SqliteDriver implements Driver {
       this.activeAsyncTx = true;
       this.database.exec("BEGIN IMMEDIATE");
       try {
-        const res = await this.txContext.run(true, fn);
+        const res = await this.txContext.run({ savepointQueue: new SavepointQueue() }, fn);
         this.database.exec("COMMIT");
         return res;
       } catch (err) {
@@ -648,6 +657,11 @@ class SqliteDriver implements Driver {
       );
 
       if (!resolved) return undefined;
+      for (const existingTbl of this.schemaTables) {
+        if (existingTbl.logicalTableName === name && existingTbl.physicalTableName === physical) {
+          return existingTbl as unknown as SchemaTableDriver<unknown, Columns>;
+        }
+      }
       const tbl = new SqliteSchemaTable(
         this.database,
         physical,
