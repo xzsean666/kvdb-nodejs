@@ -7,7 +7,7 @@ import type { JsonValue } from "../types/json.js";
 import type { KeyScope } from "./key.js";
 import { toPhysicalKey } from "./key.js";
 import { serializeFast } from "./serializer.js";
-import { resolveSchemaKeysForSet, validateColumnValues } from "./table-schema.js";
+import { resolveSchemaKeysForSet, validateKeyValues } from "./table-schema.js";
 import type { BatchFlushPayload, BatchFlushResult, BatchSetItem, WriteBatcher } from "./batcher.js";
 import type { AutoBatchOptions } from "./batcher.js";
 import { safeClone } from "./table-mutations.js";
@@ -117,7 +117,7 @@ export async function flushTableBatch<Value>(
             op.item.keys,
             op.item.autoSyncKeys !== false,
           );
-          const cols = validateColumnValues(schema.schema, resolvedKeys);
+          const cols = validateKeyValues(schema.schema, resolvedKeys);
           await schema.setRecord(op.item.key, raw, cols, ttlMs);
         } else {
           await driver!.set(cKey, raw, ttlMs);
@@ -153,7 +153,7 @@ export async function flushTableBatch<Value>(
         return {
           key: item.key,
           value: serializeFast(item.value as JsonValue),
-          columns: validateColumnValues(schema.schema, resolvedKeys),
+          columns: validateKeyValues(schema.schema, resolvedKeys),
           ttlMs: remainingBatchTtl(item),
         };
       });

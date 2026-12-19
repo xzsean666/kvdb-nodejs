@@ -6,6 +6,7 @@ import { serializeFast, deserialize } from "./serializer.js";
 
 export interface SetOptions<Columns = Record<string, unknown>> {
   ttlMs?: number;
+  /** Compatibility alias for `keys` (prefer `keys` in new code). */
   columns?: Partial<Columns> | Record<string, unknown>;
   keys?: Partial<Columns> | Record<string, unknown>;
   /** Skip populating point cache for large/ephemeral entries (e.g. blob chunks). */

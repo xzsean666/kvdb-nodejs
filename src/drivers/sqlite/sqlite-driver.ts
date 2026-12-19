@@ -28,7 +28,7 @@ import { SqliteDialect } from "./dialect.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import {
-  validateTableSchema,
+  validateMultiKeySchema,
   schemasEqual,
   normalizeTableSchema,
 } from "../../core/table-schema.js";
@@ -573,7 +573,7 @@ class SqliteDriver implements Driver {
       | TableSchema<Columns>
       | undefined;
     if (!resolved) return undefined;
-    validateTableSchema(resolved);
+    validateMultiKeySchema(resolved);
     const norm = normalizeTableSchema(resolved);
     const physical = schemaTableName(name);
     if (!existing) {

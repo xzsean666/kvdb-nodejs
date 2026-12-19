@@ -17,7 +17,9 @@ import type { HookRuntime } from "../plugins/runtime.js";
 /** User-facing query document for `find` (parsed into the AST internally). */
 export interface FindQuery {
   where?: Record<string, unknown>;
-  /** Schema tables may explicitly target physical columns or value JSON. */
+  /** Schema tables may explicitly target indexed secondary keys alongside `value` JSON. */
+  keys?: Record<string, unknown>;
+  /** Backward-compatible alias for `keys`. */
   columns?: Record<string, unknown>;
   limit?: number;
   offset?: number;
@@ -76,6 +78,32 @@ export function withSoftDeleteSelect(
   return { ...query, select: [...query.select, "_deletedAt"] };
 }
 
+function mergeSchemaWhere(query: FindQuery): Record<string, unknown> {
+  const isPlain = (v: unknown): v is Record<string, unknown> =>
+    Boolean(v && typeof v === "object" && !Array.isArray(v));
+  const whereCols = isPlain(query.where?.columns) ? query.where!.columns : undefined;
+  const whereKeys = isPlain(query.where?.keys) ? query.where!.keys : undefined;
+  const explicitKeyFilter =
+    query.columns || query.keys || whereCols || whereKeys
+      ? {
+          ...(whereCols ?? {}),
+          ...(whereKeys ?? {}),
+          ...(query.columns ?? {}),
+          ...(query.keys ?? {}),
+        }
+      : undefined;
+  const { columns: _wc, keys: _wk, ...restWhere } = query.where ?? {};
+  return {
+    ...restWhere,
+    ...(explicitKeyFilter
+      ? { keys: explicitKeyFilter }
+      : {
+          ...(query.where?.columns !== undefined ? { columns: query.where.columns } : {}),
+          ...(query.where?.keys !== undefined ? { keys: query.where.keys } : {}),
+        }),
+  };
+}
+
 export async function prepareSchemaQuery(
   query: FindQuery,
   schema: TableSchema,
@@ -83,15 +111,7 @@ export async function prepareSchemaQuery(
   namespace: string,
   hooks: HookRuntime,
 ): Promise<{ whereNode: QueryNode; findOpts: FindOptions }> {
-  const mergedColumns =
-    query.where?.columns && typeof query.where.columns === "object" && !Array.isArray(query.where.columns) && query.columns
-      ? { ...(query.where.columns as Record<string, unknown>), ...query.columns }
-      : (query.columns ?? (query.where?.columns as Record<string, unknown> | undefined));
-  const mergedWhere = {
-    ...(query.where ?? {}),
-    ...(mergedColumns ? { columns: mergedColumns } : {}),
-  };
-  const whereParsed = parseSchemaWhere(mergedWhere, schema);
+  const whereParsed = parseSchemaWhere(mergeSchemaWhere(query), schema);
   const baseOpts = parseFindOptions(query, schema);
   const effective = withSoftDeleteSelect(query, softDeleteEnabled);
   const findOpts =
@@ -193,14 +213,7 @@ export function buildExplainResult(options: {
   let whereAst: QueryNode;
   let findOpts: FindOptions;
   if (schema) {
-    const mergedColumns =
-      effective.where?.columns && typeof effective.where.columns === "object" && !Array.isArray(effective.where.columns) && effective.columns
-        ? { ...(effective.where.columns as Record<string, unknown>), ...effective.columns }
-        : (effective.columns ?? (effective.where?.columns as Record<string, unknown> | undefined));
-    const mergedWhere = {
-      ...(effective.where ?? {}),
-      ...(mergedColumns ? { columns: mergedColumns } : {}),
-    };
+    const mergedWhere = mergeSchemaWhere(effective);
     whereAst = parseSchemaWhere(mergedWhere, schema);
     const baseOpts = parseFindOptions(query, schema);
     findOpts =

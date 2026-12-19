@@ -30,7 +30,7 @@ import type {
 import {
   resolveSchemaKeysForSet,
   resolveSchemaKeysForUpdate,
-  validateColumnValues,
+  validateKeyValues,
 } from "./table-schema.js";
 import { WriteBatcher, DEFAULT_AUTOBATCH_OPTIONS } from "./batcher.js";
 import type { AutoBatchOptions } from "./batcher.js";
@@ -422,7 +422,7 @@ export class Table<
         ? resolveSchemaKeysForSet(this.deps.schema, before.value, explicitKeys, autoSync, value)
         : explicitKeys;
       if (this.deps.schema) {
-        validateColumnValues(this.deps.schema, resolvedKeys);
+        validateKeyValues(this.deps.schema, resolvedKeys);
       }
       await this.writeBatcher.enqueue({
         key,
@@ -450,7 +450,7 @@ export class Table<
         options.autoSyncKeys !== false,
         value,
       );
-      const columns = validateColumnValues(schema.schema, resolvedKeys);
+      const columns = validateKeyValues(schema.schema, resolvedKeys);
       await schema.setRecord(key, serializeFast(before.value), columns, before.ttlMs);
     } else {
       const driver = await this.deps.getDriver();
@@ -495,7 +495,7 @@ export class Table<
         : resolveSchemaKeysForUpdate(this.deps.schema, before.value, existingColumns, explicitKeys, autoSync)
       : (explicitKeys ?? existingColumns);
     if (this.deps.schema) {
-      validateColumnValues(this.deps.schema, finalKeys);
+      validateKeyValues(this.deps.schema, finalKeys);
     }
     await this.writeBatcher!.enqueue({
       key,
@@ -620,7 +620,7 @@ export class Table<
           value: serializeFast(written as JsonValue),
           ttlMs: writtenTtl,
           columns: schemaObj
-            ? validateColumnValues(schemaObj, colsToWrite)
+            ? validateKeyValues(schemaObj, colsToWrite)
             : undefined,
         },
       };
@@ -646,7 +646,7 @@ export class Table<
         ttlMs: writtenTtl,
         columns:
           schemaObj && colsToUpdate
-            ? validateColumnValues(schemaObj, colsToUpdate)
+            ? validateKeyValues(schemaObj, colsToUpdate)
             : undefined,
       },
     };
@@ -700,7 +700,7 @@ export class Table<
             options.autoSyncKeys !== false,
           );
           if (synced && written !== prevWritten) {
-            columnsToWrite = validateColumnValues(schema.schema, synced);
+            columnsToWrite = validateKeyValues(schema.schema, synced);
           }
         }
         await schema.setRecord(key, encoded, columnsToWrite, writtenTtl);
@@ -743,12 +743,13 @@ export class Table<
    */
   async updateRecord(
     key: string | number,
-    mutate: (current: { value: Value; columns: Columns; expiresAt?: number } | undefined) => {
+    mutate: (current: { value: Value; columns: Columns; keys: Columns; expiresAt?: number } | undefined) => {
       value?: Value;
+      keys?: Partial<Columns>;
       columns?: Partial<Columns>;
       ttlMs?: number;
     },
-  ): Promise<{ value: Value; columns: Columns }> {
+  ): Promise<{ value: Value; columns: Columns; keys: Columns }> {
     assertPrimitiveKey(key);
     const start = performance.now();
     const strKey = String(key);
@@ -776,6 +777,7 @@ export class Table<
           ? {
               value: deserialize<Value>(current.value),
               columns: current.columns as Columns,
+              keys: current.columns as Columns,
               expiresAt: current.expiresAt,
             }
           : undefined;
@@ -786,19 +788,22 @@ export class Table<
             : parsedCurrent
               ? parsedCurrent.value
               : (undefined as any);
+        const explicitMutationKeys = (mutation.keys ?? mutation.columns) as
+          | Record<string, unknown>
+          | undefined;
         const mergedCols =
           resolveSchemaKeysForUpdate(
             schema.schema,
             finalValue,
             parsedCurrent?.columns,
-            mutation.columns as Record<string, unknown> | undefined,
+            explicitMutationKeys,
             true,
           ) ??
           ({
             ...(parsedCurrent ? parsedCurrent.columns : {}),
-            ...(mutation.columns ?? {}),
+            ...(explicitMutationKeys ?? {}),
           } as Record<string, unknown>);
-        const validatedCols = validateColumnValues(schema.schema, mergedCols);
+        const validatedCols = validateKeyValues(schema.schema, mergedCols);
         finalColumns = validatedCols as Columns;
         finalTtl =
           mutation.ttlMs ??
@@ -830,7 +835,7 @@ export class Table<
       }
 
       await this.emitWriteEffects([{ strKey, cKey, value: finalValue, ttlMs: finalTtl }]);
-      return { value: finalValue, columns: finalColumns };
+      return { value: finalValue, columns: finalColumns, keys: finalColumns };
     });
     this.deps.metrics?.recordWrite(performance.now() - start, true, strKey, this.namespace, "updateRecord");
     return outcome;
@@ -1252,7 +1257,7 @@ export class Table<
         return {
           key: item.key,
           value: serializeFast(item.value),
-          columns: validateColumnValues(schema.schema, resolvedKeys),
+          columns: validateKeyValues(schema.schema, resolvedKeys),
           ttlMs: item.ttlMs,
         };
       });
@@ -1862,7 +1867,7 @@ export class Table<
     const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
     const autoSync = options.autoSyncKeys !== false;
     const precomputedCols = activeSchema
-      ? (validateColumnValues(
+      ? (validateKeyValues(
           activeSchema,
           resolveSchemaKeysForSet(activeSchema, value, explicitKeys, autoSync),
         ) as Partial<Columns>)
@@ -1935,7 +1940,7 @@ export class Table<
   async updateWhere(
     where: Record<string, unknown>,
     mutator: (current: Value, key: string) => Value,
-    options: { limit?: number; batchSize?: number; columns?: Record<string, unknown>; includeDeleted?: boolean } = {},
+    options: { limit?: number; batchSize?: number; keys?: Record<string, unknown>; columns?: Record<string, unknown>; includeDeleted?: boolean } = {},
   ): Promise<number> {
     return runUpdateWhere(this.dxHost, where, mutator, options);
   }
@@ -1945,7 +1950,7 @@ export class Table<
    */
   async deleteWhere(
     where: Record<string, unknown>,
-    options: { limit?: number; batchSize?: number; columns?: Record<string, unknown>; hard?: boolean } = {},
+    options: { limit?: number; batchSize?: number; keys?: Record<string, unknown>; columns?: Record<string, unknown>; hard?: boolean } = {},
   ): Promise<number> {
     return runDeleteWhere(this.dxHost, where, options);
   }

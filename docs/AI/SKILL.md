@@ -125,14 +125,14 @@ await tokens.set("0x2222", {
 // 3. 二级键极速点查（直接走原生 B-Tree 索引）
 const eth = await tokens.getBy("symbol", "ETH"); // PhysicalRecord | undefined
 
-// 4. 复合查询 + 投影 + 诊断
+// 4. 复合查询 + 投影 + 诊断（显式分离索引键与 JSON value 时统一用 `keys`）
 const top = await tokens.find({
-  where: { chain: "ethereum", holders: { $gte: 1000 } },
+  where: { keys: { chain: "ethereum", holders: { $gte: 1000 } }, value: { "meta.isL2": false } },
   sort: [{ path: "holders", direction: "desc" }],
   select: ["symbol", "holders"], // 下推 SQL/Mongo 投影减少传输
   limit: 20,
 });
-const plan = await tokens.explain({ where: { chain: "ethereum" } }); // 含 hints 与 compiled SQL/Filter
+const plan = await tokens.explain({ where: { keys: { chain: "ethereum" } } }); // 含 hints 与 compiled SQL/Filter
 
 // 5. 运行时幂等演进（注意：已有数据表增加 nullable: false 的列必须提供 default！）
 await tokens.addKey("verified", { type: "boolean", default: false, index: true });
@@ -150,15 +150,15 @@ await tokens.addIndex({ keys: ["chain", "verified"] });
 
 ```ts
 // --- 写入与更新 ---
-await t.set(key, value, { ttlMs?, keys?, columns?, skipCache?, autoSyncKeys? });
-await t.insert(value, { key?, ttlMs?, keys?, columns?, autoSyncKeys? }); // 冲突抛 KvdbConflictError
+await t.set(key, value, { ttlMs?, keys?, skipCache?, autoSyncKeys? });
+await t.insert(value, { key?, ttlMs?, keys?, autoSyncKeys? }); // 冲突抛 KvdbConflictError
 await t.setIfAbsent(key, value, options?); // 返回 boolean
-await t.setMany([{ key, value, ttlMs?, keys?, columns?, autoSyncKeys? }]);
-await t.update(key, patchOrFn, { upsert?, default?, ttlMs?, keys?, columns?, autoSyncKeys? });
+await t.setMany([{ key, value, ttlMs?, keys?, autoSyncKeys? }]);
+await t.update(key, patchOrFn, { upsert?, default?, ttlMs?, keys?, autoSyncKeys? });
 await t.patch(key, partialObj, options?); // 对象浅合并
-await t.updateRecord(key, (current) => ({ value?, columns?, ttlMs? })); // 返回 { value, columns }
+await t.updateRecord(key, (current) => ({ value?, keys?, ttlMs? })); // 返回 { value, keys, columns }
 await t.updateMany([{ key, patch, options? }], { concurrency? });
-await t.updateWhere(where, (curr, key) => nextVal, { limit?, batchSize?, columns?, includeDeleted? });
+await t.updateWhere(where, (curr, key) => nextVal, { limit?, batchSize?, keys?, includeDeleted? });
 await t.increment(key, amount = 1, { path?, ttlMs?, default? });
 await t.decrement(key, amount = 1, { path?, ttlMs?, default? });
 
@@ -189,7 +189,7 @@ await t.hardDelete(key);
 await t.restore(key);
 await t.isDeleted(key);
 await t.deleteMany(keys);
-await t.deleteWhere(where, { limit?, batchSize?, columns?, hard? });
+await t.deleteWhere(where, { limit?, batchSize?, keys?, hard? });
 await t.getByPrefix(prefix);    // 仅普通 KV 表
 await t.deleteByPrefix(prefix); // 仅普通 KV 表
 await t.clear();
@@ -210,7 +210,8 @@ await db.transaction(async () => {
 
 ### 6.2 独立分层缓存 (`Cache`) & TC39 装饰器
 ```ts
-import { Cache, MemoryStore, RedisStore, Cacheable, setDefaultCache } from "kvdb-sdk/cache";
+import { Cache, MemoryStore, RedisStore } from "kvdb-sdk/cache";
+import { Cacheable, setDefaultCache } from "kvdb-sdk/decorators";
 
 const cache = new Cache({
   stores: [
@@ -314,13 +315,14 @@ try {
 ## 8. 高频踩坑清单（AI 生成代码前必查）
 
 1. **`table.set` 没有单对象重载**：写 `table.set(key, value, { keys })`，或用 `table.insert(value)`。
-2. **`updateRecord` 回调签名**：接收 `{ value, columns, expiresAt? } | undefined`，返回 `{ value?, columns?, ttlMs? }`（不是 `PhysicalRecord`）。
-3. **`Queue` API 命名**：入队是 `push()` 不是 `add()`；载荷字段是 `job.payload` 不是 `job.data`；`priority` **越小越优先**。
-4. **`Cache.wrap` 第三参数**：必须是 `{ ttlMs, refreshThreshold? }` 对象；`MemoryStore` 只收 `{ max }`。
-5. **动态加非空列**：`addKey` 设 `nullable: false` 时必须带 `default`。
-6. **禁止在无索引 KV 表大范围 `find`**：高频查询请用 `defineSchema` + `schemaTable`（配合 `path` 自动同步），并用 `explain()` 确认是否命中物理列。
-7. **`autoBatch` 默认开启**：外部 SQL 直读前需 `await table.flush()`；停机务必 `await db.close()` 或用 `await using`。
-8. **`BlobStorage` 与 `softDelete: true` 互斥**：不要在同一张表混用。
+2. **`updateRecord` 回调签名**：接收 `{ value, keys, columns, expiresAt? } | undefined`，返回 `{ value?, keys?, ttlMs? }`（`columns` 仅为兼容别名，新代码统一用 **`keys`**）。
+3. **统一术语约定**：全文与新代码统一使用 **`keys`**（`schema.keys`、`set(..., { keys })`、`record.keys`、`where: { keys: ..., value: ... }`、`KeyDefinition`、`validateMultiKeySchema`、`validateKeyValues`）。
+4. **`Queue` API 命名**：入队是 `push()` 不是 `add()`；载荷字段是 `job.payload` 不是 `job.data`；`priority` **越小越优先**。
+5. **`Cache.wrap` 第三参数**：必须是 `{ ttlMs, refreshThreshold? }` 对象；`MemoryStore` 只收 `{ max }`。
+6. **动态加非空列**：`addKey` 设 `nullable: false` 时必须带 `default`。
+7. **禁止在无索引 KV 表大范围 `find`**：高频查询请用 `defineSchema` + `schemaTable`（配合 `path` 自动同步），并用 `explain()` 确认是否命中物理列。
+8. **`autoBatch` 默认开启**：外部 SQL 直读前需 `await table.flush()`；停机务必 `await db.close()` 或用 `await using`。
+9. **`BlobStorage` 与 `softDelete: true` 互斥**：不要在同一张表混用。
 
 ---
 

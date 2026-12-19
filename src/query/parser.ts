@@ -232,8 +232,11 @@ function parseSchemaWhereNode(
       case "$not":
         parts.push({ kind: "not", child: parseSchemaWhereNode(asObject(key, value), knownCols, depth + 1) });
         break;
+      case "keys":
       case "columns": {
-        if (typeof value === "object" && value !== null && !Array.isArray(value) && !isOperatorObject(value)) {
+        if (knownCols.has(key)) {
+          parts.push(parseColumnField(key, value, depth));
+        } else if (typeof value === "object" && value !== null && !Array.isArray(value) && !isOperatorObject(value)) {
           const colNodes = Object.entries(value as Record<string, unknown>).map(([colKey, colVal]) =>
             parseColumnField(colKey, colVal, depth),
           );

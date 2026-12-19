@@ -6,16 +6,10 @@ import { serializeFast, stableStringify } from "./serializer.js";
 export type KeyType = "string" | "integer" | "number" | "boolean" | "json";
 export type PrimaryKeyType = "string" | "integer";
 
-/** Backward-compatible alias for KeyType. */
-export type PhysicalColumnType = KeyType;
-
 export interface KeyIndexOptions {
   name?: string;
   unique?: boolean;
 }
-
-/** Backward-compatible alias for KeyIndexOptions. */
-export type ColumnIndexOptions = KeyIndexOptions;
 
 export interface KeyDefinition<T extends KeyType = KeyType> {
   type: T;
@@ -28,9 +22,6 @@ export interface KeyDefinition<T extends KeyType = KeyType> {
    */
   path?: string;
 }
-
-/** Backward-compatible alias for KeyDefinition. */
-export type ColumnDefinition = KeyDefinition;
 
 export interface PrimaryKeyDefinition<T extends PrimaryKeyType = PrimaryKeyType> {
   name: string;
@@ -61,7 +52,7 @@ export interface MultiKeySchema<
   version?: number;
   /** Whether to maintain automatic `created_at` and `updated_at` timestamps. Defaults to `true`. Set `false` for lean key-value schemas. */
   timestamps?: boolean;
-  /** Backward-compatible alias for keys */
+  /** Compatibility alias for `keys` (runtime preserved; prefer `keys` in new code). */
   columns?: { [Name in keyof Keys]-?: KeyDefinition } & Record<string, KeyDefinition>;
 }
 
@@ -261,9 +252,6 @@ export function validateMultiKeySchema(schema: TableSchema | MultiKeySchema): vo
   }
 }
 
-/** Backward-compatible alias for validateMultiKeySchema. */
-export const validateTableSchema = validateMultiKeySchema;
-
 function canonicalizeSchemaValue(value: unknown): unknown {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(canonicalizeSchemaValue);
@@ -330,9 +318,6 @@ export function validateKeyValues(
 
   return cleanResult;
 }
-
-/** Backward-compatible alias for validateKeyValues. */
-export const validateColumnValues = validateKeyValues;
 
 interface CompiledKeyExtractor {
   name: string;

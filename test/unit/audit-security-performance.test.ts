@@ -4,8 +4,8 @@ import { Cache } from "../../src/cache/cache.js";
 import { AutoIndexManager } from "../../src/core/auto-index.js";
 import { parsePath, parseColumnField, parseWhere, parseFindOptions } from "../../src/query/parser.js";
 import {
-  validateTableSchema,
-  validateColumnValues,
+  validateMultiKeySchema,
+  validateKeyValues,
   evolveSchemaAddKey,
 } from "../../src/core/table-schema.js";
 import {
@@ -66,14 +66,14 @@ describe("Comprehensive Audit: Security, Performance & Soundness", () => {
   describe("2. Security: Reserved Word & Prototype Pollution Prevention", () => {
     it("rejects prototype pollution keys (__proto__, prototype, constructor)", () => {
       expect(() => {
-        validateTableSchema({
+        validateMultiKeySchema({
           primaryKey: { name: "id", type: "string" },
           keys: JSON.parse('{"__proto__": {"type": "string"}}'),
         });
       }).toThrow(KvdbSchemaError);
 
       expect(() => {
-        validateTableSchema({
+        validateMultiKeySchema({
           primaryKey: { name: "id", type: "string" },
           keys: {
             constructor: { type: "string" },
@@ -84,7 +84,7 @@ describe("Comprehensive Audit: Security, Performance & Soundness", () => {
 
     it("rejects reserved internal keys in a case-insensitive manner", () => {
       expect(() => {
-        validateTableSchema({
+        validateMultiKeySchema({
           primaryKey: { name: "id", type: "string" },
           keys: {
             VALUE: { type: "string" },
@@ -93,7 +93,7 @@ describe("Comprehensive Audit: Security, Performance & Soundness", () => {
       }).toThrow(KvdbSchemaError);
 
       expect(() => {
-        validateTableSchema({
+        validateMultiKeySchema({
           primaryKey: { name: "id", type: "string" },
           keys: {
             Expires_At: { type: "number" },
@@ -102,7 +102,7 @@ describe("Comprehensive Audit: Security, Performance & Soundness", () => {
       }).toThrow(KvdbSchemaError);
 
       expect(() => {
-        validateTableSchema({
+        validateMultiKeySchema({
           primaryKey: { name: "_id", type: "string" },
           keys: {},
         });
@@ -727,19 +727,19 @@ describe("Comprehensive Audit: Security, Performance & Soundness", () => {
       };
 
       expect(() => {
-        validateColumnValues(schema, { toString: "malicious" });
+        validateKeyValues(schema, { toString: "malicious" });
       }).toThrow(KvdbSchemaError);
 
       expect(() => {
-        validateColumnValues(schema, { valueOf: 123 });
+        validateKeyValues(schema, { valueOf: 123 });
       }).toThrow(KvdbSchemaError);
 
       expect(() => {
-        validateColumnValues(schema, { hasOwnProperty: true });
+        validateKeyValues(schema, { hasOwnProperty: true });
       }).toThrow(KvdbSchemaError);
 
       expect(() => {
-        validateColumnValues(schema, { constructor: "attacker" });
+        validateKeyValues(schema, { constructor: "attacker" });
       }).toThrow(KvdbSchemaError);
     });
   });

@@ -44,6 +44,12 @@ const adults = await users.find({ where: { "profile.age": { $gt: 18 } } });
 const plan = await users.explain({ where: { "profile.age": { $gt: 18 } } });
 ```
 
+> **Defaults & Gotchas at a Glance**
+> - **Recommended path**: `KVDB.open(...)` → `defineSchema(...)` + `db.schemaTable(...)` → `insert()` / `getBy()` / `find()`. Always use **`keys`** as the canonical term (`schema.keys`, `set(k, v, { keys })`, `record.keys`, `where: { keys: ..., value: ... }`); `columns` stays accepted strictly for backward compatibility.
+> - **`autoBatch` is ON by default** (20ms / 50 writes). Reads through the SDK see pending writes immediately; call `await table.flush()` before reading from an external SQL client.
+> - **Queue `priority`**: lower number = higher priority (`-10` runs before `0` and `10`).
+> - **Strict URL schemes**: `KVDB.open()` throws `KvdbConfigError` on unrecognized `scheme://` URLs (e.g. `postgre://...`) instead of silently creating a local SQLite file.
+
 ---
 
 ## Dynamic Multi-Keys & Native Physical Indexes

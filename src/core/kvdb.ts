@@ -745,6 +745,15 @@ export function detectDriverFromUrl(url: string): KVDBDriverName {
   if (trimmed.startsWith("redis://") || trimmed.startsWith("rediss://")) {
     return "redis";
   }
+  if (trimmed.startsWith("sqlite://") || trimmed.startsWith("sqlite:")) {
+    return "sqlite";
+  }
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed);
+  if (schemeMatch) {
+    throw new KvdbConfigError(
+      `Unsupported database URL scheme "${schemeMatch[1]}://". Supported schemes: sqlite://, postgres://, postgresql://, mysql://, mysql2://, mariadb://, mongodb://, mongodb+srv://, redis://, rediss:// (or pass a local SQLite file path / ":memory:").`,
+    );
+  }
   return "sqlite";
 }
 

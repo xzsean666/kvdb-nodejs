@@ -24,7 +24,7 @@ import type {
   MultiKeySchema,
 } from "../../core/table-schema.js";
 import {
-  validateTableSchema,
+  validateMultiKeySchema,
   normalizeTableSchema,
   schemasEqual,
 } from "../../core/table-schema.js";
@@ -761,7 +761,7 @@ export class MysqlDriver implements Driver {
 
       const resolved = (schema ?? (existingSchemaJson ? JSON.parse(existingSchemaJson) : undefined)) as TableSchema<Columns> | undefined;
       if (!resolved) return undefined;
-      validateTableSchema(resolved);
+      validateMultiKeySchema(resolved);
       const norm = normalizeTableSchema(resolved);
       const physical = schemaTableName(name);
 

@@ -94,6 +94,7 @@ export async function runUpdateWhere<Value, Columns extends Record<string, unkno
   options: {
     limit?: number;
     batchSize?: number;
+    keys?: Record<string, unknown>;
     columns?: Record<string, unknown>;
     includeDeleted?: boolean;
   } = {},
@@ -138,6 +139,7 @@ export async function runUpdateWhere<Value, Columns extends Record<string, unkno
   let buffer: string[] = [];
   for await (const entry of host.findCursor({
     where,
+    keys: options.keys,
     columns: options.columns,
     limit: options.limit,
     includeDeleted: options.includeDeleted,
@@ -164,6 +166,7 @@ export async function runDeleteWhere<Value, Columns extends Record<string, unkno
   options: {
     limit?: number;
     batchSize?: number;
+    keys?: Record<string, unknown>;
     columns?: Record<string, unknown>;
     hard?: boolean;
   } = {},
@@ -194,6 +197,7 @@ export async function runDeleteWhere<Value, Columns extends Record<string, unkno
   let buffer: string[] = [];
   for await (const entry of host.findCursor({
     where,
+    keys: options.keys,
     columns: options.columns,
     limit: options.limit,
     includeDeleted: Boolean(options.hard),

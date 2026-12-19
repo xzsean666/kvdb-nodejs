@@ -28,7 +28,7 @@ import { expiresAtFromTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
 import {
-  validateTableSchema,
+  validateMultiKeySchema,
   schemasEqual,
   normalizeTableSchema,
 } from "../../core/table-schema.js";
@@ -682,7 +682,7 @@ export class PostgresDriver implements Driver {
         if (client) await client.query("COMMIT");
         return undefined;
       }
-      validateTableSchema(resolved);
+      validateMultiKeySchema(resolved);
       const norm = normalizeTableSchema(resolved);
       const physical = schemaTableName(name);
 
