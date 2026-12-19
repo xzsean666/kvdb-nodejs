@@ -23,4 +23,4 @@ TASK-041
 3. 公共 API 保持完全向后兼容。
 
 ## Status
-TODO
+DONE

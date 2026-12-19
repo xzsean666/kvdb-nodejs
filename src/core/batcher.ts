@@ -1,4 +1,4 @@
-// WriteBatcher — in-memory micro-batch write & coalescing engine (docs/AI/tasks/TASK-029-AUTO-BATCH.md).
+// WriteBatcher — in-memory micro-batch write & coalescing engine (docs/AI/tasks/completed/TASK-029-AUTO-BATCH.md).
 //
 // Automatically aggregates discrete set(), update(), and delete() operations within
 // a configurable debounce window (default 20ms) or capacity threshold (default 50 items).
@@ -106,7 +106,7 @@ export interface PendingBatchItem<V = unknown> {
   type: BatchOpType;
   item?: BatchSetItem<V>;
   hadPriorSetInSameWindow?: boolean;
-  resolves: Array<(val?: any) => void>;
+  resolves: Array<(val?: boolean) => void>;
   rejects: Array<(err: unknown) => void>;
 }
 
@@ -232,7 +232,7 @@ export class WriteBatcher<V = unknown> {
             existing.item = cleanItem;
             existing.resolves = [
               ...priorResolves.map((prevResolve) => () => prevResolve(priorHadSet)),
-              resolve,
+              () => resolve(),
             ];
             existing.rejects.push(reject);
           } else {
@@ -251,7 +251,7 @@ export class WriteBatcher<V = unknown> {
               enqueuedAt: cleanItem.enqueuedAt,
               skipCache: Boolean(existing.item?.skipCache && cleanItem.skipCache),
             };
-            existing.resolves.push(resolve);
+            existing.resolves.push(() => resolve());
             existing.rejects.push(reject);
           }
         } else {
@@ -259,7 +259,7 @@ export class WriteBatcher<V = unknown> {
             key: cleanItem.key,
             type: "set",
             item: cleanItem,
-            resolves: [resolve],
+            resolves: [() => resolve()],
             rejects: [reject],
           });
         }
@@ -269,7 +269,7 @@ export class WriteBatcher<V = unknown> {
           key: cleanItem.key,
           type: "set",
           item: cleanItem,
-          resolves: [resolve],
+          resolves: [() => resolve()],
           rejects: [reject],
         });
       }

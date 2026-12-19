@@ -105,7 +105,9 @@ export class PubSubManager {
     const busListener = (payload: unknown, msg: PubSubMessage<unknown>) => {
       try {
         void Promise.resolve(handler(payload as T, msg as PubSubMessage<T>)).catch(() => {});
-      } catch {}
+      } catch {
+        // Isolate synchronous subscriber errors so other listeners still receive events.
+      }
     };
     const entry: SubscriberEntry = {
       handler: (payload, msg) => handler(payload as T, msg as PubSubMessage<T>),

@@ -17,4 +17,4 @@ TASK-042
 2. `pnpm exec tsc --noEmit --noUnusedLocals --noUnusedParameters`、`pnpm test`、`pnpm build` 100% 通过。
 
 ## Status
-TODO
+DONE

@@ -101,15 +101,8 @@ KVDB SDK 是一个面向 Node.js 的**高性能、多驱动、可扩展**的 KV 
 
 ## 5. Git 工作流
 
-每完成一个主要步骤后:
-
-```bash
-git add .
-git commit -m "feat: <描述当前步骤>"
-```
-
-❗ **不要 push**(除非用户显式要求)。提交信息结尾保留:
-`Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>`
+- **不主动提交或推送**：与 `docs/AI_AGENT_PROMPT.md` §2.7 保持一致，AI 默认不执行 `git commit` 或 `git push`，仅在用户显式要求时执行。
+- 仅在用户明确要求提交时，使用清晰的 Conventional Commits 提交信息（例如 `feat: <描述>` / `fix: <描述>` / `docs: <描述>`），不要硬编码特定模型名称。
 
 ---
 
@@ -122,7 +115,7 @@ git commit -m "feat: <描述当前步骤>"
 | 当前全局目标与演化路线 | `docs/AI/GOAL.md` |
 | 全局任务索引与依赖流转 | `docs/AI/TASK_INDEX.md` |
 | 当前会话状态、未解决问题、下一步 | `docs/AI/SESSION_STATE.md` |
-| 细粒度任务规格与验收要求 | `docs/AI/tasks/TASK-xxx.md` |
+| 细粒度任务规格与验收要求 | `docs/AI/tasks/TASK-xxx.md`（已完成归档于 `docs/AI/tasks/completed/`） |
 | 系统架构概览、模块边界、数据流 | `docs/ARCHITECTURE.md` |
 | 核心架构与设计决策记录 (ADR) | `docs/AI/DECISIONS.md` |
 | 公开 API、数据模型、契约、行为规格 | `docs/SPEC.md` |
@@ -133,7 +126,7 @@ git commit -m "feat: <描述当前步骤>"
 
 ## 7. 技术基线(本项目已确认)
 
-- Node.js v24+ / v26+ (开发机 v24/v26, 原生 node:sqlite 同步模块), pnpm 10.x, TypeScript 5.8。
+- Node.js `>=22.13.0`（支持 v22.13+ / v24+ / v26+，内置原生 `node:sqlite` 同步模块）, pnpm 10.x, TypeScript 5.8。
 - 包管理器:**pnpm**。
 - 模块格式:ESM(`"type": "module"`),同时产出 ESM + CJS + `.d.ts`(由 tsup/构建工具)。
 - 装饰器:**TC39 标准装饰器**(TS 5.x 原生),**不**用 `experimentalDecorators`。

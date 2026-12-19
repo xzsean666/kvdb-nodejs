@@ -51,12 +51,11 @@ import {
 } from "./sqlite-utils.js";
 import {
   escapeSqlLike as escapeLike,
-  formatSqlDefault,
   safeIndexName,
   schemaTableName,
 } from "../shared/schema-helpers.js";
 import { purgeRegisteredSyncSqlTables, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
-import { SqliteSchemaTable, sqliteType } from "./sqlite-schema-table.js";
+import { SqliteSchemaTable, createSqliteSchemaTableDdl } from "./sqlite-schema-table.js";
 
 const PROVIDER: ProviderName = "sqlite";
 
@@ -108,7 +107,7 @@ class SqliteDriver implements Driver {
   readonly capabilities = CAPABILITIES;
 
   private readonly dialect: SqliteDialect;
-  private readonly statements: {
+  private statements?: {
     get: StatementSync;
     upsert: StatementSync;
     delete: StatementSync;
@@ -225,14 +224,20 @@ class SqliteDriver implements Driver {
     );
   }
 
+  private requireStatements() {
+    if (!this.statements) throw new KvdbConnectionError("SqliteDriver is closed");
+    return this.statements;
+  }
+
   get(key: string): MaybePromise<RawEntry | undefined> {
     return this.withTxIsolation(() => {
-      const row = this.statements.get.get(key) as
+      const stmts = this.requireStatements();
+      const row = stmts.get.get(key) as
         | { value: string; expires_at: number | null }
         | undefined;
       if (row === undefined) return undefined;
       if (row.expires_at !== null && row.expires_at <= Date.now()) {
-        this.statements.delete.run(key);
+        stmts.delete.run(key);
         return undefined;
       }
       return { value: row.value, expiresAt: row.expires_at ?? undefined };
@@ -241,12 +246,13 @@ class SqliteDriver implements Driver {
 
   set(key: string, value: string, ttlMs?: number): MaybePromise<void> {
     return this.withTxIsolation(() => {
+      const stmts = this.requireStatements();
       if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
-        this.statements.delete.run(key);
+        stmts.delete.run(key);
         return;
       }
       const now = Date.now();
-      this.statements.upsert.run({
+      stmts.upsert.run({
         key,
         value,
         expiresAt: expiresAtFromTtl(ttlMs, now) ?? null,
@@ -256,32 +262,33 @@ class SqliteDriver implements Driver {
   }
 
   delete(key: string): MaybePromise<boolean> {
-    return this.withTxIsolation(() => Number(this.statements.delete.run(key).changes) > 0);
+    return this.withTxIsolation(() => Number(this.requireStatements().delete.run(key).changes) > 0);
   }
 
   update(key: string, mutate: UpdateMutator): MaybePromise<void> {
     return this.withTxIsolation(() => {
+      const stmts = this.requireStatements();
       // BEGIN IMMEDIATE takes the write lock up front, so a concurrent updater on
       // another connection waits rather than reading a stale value (lost update).
       runTransaction(this.database, () => {
-        const row = this.statements.get.get(key) as
+        const row = stmts.get.get(key) as
           | { value: string; expires_at: number | null }
           | undefined;
         let current: RawEntry | undefined;
         const now = Date.now();
         if (row !== undefined) {
           if (row.expires_at !== null && row.expires_at <= now) {
-            this.statements.delete.run(key);
+            stmts.delete.run(key);
           } else {
             current = { value: row.value, expiresAt: row.expires_at ?? undefined };
           }
         }
         const result = mutate(current);
         if (result.ttlMs !== undefined && (Number.isNaN(result.ttlMs) || result.ttlMs <= 0)) {
-          this.statements.delete.run(key);
+          stmts.delete.run(key);
           return;
         }
-        this.statements.upsert.run({
+        stmts.upsert.run({
           key,
           value: result.value,
           expiresAt: expiresAtFromTtl(result.ttlMs, now) ?? null,
@@ -348,12 +355,13 @@ class SqliteDriver implements Driver {
 
   has(key: string): MaybePromise<boolean> {
     return this.withTxIsolation(() => {
-      const row = this.statements.get.get(key) as
+      const stmts = this.requireStatements();
+      const row = stmts.get.get(key) as
         | { value: string; expires_at: number | null }
         | undefined;
       if (row === undefined) return false;
       if (row.expires_at !== null && row.expires_at <= Date.now()) {
-        this.statements.delete.run(key);
+        stmts.delete.run(key);
         return false;
       }
       return true;
@@ -402,13 +410,14 @@ class SqliteDriver implements Driver {
   setMany(entries: KVEntry[]): MaybePromise<void> {
     return this.withTxIsolation(() => {
       runTransaction(this.database, () => {
+        const stmts = this.requireStatements();
         const now = Date.now();
         for (const entry of entries) {
           if (entry.ttlMs !== undefined && (Number.isNaN(entry.ttlMs) || entry.ttlMs <= 0)) {
-            this.statements.delete.run(entry.key);
+            stmts.delete.run(entry.key);
             continue;
           }
-          this.statements.upsert.run({
+          stmts.upsert.run({
             key: entry.key,
             value: entry.value,
             expiresAt: expiresAtFromTtl(entry.ttlMs, now) ?? null,
@@ -460,7 +469,7 @@ class SqliteDriver implements Driver {
 
   getByPrefix(prefix: string): MaybePromise<KVEntry[]> {
     return this.withTxIsolation(() => {
-      const rows = this.statements.getByPrefix.all(
+      const rows = this.requireStatements().getByPrefix.all(
         `${escapeLike(prefix)}%`,
         Date.now(),
       ) as { key: string; value: string }[];
@@ -470,7 +479,7 @@ class SqliteDriver implements Driver {
 
   deleteByPrefix(prefix: string): MaybePromise<number> {
     return this.withTxIsolation(() =>
-      Number(this.statements.deleteByPrefix.run(`${escapeLike(prefix)}%`).changes),
+      Number(this.requireStatements().deleteByPrefix.run(`${escapeLike(prefix)}%`).changes),
     );
   }
 
@@ -626,39 +635,7 @@ class SqliteDriver implements Driver {
           validateMultiKeySchema(resolvedSchema);
           const norm = normalizeTableSchema(resolvedSchema);
           if (!existing) {
-            const pkSql = `${quoteIdent(norm.primaryKey.name)} ${
-              norm.primaryKey.type === "integer" ? "INTEGER PRIMARY KEY" : "TEXT PRIMARY KEY"
-            }`;
-            const definitions = Object.entries(norm.keys)
-              .map(
-                ([column, definition]) =>
-                  `${quoteIdent(column)} ${sqliteType(definition.type)}${
-                    definition.nullable === false ? " NOT NULL" : ""
-                  }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default)}` : ""}`,
-              )
-              .join(",\n");
-            const tsDefs =
-              norm.timestamps !== false ? ', "created_at" INTEGER NOT NULL, "updated_at" INTEGER NOT NULL' : "";
-            this.database.exec(
-              `CREATE TABLE IF NOT EXISTS ${quoteIdent(physical)} (${pkSql}, ${definitions}${
-                definitions ? "," : ""
-              } "value" TEXT NOT NULL, "expires_at" INTEGER${tsDefs})`,
-            );
-            this.database.exec(
-              `CREATE INDEX IF NOT EXISTS ${quoteIdent(
-                safeIndexName(`${physical}_expires_at`),
-              )} ON ${quoteIdent(physical)} ("expires_at")`,
-            );
-            for (const [column, definition] of Object.entries(norm.keys)) {
-              if (definition.index) {
-                this.createColumnIndex(
-                  physical,
-                  column,
-                  typeof definition.index === "object" ? definition.index : {},
-                );
-              }
-            }
-            for (const index of norm.indexes) this.createCompositeIndex(physical, index);
+            createSqliteSchemaTableDdl(this.database, physical, norm);
             withStatement(
               this.database,
               "INSERT INTO kvdb_schema_registry (logical_name, schema_json) VALUES (?, ?)",
@@ -682,31 +659,6 @@ class SqliteDriver implements Driver {
       this.schemaTables.add(tbl);
       return tbl;
     });
-  }
-
-  private createColumnIndex(
-    table: string,
-    column: string,
-    options: { name?: string; unique?: boolean },
-  ): void {
-    const index = safeIndexName(options.name ?? `${table}_${column}_idx`);
-    this.database.exec(
-      `CREATE ${options.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
-        index,
-      )} ON ${quoteIdent(table)} (${quoteIdent(column)})`,
-    );
-  }
-
-  private createCompositeIndex(
-    table: string,
-    definition: { name?: string; keys: string[]; unique?: boolean },
-  ): void {
-    const index = safeIndexName(definition.name ?? `${table}_${definition.keys.join("_")}_idx`);
-    this.database.exec(
-      `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
-        index,
-      )} ON ${quoteIdent(table)} (${definition.keys.map(quoteIdent).join(",")})`,
-    );
   }
 
   purgeExpired(): MaybePromise<number> {
@@ -784,7 +736,7 @@ class SqliteDriver implements Driver {
     closeStatement(this.statements?.delete);
     closeStatement(this.statements?.getByPrefix);
     closeStatement(this.statements?.deleteByPrefix);
-    (this as unknown as { statements?: unknown }).statements = undefined;
+    this.statements = undefined;
     for (const tbl of this.schemaTables) {
       tbl.dispose();
     }

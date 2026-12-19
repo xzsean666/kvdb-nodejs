@@ -16,9 +16,9 @@ import { serializeFast, deserialize } from "../core/serializer.js";
 import { remainingTtl } from "../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../core/errors.js";
 
-/** A store, or shorthand spec resolved into one. */
 import { RedisStore } from "./stores/redis-store.js";
 
+/** A store, or shorthand spec resolved into one. */
 export type CacheStoreSpec =
   | KVStore
   | "memory"
@@ -100,7 +100,9 @@ export class Cache {
       for (const s of resolved) {
         try {
           void Promise.resolve(s.close?.()).catch(() => {});
-        } catch {}
+        } catch {
+          // Best-effort cleanup of already-initialized tiers before rethrowing.
+        }
       }
       throw err;
     }

@@ -1,4 +1,4 @@
-// Types and contracts for the reliable Queue subsystem (docs/AI/tasks/TASK-028-QUEUE.md).
+// Types and contracts for the reliable Queue subsystem (docs/AI/tasks/completed/TASK-028-QUEUE.md).
 
 export type JobState = "waiting" | "active" | "delayed" | "completed" | "failed";
 

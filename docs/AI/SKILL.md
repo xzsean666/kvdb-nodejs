@@ -5,7 +5,7 @@ description: "Node.js (>=22.13/24/26) multi-driver KV + Multi-Key physical index
 
 # kvdb-sdk AI Skill & Verified Integration Guide
 
-> 所有 API 签名均已对照 `src/` 源码核实，专供 AI 编程助手与开发者快速、零幻觉地接入或维护 `kvdb-sdk`（当前版本 `1.0.0`，源码路径 `/ssd0/git/kvdb-nodejs`，托管账号 `xzsean666`）。
+> 所有 API 签名均已对照 `src/` 源码核实，专供 AI 编程助手与开发者快速、零幻觉地接入或维护 `kvdb-sdk`（当前版本 `1.0.0`）。
 
 ---
 
@@ -29,10 +29,10 @@ description: "Node.js (>=22.13/24/26) multi-driver KV + Multi-Key physical index
 
 - **Node.js 要求**：`>=22.13.0`（SQLite 直连内置 `node:sqlite`，**零依赖、零 C++ 编译**）。
 - **按需安装可选 peer 依赖**：`pg`（PostgreSQL）、`mysql2`（MySQL/MariaDB）、`mongodb`（MongoDB）、`ioredis`（Redis）。
-- **Git 依赖锁定**（业务项目接入时用最新 commit hash）：
+- **Git 依赖锁定**（若通过 Git 仓库接入，建议锁定具体 commit hash）：
   ```bash
-  git -C /ssd0/git/kvdb-nodejs rev-parse HEAD
-  # package.json: "kvdb-sdk": "git+https://github.com/xzsean666/kvdb-nodejs.git#<COMMIT_HASH>"
+  git rev-parse HEAD
+  # package.json: "kvdb-sdk": "git+<REPO_URL>#<COMMIT_HASH>"
   ```
 - **可用子路径导出**（Tree-shakeable 入口）：
   - `kvdb-sdk`（主入口）
@@ -328,8 +328,8 @@ try {
 
 ## 9. 本地维护与热修复 SOP
 
-1. `cd /ssd0/git/kvdb-nodejs && gh auth switch --user xzsean666`
+1. 在仓库根目录执行，并确认 Git / 认证配置与远程仓库匹配。
 2. 遵循 `AGENTS.md`（先读 `docs/AI/SESSION_STATE.md`），保持模块化与零未使用变量。
 3. 验证命令：`pnpm typecheck:strict && pnpm test && pnpm build && pnpm examples`
 4. 多引擎实库合规（需 Docker）：`pnpm test:compliance:all`
-5. 不要擅自 `git push`，除非用户显式要求。
+5. 不要擅自 `git commit` 或 `git push`，除非用户显式要求。

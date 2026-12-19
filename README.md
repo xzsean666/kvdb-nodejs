@@ -234,4 +234,4 @@ pnpm build
 
 ## License
 
-MIT
+[MIT](./LICENSE) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md)

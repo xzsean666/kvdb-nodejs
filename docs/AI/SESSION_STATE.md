@@ -46,8 +46,8 @@
 - **MongoDB & Redis** ([compiler.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mongodb/compiler.ts), [mongodb-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mongodb/mongodb-driver.ts), [mongo-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/mongodb/mongo-schema-table.ts), [redis-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/redis/redis-driver.ts))：MongoDB `$like` PCRE ReDoS 防护、`_v` CAS 防 ABA、先建索引再注册、`safeIndexName`、`timestamps: false` 完整支持、`addKey`/`addIndex` 事务 session 透传、`countByColumn` JSON 规范化、`ttlMs <= 0` 删除、复用 `findCursor` 与 `escapeMongoRegex`；Redis `readKeysWithTtl` `-2` 过期修正、`SCAN` 去重、`nativeRateLimitConsume` 参数校验与移除 `math.floor`、复用 `REDIS_CAPABILITIES`。
 
 ### 测试与回归
-- 新增 [task072-comprehensive-audit-fixes.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task072-comprehensive-audit-fixes.test.ts)。
-- 稳定 [task051-pushdown-explain.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/task051-pushdown-explain.test.ts) 的 `yieldEvery` 事件循环让渡断言。
+- 新增 [audit-regression-multikey-consistency.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/audit-regression-multikey-consistency.test.ts)。
+- 稳定 [query-pushdown-explain.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/query-pushdown-explain.test.ts) 的 `yieldEvery` 事件循环让渡断言。
 - 同步更新 [maintenance.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/maintenance.test.ts)、[postgres-e2e.test.ts](file:///ssd0/git/kvdb-nodejs/test/e2e/postgres-e2e.test.ts) 与 [postgres-multikey.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/postgres-multikey.test.ts) 以匹配修正后的 `ttlMs <= 0` 立即删除与真实 `JSONB` 对象返回契约。
 
 ---
@@ -69,7 +69,7 @@
 
 ## 4. v1.0.0 架构瘦身、统一契约与文档清理（`TASK-072` ~ `TASK-073`）
 
-- **模块认知拆分**（零运行时循环依赖，全仓 **0 个文件 ≥ 800 行**，最大 `sqlite-driver.ts` 794 行）：
+- **模块认知拆分**（零运行时循环依赖，全仓 **0 个文件 ≥ 800 行**，最大 `redis-driver.ts` 766 行）：
   - `src/core/table.ts`：`2,323 → 735` 行，拆出 `table-read.ts`（742L）、`table-write.ts`（699L）、`table-delete.ts`（377L）。
   - `src/queue/queue.ts`：`1,000 → 548` 行，拆出 `queue-schedule.ts`（229L）、`queue-admin.ts`（164L）。
   - `src/core/kvdb.ts`：`840 → 719` 行，拆出 `kvdb-factory.ts`（129L）。
@@ -89,3 +89,21 @@ pnpm examples
 # 需启动 docker-compose.test.yml
 pnpm test:compliance:all
 ```
+
+---
+
+## 5. 全面质量与 AI 友好性升级收尾
+
+- **开源与发布基础件**：新增 [LICENSE](file:///ssd0/git/kvdb-nodejs/LICENSE)（MIT）、[CHANGELOG.md](file:///ssd0/git/kvdb-nodejs/CHANGELOG.md)（v1.0.0 破坏性变更与 `columns` → `keys` 迁移指南）与 [CONTRIBUTING.md](file:///ssd0/git/kvdb-nodejs/CONTRIBUTING.md)，并在 [README.md](file:///ssd0/git/kvdb-nodejs/README.md) 增加链接。
+- **CI 矩阵**：[.github/workflows/ci.yml](file:///ssd0/git/kvdb-nodejs/.github/workflows/ci.yml) 新增 `compat` 矩阵 job（Node `22` / `24` 运行 `lint` / `build` / `test`），保留 `verify` job 执行 5 引擎实库合规。
+- **规则与任务目录收敛**：
+  - 统一 [AGENTS.md](file:///ssd0/git/kvdb-nodejs/AGENTS.md) 与 `docs/AI_AGENT_PROMPT.md` 的 Git 提交规则（不默认自动 commit/push，移除硬编码模型署名），并将 Node 版本基线对齐 `package.json`（`>=22.13.0`）。
+  - 去除 [SKILL.md](file:///ssd0/git/kvdb-nodejs/docs/AI/SKILL.md) 中硬编码的本机路径与个人账号，保持开源可移植。
+  - 修复 `TASK-042` ~ `TASK-046` 陈旧 `TODO` 状态并将全部 27 个已完成任务文件归档至 `docs/AI/tasks/completed/`（活跃目录清零）。
+  - 修正 `src/queue/*.ts` 与 `src/core/batcher.ts` 的任务文档引用路径。
+- **代码与类型细节收口**：
+  - [batcher.ts](file:///ssd0/git/kvdb-nodejs/src/core/batcher.ts)：`PendingBatchItem.resolves` 从 `any` 收紧为 `boolean`。
+  - [sqlite-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-driver.ts) 与 [sqlite-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-schema-table.ts)：`statements` 改为可选并通过 `requireStatements()` 抛出显式 `KvdbConnectionError`，消除关闭/销毁处的 `as unknown as`；并将建表/建索引 DDL（`createSqliteSchemaTableDdl`）下沉至 `sqlite-schema-table.ts`，`sqlite-driver.ts` 降至 746 行，全仓保持 0 个文件 ≥ 800 行。
+  - [cache.ts](file:///ssd0/git/kvdb-nodejs/src/cache/cache.ts)：修复错位注释。
+  - 为 `metrics.ts`、`sqlite-store.ts`、`cache.ts`、`pubsub.ts` 的 4 处空 `catch {}` 补充原因注释。
+- **测试命名领域化**：将 17 个 `test/unit/taskNNN-*.test.ts` 重命名为按功能域组织的清晰文件名，同步更新 [TASK_INDEX.md](file:///ssd0/git/kvdb-nodejs/docs/AI/TASK_INDEX.md) 与本文件。

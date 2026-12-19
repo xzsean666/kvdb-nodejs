@@ -165,7 +165,9 @@ export class MetricsCollector {
     for (const hook of this.hooks) {
       try {
         hook(event);
-      } catch {}
+      } catch {
+        // Isolate subscriber hook errors from the database data path.
+      }
     }
   }
 }

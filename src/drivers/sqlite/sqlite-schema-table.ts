@@ -8,7 +8,7 @@ import { compileWhere, compileOrderBy } from "../../query/compiler.js";
 import { parseSelectPaths, reconstructProjectedValueJson } from "../../query/projection.js";
 import { SqliteDialect } from "./dialect.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
-import { KvdbConfigError } from "../../core/errors.js";
+import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { serialize, deserialize } from "../../core/serializer.js";
 import {
   schemasEqual,
@@ -17,6 +17,7 @@ import {
 } from "../../core/table-schema.js";
 import type {
   TableSchema,
+  NormalizedSchema,
   KeyDefinition,
   TableIndexDefinition,
   MultiKeyIndexDefinition,
@@ -49,7 +50,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   implements SchemaTableDriver<unknown, Columns>
 {
   schema: TableSchema<Columns>;
-  private statements!: {
+  private statements?: {
     get: StatementSync;
     delete: StatementSync;
     upsert: StatementSync;
@@ -84,7 +85,14 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     clearSqliteStatementCache(this.fullBatchStatements);
     clearSqliteStatementCache(this.batchStatements);
     this.closeOwnStatements();
-    this.statements = undefined as unknown as typeof this.statements;
+    this.statements = undefined;
+  }
+
+  private requireStatements() {
+    if (!this.statements) {
+      throw new KvdbConnectionError(`SqliteSchemaTable "${this.logicalName}" is disposed`);
+    }
+    return this.statements;
   }
 
   private getBatchStatement(kind: "get" | "delete" | "exists", size: number): StatementSync {
@@ -189,22 +197,24 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     ttlMs?: number,
   ): MaybePromise<void> {
     return this.withTxIsolation(() => {
+      const stmts = this.requireStatements();
       if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
-        this.statements.delete.run(key);
+        stmts.delete.run(key);
         return;
       }
       const params = this.buildRowParams(key, value, columns, ttlMs, Date.now());
-      this.statements.upsert.run(params);
+      stmts.upsert.run(params);
     });
   }
 
   getRecord(key: string | number): MaybePromise<SchemaRowRecord | undefined> {
     return this.withTxIsolation(() => {
-      const row = this.statements.get.get(key) as Record<string, unknown> | undefined;
+      const stmts = this.requireStatements();
+      const row = stmts.get.get(key) as Record<string, unknown> | undefined;
       if (!row) return undefined;
       const expiry = row.expires_at as number | null;
       if (expiry !== null && expiry <= Date.now()) {
-        this.statements.delete.run(key);
+        stmts.delete.run(key);
         return undefined;
       }
       return this.mapSchemaRow(row);
@@ -243,15 +253,16 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
 
   getRecordByKey(keyName: string, keyValue: unknown): MaybePromise<SchemaRowRecord | undefined> {
     return this.withTxIsolation(() => {
+      const stmts = this.requireStatements();
       const pk = this.pkName;
       if (keyName === pk) {
-        const row = this.statements.get.get(keyValue as string | number) as
+        const row = stmts.get.get(keyValue as string | number) as
           | Record<string, unknown>
           | undefined;
         if (!row) return undefined;
         const expiry = row.expires_at as number | null;
         if (expiry !== null && expiry <= Date.now()) {
-          this.statements.delete.run(keyValue as string | number);
+          stmts.delete.run(keyValue as string | number);
           return undefined;
         }
         return this.mapSchemaRow(row);
@@ -271,12 +282,12 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
                 : 0
               : (keyValue as SQLInputValue);
 
-      let stmt = this.statements.getBy.get(keyName);
+      let stmt = stmts.getBy.get(keyName);
       if (!stmt) {
         stmt = this.database.prepare(
           `SELECT * FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(keyName)} = ? AND ("expires_at" IS NULL OR "expires_at" > ?) LIMIT 1`,
         );
-        this.statements.getBy.set(keyName, stmt);
+        stmts.getBy.set(keyName, stmt);
       }
 
       const row = stmt.get(param, Date.now()) as Record<string, unknown> | undefined;
@@ -291,20 +302,21 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   ): MaybePromise<void> {
     return this.withTxIsolation(() => {
       runTransaction(this.database, () => {
-        const row = this.statements.get.get(key) as Record<string, unknown> | undefined;
+        const stmts = this.requireStatements();
+        const row = stmts.get.get(key) as Record<string, unknown> | undefined;
         let current: SchemaRowRecord | undefined;
         const now = Date.now();
         if (row) {
           const expiry = row.expires_at as number | null;
           if (expiry !== null && expiry <= now) {
-            this.statements.delete.run(key);
+            stmts.delete.run(key);
           } else {
             current = this.mapSchemaRow(row);
           }
         }
         const result = mutate(current);
         if (result.ttlMs !== undefined && (Number.isNaN(result.ttlMs) || result.ttlMs <= 0)) {
-          this.statements.delete.run(key);
+          stmts.delete.run(key);
           return;
         }
         const cols =
@@ -314,13 +326,13 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
               ? current.columns
               : {};
         const params = this.buildRowParams(key, result.value, cols, result.ttlMs, now);
-        this.statements.upsert.run(params);
+        stmts.upsert.run(params);
       }, "IMMEDIATE");
     });
   }
 
   delete(key: string | number): MaybePromise<boolean> {
-    return this.withTxIsolation(() => Number(this.statements.delete.run(key).changes) > 0);
+    return this.withTxIsolation(() => Number(this.requireStatements().delete.run(key).changes) > 0);
   }
 
   setRecords(
@@ -333,14 +345,15 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   ): MaybePromise<void> {
     return this.withTxIsolation(() => {
       runTransaction(this.database, () => {
+        const stmts = this.requireStatements();
         const now = Date.now();
         for (const item of items) {
           if (item.ttlMs !== undefined && (Number.isNaN(item.ttlMs) || item.ttlMs <= 0)) {
-            this.statements.delete.run(item.key);
+            stmts.delete.run(item.key);
             continue;
           }
           const params = this.buildRowParams(item.key, item.value, item.columns, item.ttlMs, now);
-          this.statements.upsert.run(params);
+          stmts.upsert.run(params);
         }
       }, "IMMEDIATE");
     });
@@ -618,4 +631,73 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
 
 export function sqliteType(type: string): string {
   return type === "number" ? "REAL" : type === "integer" || type === "boolean" ? "INTEGER" : "TEXT";
+}
+
+function createColumnIndex(
+  database: DatabaseSync,
+  table: string,
+  column: string,
+  options: { name?: string; unique?: boolean },
+): void {
+  const index = safeIndexName(options.name ?? `${table}_${column}_idx`);
+  database.exec(
+    `CREATE ${options.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
+      index,
+    )} ON ${quoteIdent(table)} (${quoteIdent(column)})`,
+  );
+}
+
+function createCompositeIndex(
+  database: DatabaseSync,
+  table: string,
+  definition: { name?: string; keys: string[]; unique?: boolean },
+): void {
+  const index = safeIndexName(definition.name ?? `${table}_${definition.keys.join("_")}_idx`);
+  database.exec(
+    `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
+      index,
+    )} ON ${quoteIdent(table)} (${definition.keys.map(quoteIdent).join(",")})`,
+  );
+}
+
+/** Create the physical SQLite table, expires_at index, and declared single/composite indexes. */
+export function createSqliteSchemaTableDdl(
+  database: DatabaseSync,
+  physical: string,
+  norm: NormalizedSchema,
+): void {
+  const pkSql = `${quoteIdent(norm.primaryKey.name)} ${
+    norm.primaryKey.type === "integer" ? "INTEGER PRIMARY KEY" : "TEXT PRIMARY KEY"
+  }`;
+  const definitions = Object.entries(norm.keys)
+    .map(
+      ([column, definition]) =>
+        `${quoteIdent(column)} ${sqliteType(definition.type)}${
+          definition.nullable === false ? " NOT NULL" : ""
+        }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default)}` : ""}`,
+    )
+    .join(",\n");
+  const tsDefs =
+    norm.timestamps !== false ? ', "created_at" INTEGER NOT NULL, "updated_at" INTEGER NOT NULL' : "";
+  database.exec(
+    `CREATE TABLE IF NOT EXISTS ${quoteIdent(physical)} (${pkSql}, ${definitions}${
+      definitions ? "," : ""
+    } "value" TEXT NOT NULL, "expires_at" INTEGER${tsDefs})`,
+  );
+  database.exec(
+    `CREATE INDEX IF NOT EXISTS ${quoteIdent(
+      safeIndexName(`${physical}_expires_at`),
+    )} ON ${quoteIdent(physical)} ("expires_at")`,
+  );
+  for (const [column, definition] of Object.entries(norm.keys)) {
+    if (definition.index) {
+      createColumnIndex(
+        database,
+        physical,
+        column,
+        typeof definition.index === "object" ? definition.index : {},
+      );
+    }
+  }
+  for (const index of norm.indexes) createCompositeIndex(database, physical, index);
 }

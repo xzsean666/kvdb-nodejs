@@ -1,5 +1,5 @@
 // Worker — concurrent job runner with visibility timeout leases, auto-heartbeat,
-// backoff retries, and graceful shutdown (docs/AI/tasks/TASK-028-QUEUE.md).
+// backoff retries, and graceful shutdown (docs/AI/tasks/completed/TASK-028-QUEUE.md).
 
 import { EventEmitter } from "node:events";
 import type { Queue } from "./queue.js";

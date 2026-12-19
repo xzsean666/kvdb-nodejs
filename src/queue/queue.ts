@@ -1,4 +1,4 @@
-// Queue — persistent, zero-dependency, crash-resilient task queue (docs/AI/tasks/TASK-028-QUEUE.md).
+// Queue — persistent, zero-dependency, crash-resilient task queue (docs/AI/tasks/completed/TASK-028-QUEUE.md).
 
 import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";

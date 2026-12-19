@@ -83,7 +83,9 @@ export class SqliteCacheStore implements KVStore {
     } catch (err) {
       try {
         this.database.close();
-      } catch {}
+      } catch {
+        // Preserve the original initialization error over secondary close failures.
+      }
       throw err;
     }
   }

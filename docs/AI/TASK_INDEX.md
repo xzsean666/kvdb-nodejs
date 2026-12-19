@@ -72,16 +72,16 @@
 | **TASK-060** | Core、WriteBatcher、Cache、KVDB 与 TC39 Decorators 并发一致性修复 | M8 | **DONE** | TASK-059 | `src/core/*`, `src/cache/*`, `src/decorators/*` |
 | **TASK-061** | 五大驱动与物理 SchemaTable 事务隔离、批处理分块与协议边界修复 | M8 | **DONE** | TASK-060 | `src/drivers/*` |
 | **TASK-062** | Queue、Worker、Blob、Lock、RateLimiter、Idempotency 与 PubSub 子系统修复 | M8 | **DONE** | TASK-061 | `src/queue/*`, `src/blob/*`, `src/lock/*`, `src/limiter/*`, `src/idempotency/*`, `src/pubsub/*` |
-| **TASK-063** | 全面审计修复回归测试、AI 状态交接与 5 引擎实库验证 | M8 | **DONE** | TASK-062 | `test/unit/task059-063-audit-fixes.test.ts`, `docs/AI/*` |
+| **TASK-063** | 全面审计修复回归测试、AI 状态交接与 5 引擎实库验证 | M8 | **DONE** | TASK-062 | `test/unit/audit-regression-drivers-subsystems.test.ts`, `docs/AI/*` |
 | **TASK-064** | 零配置连接 `KVDB.open`、`Symbol.asyncDispose`、错误增强、自省与慢查询监控 | M9 | **DONE** | TASK-063 | `src/core/kvdb.ts`, `src/core/errors.ts`, `src/lock/*`, `src/pubsub/*`, `src/metrics/*`, `src/index.ts` |
 | **TASK-065** | `defineSchema` 类型推导、`getOrSet` 单飞防击穿、`findOne`/`setIfAbsent`/`patch`/`getOrThrow` | M9 | **DONE** | TASK-064 | `src/core/table-schema.ts`, `src/core/table.ts`, `src/core/kvdb.ts`, `src/index.ts` |
 | **TASK-066** | 批量/流式与诊断增强 (`paginate`/`scan`/`keys`/`updateMany`/`updateWhere`/`deleteWhere`/`getBlobStream`/`explain`) | M9 | **DONE** | TASK-065 | `src/core/table.ts`, `src/core/table-query.ts` |
-| **TASK-067** | Milestone 9 单元测试、生产示例与 5 引擎全量回归验证 | M9 | **DONE** | TASK-066 | `test/unit/task064-067-production-dx.test.ts`, `examples/27-production-dx-ergonomics.ts`, `docs/AI/*` |
+| **TASK-067** | Milestone 9 单元测试、生产示例与 5 引擎全量回归验证 | M9 | **DONE** | TASK-066 | `test/unit/production-dx-ergonomics.test.ts`, `examples/27-production-dx-ergonomics.ts`, `docs/AI/*` |
 | **TASK-068** | Multi-Key `KeyDefinition.path` 与预编译 O(1) 自动键提取校验 | M10 | **DONE** | TASK-067 | `src/core/table-schema.ts`, `src/core/table-mutations.ts` |
 | **TASK-069** | `Table` / `autoBatch` 全写入更新链路自动同步与 `insert()` | M10 | **DONE** | TASK-068 | `src/core/table.ts`, `src/core/table-batch.ts`, `src/core/batcher.ts`, `src/index.ts` |
-| **TASK-070** | Multi-Key 自动同步单元测试与多引擎回归验证 | M10 | **DONE** | TASK-069 | `test/unit/task068-070-multikey-autosync.test.ts`, `examples/27-production-dx-ergonomics.ts`, `docs/AI/*` |
-| **TASK-071** | `table-cache`/`table-dx` 拆分、统一 `keys` 语义与严格 URL 校验 | M11 | **DONE** | TASK-070 | `src/core/*`, `src/drivers/*`, `src/query/parser.ts`, `test/unit/task071-comprehensive-optimizations.test.ts`, `test/unit/skill-doctest.test.ts` |
-| **TASK-072** | 全仓深度审计修复、Multi-Key 跨引擎一致性与安全并发加固 | M11 | **DONE** | TASK-071 | `src/*`, `test/unit/task072-comprehensive-audit-fixes.test.ts`, `docs/AI/*` |
+| **TASK-070** | Multi-Key 自动同步单元测试与多引擎回归验证 | M10 | **DONE** | TASK-069 | `test/unit/multikey-autosync.test.ts`, `examples/27-production-dx-ergonomics.ts`, `docs/AI/*` |
+| **TASK-071** | `table-cache`/`table-dx` 拆分、统一 `keys` 语义与严格 URL 校验 | M11 | **DONE** | TASK-070 | `src/core/*`, `src/drivers/*`, `src/query/parser.ts`, `test/unit/keys-unification-and-url-validation.test.ts`, `test/unit/skill-doctest.test.ts` |
+| **TASK-072** | 全仓深度审计修复、Multi-Key 跨引擎一致性与安全并发加固 | M11 | **DONE** | TASK-071 | `src/*`, `test/unit/audit-regression-multikey-consistency.test.ts`, `docs/AI/*` |
 | **TASK-073** | v1.0.0 大版本跨越：彻底移除 `columns` 别名统一 `keys` 与 MySQL JSON null 对齐 | M12 | **DONE** | TASK-072 | `package.json`, `src/core/table*.ts`, `src/query/parser.ts`, `src/drivers/*`, `src/queue/*`, `examples/*`, `test/*`, `docs/*` |
 
 ---
