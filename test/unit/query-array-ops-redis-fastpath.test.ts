@@ -105,6 +105,18 @@ describe("TASK-053: $all / $size Array Operators & Redis Native Fast-Paths", () 
         calls.push(`EVAL:${numKeys}`);
         const keys = args.slice(0, numKeys);
         const argv = args.slice(numKeys);
+        if (script.includes("INCR")) {
+          const existing = store.get(keys[0]!);
+          if (existing && existing.exp > Date.now()) {
+            return 0;
+          }
+          store.set(keys[0]!, { val: argv[0]!, exp: Date.now() + Number(argv[1]) });
+          const fenceKey = keys[1]!;
+          const prevFence = Number(store.get(fenceKey)?.val ?? "0");
+          const nextFence = prevFence + 1;
+          store.set(fenceKey, { val: String(nextFence), exp: Date.now() + Number(argv[2]) });
+          return nextFence;
+        }
         if (script.includes("PEXPIRE")) {
           const item = store.get(keys[0]!);
           if (item && item.val === argv[0] && item.exp > Date.now()) {
@@ -154,12 +166,18 @@ describe("TASK-053: $all / $size Array Operators & Redis Native Fast-Paths", () 
 
     const h1 = await db.acquireLock("job:1", { ttlMs: 5000, waitTimeoutMs: 50 });
     expect(h1).not.toBeNull();
+    expect(h1!.fencingToken).toBe(1);
     const h2 = await db.acquireLock("job:1", { ttlMs: 5000, waitTimeoutMs: 20, retryIntervalMs: 10 });
     expect(h2).toBeNull();
 
     expect(await h1!.extend(8000)).toBe(true);
     expect(await h1!.release()).toBe(true);
     expect(await h1!.extend(8000)).toBe(false);
+
+    const h3 = await db.acquireLock("job:1", { ttlMs: 5000, waitTimeoutMs: 50 });
+    expect(h3).not.toBeNull();
+    expect(h3!.fencingToken).toBe(2);
+    await h3!.release();
 
     const limiter = db.rateLimiter({ limit: 2, windowMs: 10_000 });
     const r1 = await limiter.consume("ip:1");
@@ -170,7 +188,6 @@ describe("TASK-053: $all / $size Array Operators & Redis Native Fast-Paths", () 
     expect(r3.allowed).toBe(false);
     expect(r3.current).toBe(3);
 
-    expect(calls.some((c) => c.startsWith("SET:t53__kvdb_locks:job:1"))).toBe(true);
     expect(calls.some((c) => c === "EVAL:2")).toBe(true);
   });
 });

@@ -21,15 +21,26 @@ import type { JsonValue } from "../../types/json.js";
 export class PostgresDialect implements SqlDialect {
   private readonly column: string;
   private readonly jsonColumns?: ReadonlySet<string>;
-  constructor(column: string = "value", jsonColumns?: ReadonlySet<string>) {
+  private readonly nonStringColumns?: ReadonlySet<string>;
+  constructor(
+    column: string = "value",
+    jsonColumns?: ReadonlySet<string>,
+    nonStringColumns?: ReadonlySet<string>,
+  ) {
     this.column = column === "value" ? "value" : quoteIdentifier(column);
     this.jsonColumns = jsonColumns;
+    this.nonStringColumns = nonStringColumns;
   }
 
   scalarAt(path: FieldPath, valueHint?: JsonValue): string {
     const sourceCol =
       path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column;
     if (path.sourceKind === "column" && path.segments.length === 0) {
+      // Cast known non-string physical columns (e.g. BIGINT) to text when compared against
+      // a string parameter so PostgreSQL returns no match instead of raising 22P02.
+      if (typeof valueHint === "string" && this.nonStringColumns?.has(path.source)) {
+        return `(${sourceCol})::text`;
+      }
       return sourceCol;
     }
     const json = `'{${pathArray(path)}}'`;
@@ -82,6 +93,9 @@ export class PostgresDialect implements SqlDialect {
 
   isString(path: FieldPath): string {
     if (path.sourceKind === "column" && path.segments.length === 0) {
+      if (this.nonStringColumns?.has(path.source)) {
+        return "FALSE";
+      }
       return `pg_typeof(${quoteIdentifier(path.source)})::text IN ('text', 'character varying')`;
     }
     const sourceCol = path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column;

@@ -136,7 +136,7 @@ describe("TASK-029: Auto Batch & Write Coalescing Engine", () => {
 
     it("guarantees Read-Your-Own-Writes (RYW) through in-memory fast-path overlay", async () => {
       const table = db.table<{ score: number }>("ryw_test", {
-        autoBatch: { maxBatchSize: 100, maxWaitMs: 500 },
+        autoBatch: { maxBatchSize: 100, maxWaitMs: 500, adaptive: false },
       });
 
       // Write into buffer (not flushed to SQLite yet)
@@ -527,7 +527,7 @@ describe("TASK-029: Auto Batch & Write Coalescing Engine", () => {
 
     it("respects TTL expiry on in-memory buffered items before flush", async () => {
       const table = db.table<string>("ttl_in_memory", {
-        autoBatch: { maxBatchSize: 10, maxWaitMs: 500 },
+        autoBatch: { maxBatchSize: 10, maxWaitMs: 500, adaptive: false },
       });
 
       // Enqueue item with very short TTL (30ms)

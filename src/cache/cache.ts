@@ -379,7 +379,7 @@ export class Cache {
       this.inFlightMisses.delete(k);
     }
     try {
-      const counts = await Promise.all(
+      const results = await Promise.allSettled(
         this.stores.map(async (store) => {
           if (store.deleteMany) return store.deleteMany(keyList);
           let n = 0;
@@ -389,6 +389,19 @@ export class Cache {
           return n;
         }),
       );
+      const firstRejected = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (firstRejected) {
+        await this.bestEffortInvalidate(
+          this.stores.filter((_, i) => results[i]!.status === "fulfilled"),
+          keyList,
+        );
+        throw firstRejected.reason;
+      }
+      const counts = results
+        .filter((r): r is PromiseFulfilledResult<number> => r.status === "fulfilled")
+        .map((r) => r.value);
       return Math.max(0, ...counts);
     } finally {
       for (const k of keyList) this.endWrite(k);

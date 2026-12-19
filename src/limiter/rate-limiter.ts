@@ -123,11 +123,19 @@ export class RateLimiter {
             const candidate = this.buildResult(attemptNow, attemptCurWindow, prevVal, next);
             if (!candidate.allowed) {
               // Report actual pre-rejection consumption, never counting unconsumed tokens.
+              const retryAfterMs = this.computeRetryAfterMs(
+                attemptNow,
+                attemptCurWindow,
+                prevVal,
+                currentBefore,
+                tokens,
+                candidate.resetMs,
+              );
               rejectedResult = {
                 ...this.buildResult(attemptNow, attemptCurWindow, prevVal, currentBefore),
                 allowed: false,
                 remaining: 0,
-                retryAfterMs: Math.max(1, Math.ceil(candidate.resetMs)),
+                retryAfterMs,
               };
               throw RATE_LIMITED;
             }
@@ -195,6 +203,28 @@ export class RateLimiter {
       retryAfterMs: allowed ? 0 : Math.max(1, Math.ceil(resetMs)),
       current: estimated,
     };
+  }
+
+  private computeRetryAfterMs(
+    now: number,
+    curWindow: number,
+    prevVal: number,
+    curVal: number,
+    tokens: number,
+    resetMs: number,
+  ): number {
+    const windowMs = this.options.windowMs;
+    const elapsed = now - curWindow;
+    // When current window alone still has capacity, waiting for previous-window decay suffices.
+    if (prevVal > 0 && curVal + tokens <= this.options.limit) {
+      const targetWeight = (this.options.limit - curVal - tokens) / prevVal;
+      const requiredElapsed = windowMs * (1 - targetWeight);
+      const waitMs = requiredElapsed - elapsed;
+      if (Number.isFinite(waitMs) && waitMs > 0) {
+        return Math.min(Math.max(1, Math.ceil(resetMs)), Math.max(1, Math.ceil(waitMs)));
+      }
+    }
+    return Math.max(1, Math.ceil(resetMs));
   }
 
   /**

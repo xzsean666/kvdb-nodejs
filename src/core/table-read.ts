@@ -139,7 +139,7 @@ export async function runGet<Value>(
   const finalValue = await host.applyAfterReadValue(strKey, value);
   host.metrics?.recordRead(
     performance.now() - start,
-    finalValue !== undefined,
+    true,
     strKey,
     host.namespace,
     "get",
@@ -217,7 +217,7 @@ export async function runGetMany<Value>(
     );
     host.metrics?.recordRead(
       performance.now() - start,
-      results.some((v) => v !== undefined),
+      true,
       undefined,
       host.namespace,
       "getMany",
@@ -294,7 +294,7 @@ export async function runGetMany<Value>(
 
   host.metrics?.recordRead(
     performance.now() - start,
-    results.some((v) => v !== undefined),
+    true,
     undefined,
     host.namespace,
     "getMany",
@@ -490,32 +490,35 @@ export async function runCachedQuery<
   const start = performance.now();
   await host.flushPendingBatchIfAny();
   const qKey = await host.cacheCoord.queryCacheKey(kind, query);
-
-  if (qKey && host.cache) {
-    const cached = await host.cache.get<T[]>(qKey);
-    if (cached !== undefined) {
-      host.metrics?.recordCache(true);
-      const out = await host.applyAfterReadRows(cached);
-      host.metrics?.recordRead(performance.now() - start, out.length > 0, undefined, host.namespace, kind);
-      return out;
+  try {
+    if (qKey && host.cache) {
+      const cached = await host.cache.get<T[]>(qKey);
+      if (cached !== undefined) {
+        host.metrics?.recordCache(true);
+        const out = await host.applyAfterReadRows(cached);
+        host.metrics?.recordRead(performance.now() - start, true, undefined, host.namespace, kind);
+        return out;
+      }
+      host.metrics?.recordCache(false);
     }
-    host.metrics?.recordCache(false);
-  }
 
-  const raw = await fetchRaw();
-  if (qKey && host.cache) {
-    host.cacheCoord.markQueryCachePopulated();
-    await host.cache.set(qKey, raw, host.cacheCoord.queryCacheTtlMs);
+    const raw = await fetchRaw();
+    if (qKey && host.cache) {
+      host.cacheCoord.markQueryCachePopulated();
+      await host.cache.set(qKey, raw, host.cacheCoord.queryCacheTtlMs);
+    }
+    const finalResult = await host.applyAfterReadRows(raw);
+    host.metrics?.recordRead(
+      performance.now() - start,
+      true,
+      undefined,
+      host.namespace,
+      kind,
+    );
+    return finalResult;
+  } finally {
+    if (qKey) host.cacheCoord.endQueryCacheRead();
   }
-  const finalResult = await host.applyAfterReadRows(raw);
-  host.metrics?.recordRead(
-    performance.now() - start,
-    finalResult.length > 0,
-    undefined,
-    host.namespace,
-    kind,
-  );
-  return finalResult;
 }
 
 export async function runFind<Value>(
@@ -551,52 +554,55 @@ export async function runCount<Value>(
   const start = performance.now();
   await host.flushPendingBatchIfAny();
   const qKey = await host.cacheCoord.queryCacheKey("count", query);
-
-  if (qKey && host.cache) {
-    const cached = await host.cache.get<number>(qKey);
-    if (cached !== undefined) {
-      host.metrics?.recordCache(true);
-      host.metrics?.recordRead(performance.now() - start, true, undefined, host.namespace, "count");
-      return cached;
+  try {
+    if (qKey && host.cache) {
+      const cached = await host.cache.get<number>(qKey);
+      if (cached !== undefined) {
+        host.metrics?.recordCache(true);
+        host.metrics?.recordRead(performance.now() - start, true, undefined, host.namespace, "count");
+        return cached;
+      }
+      host.metrics?.recordCache(false);
     }
-    host.metrics?.recordCache(false);
-  }
 
-  let total = 0;
-  const excludeSoftDeleted = host.softDeleteEnabled && !query.includeDeleted;
-  const schema = await host.schemaDriver();
-  if (schema) {
-    const { whereNode } = await prepareSchemaQuery(
-      query,
-      schema.schema,
-      host.softDeleteEnabled,
-      host.namespace,
-      host.hooks,
-    );
-    const effectiveWhere = excludeSoftDeleted ? withNotSoftDeleted(whereNode) : whereNode;
-    total = schema.count
-      ? await schema.count(effectiveWhere)
-      : (await schema.find(effectiveWhere)).length;
-  } else {
-    const driver = await host.getDriver();
-    const parsed = await prepareKvQuery(
-      query,
-      host.softDeleteEnabled,
-      host.namespace,
-      host.hooks,
-    );
-    const effectiveWhere = excludeSoftDeleted ? withNotSoftDeleted(parsed.where) : parsed.where;
-    total = driver.count
-      ? await driver.count(effectiveWhere, namespacePrefix(host.scope))
-      : (await driver.find(effectiveWhere, undefined, namespacePrefix(host.scope))).length;
-  }
+    let total = 0;
+    const excludeSoftDeleted = host.softDeleteEnabled && !query.includeDeleted;
+    const schema = await host.schemaDriver();
+    if (schema) {
+      const { whereNode } = await prepareSchemaQuery(
+        query,
+        schema.schema,
+        host.softDeleteEnabled,
+        host.namespace,
+        host.hooks,
+      );
+      const effectiveWhere = excludeSoftDeleted ? withNotSoftDeleted(whereNode) : whereNode;
+      total = schema.count
+        ? await schema.count(effectiveWhere)
+        : (await schema.find(effectiveWhere)).length;
+    } else {
+      const driver = await host.getDriver();
+      const parsed = await prepareKvQuery(
+        query,
+        host.softDeleteEnabled,
+        host.namespace,
+        host.hooks,
+      );
+      const effectiveWhere = excludeSoftDeleted ? withNotSoftDeleted(parsed.where) : parsed.where;
+      total = driver.count
+        ? await driver.count(effectiveWhere, namespacePrefix(host.scope))
+        : (await driver.find(effectiveWhere, undefined, namespacePrefix(host.scope))).length;
+    }
 
-  if (qKey && host.cache) {
-    host.cacheCoord.markQueryCachePopulated();
-    await host.cache.set(qKey, total, host.cacheCoord.queryCacheTtlMs);
+    if (qKey && host.cache) {
+      host.cacheCoord.markQueryCachePopulated();
+      await host.cache.set(qKey, total, host.cacheCoord.queryCacheTtlMs);
+    }
+    host.metrics?.recordRead(performance.now() - start, true, undefined, host.namespace, "count");
+    return total;
+  } finally {
+    if (qKey) host.cacheCoord.endQueryCacheRead();
   }
-  host.metrics?.recordRead(performance.now() - start, true, undefined, host.namespace, "count");
-  return total;
 }
 
 export async function runCountByColumn<Value>(

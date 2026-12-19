@@ -68,6 +68,19 @@ end
 return { 1, 0, '', '0' }
 `;
 
+const ACQUIRE_LOCK_WITH_FENCE_LUA = `
+local ok = redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX')
+if not ok then
+  return 0
+end
+local fence = redis.call('INCR', KEYS[2])
+local retention = tonumber(ARGV[3])
+if retention and retention > 0 then
+  redis.call('PEXPIRE', KEYS[2], retention)
+end
+return fence
+`;
+
 const EXTEND_LOCK_LUA = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
@@ -614,6 +627,32 @@ export class RedisDriver implements Driver {
     const ttl = Math.max(1, Math.floor(ttlMs));
     const res = await this.client.set(p, token, "PX", ttl, "NX");
     return res === "OK";
+  }
+
+  async nativeAcquireLockWithFence(
+    key: string,
+    token: string,
+    ttlMs: number,
+    fenceRetentionMs = 86_400_000,
+  ): Promise<number | null> {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return null;
+    const p = this.fullKey(key);
+    const fenceKey = `${p}:__fence`;
+    const ttl = Math.max(1, Math.floor(ttlMs));
+    const retention = Number.isFinite(fenceRetentionMs) && fenceRetentionMs > 0
+      ? Math.max(ttl * 2, Math.floor(fenceRetentionMs))
+      : Math.max(ttl * 2, 86_400_000);
+    const res = await this.client.eval(
+      ACQUIRE_LOCK_WITH_FENCE_LUA,
+      2,
+      p,
+      fenceKey,
+      token,
+      String(ttl),
+      String(retention),
+    );
+    const fence = Number(res);
+    return fence > 0 ? fence : null;
   }
 
   async nativeExtendLock(key: string, token: string, ttlMs: number): Promise<boolean> {

@@ -51,6 +51,21 @@ export class SqliteDialect implements SqlDialect {
     return `typeof(${this.scalarAt(path)}) = 'text'`;
   }
 
+  isNumber(path: FieldPath): string {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return `typeof(${quoteIdentifier(path.source)}) IN ('integer', 'real')`;
+    }
+    return `json_type(${this.jsonTargetArgs(path, false)}) IN ('integer', 'real')`;
+  }
+
+  isBoolean(path: FieldPath): string {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      // Physical boolean columns are stored as SQLite INTEGER 0/1.
+      return "1=1";
+    }
+    return `json_type(${this.jsonTargetArgs(path, false)}) IN ('true', 'false')`;
+  }
+
   private jsonTargetArgs(path: FieldPath, qualifyTable = false): string {
     const baseCol = path.sourceKind === "column" ? quoteIdentifier(path.source) : `"${this.column.replace(/"/g, "")}"`;
     const qualified = qualifyTable && this.table ? `${this.table}.${baseCol}` : (path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column);

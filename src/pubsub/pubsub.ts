@@ -34,6 +34,8 @@ export class PubSubManager {
   private isPolling = false;
   private lastProcessedTimestamp = Date.now();
   private continuationCursor?: { ts: number; id: string };
+  private burstQuietUntil = 0;
+  private subscriptionEpoch = 0;
   private driverCheckPending = false;
   private usingNativeTransport = false;
   private readonly seenIds = new Map<string, number>();
@@ -129,7 +131,9 @@ export class PubSubManager {
       subs = new Set();
       this.channelSubscribers.set(channel, subs);
       // Reset continuation cursor so a newly subscribed channel isn't skipped behind another channel's page cursor.
+      this.subscriptionEpoch += 1;
       this.continuationCursor = undefined;
+      this.burstQuietUntil = 0;
     }
     subs.add(entry);
     this.localBus.on(`channel:${channel}`, busListener);
@@ -371,6 +375,13 @@ export class PubSubManager {
         }
       }
 
+      const startSubEpoch = this.subscriptionEpoch;
+      const hadCursor = this.continuationCursor !== undefined;
+      if (hadCursor && this.burstQuietUntil > 0 && Date.now() >= this.burstQuietUntil) {
+        this.continuationCursor = undefined;
+        this.burstQuietUntil = 0;
+      }
+
       const BATCH_LIMIT = 100;
       const MAX_BATCHES_PER_TICK = 10;
       const minTs = Math.max(0, this.lastProcessedTimestamp - CLOCK_SKEW_MS);
@@ -461,11 +472,24 @@ export class PubSubManager {
         hasMore = true;
       }
 
-      if (completedScan && !this.isClosed && this.channelSubscribers.size > 0) {
+      if (
+        completedScan &&
+        !this.isClosed &&
+        this.channelSubscribers.size > 0 &&
+        this.subscriptionEpoch === startSubEpoch
+      ) {
         if (hasMore && pageId !== undefined) {
           this.continuationCursor = { ts: pageTs, id: pageId };
+          this.burstQuietUntil = 0;
+        } else if (hadCursor && pageId !== undefined) {
+          // Hold at the burst tail until CLOCK_SKEW_MS elapses to avoid re-scanning 1,000+ seen msgs every idle tick.
+          this.continuationCursor = { ts: pageTs, id: pageId };
+          if (this.burstQuietUntil === 0) {
+            this.burstQuietUntil = Date.now() + CLOCK_SKEW_MS;
+          }
         } else {
           this.continuationCursor = undefined;
+          this.burstQuietUntil = 0;
         }
       }
     } catch (err) {

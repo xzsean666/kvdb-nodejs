@@ -12,7 +12,7 @@
 - **Value**:任意可 JSON 序列化的值(对象 / 数组 / 标量)。规范存储形态为 **canonical text JSON**。
 - **Entry**:`{ key, value, expiresAt?, createdAt?, updatedAt? }`。
 - **TTL**:毫秒。`set` 时可指定;到期后 `get` 返回 `undefined`、`exists` 返回 `false`。
-- **约定**:`set(key, undefined)` 等价于 `delete(key)`;不存储 `undefined`。
+- **约定**:`set(key, undefined)` 显式抛出 `KvdbSerializationError`;请使用 `delete(key)` 删除。
 
 ---
 
@@ -46,7 +46,7 @@ const cache = db.table("cache");
 
 | 方法 | 签名 | 语义 |
 |---|---|---|
-| `set` | `set(key, value, opts?: { ttlMs?})` → `Promise<void>` | 写入/覆盖;`undefined` 即删除 |
+| `set` | `set(key, value, opts?: { ttlMs?})` → `Promise<void>` | 写入/覆盖;`undefined` 抛出 `KvdbSerializationError` |
 | `get` | `get<V>(key)` → `Promise<V \| undefined>` | 未命中/过期返回 `undefined` |
 | `delete` | `delete(key)` → `Promise<boolean>` | 是否删除了已存在的 key |
 | `exists` | `exists(key)` → `Promise<boolean>` | 考虑 TTL |

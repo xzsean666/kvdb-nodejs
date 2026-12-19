@@ -62,9 +62,12 @@ export function createKeyvAdapter<Value = unknown>(
 
     async *iterator(namespace?: string): AsyncIterable<[string, Value]> {
       const prefix =
-        typeof namespace === "string" && namespace.length > 0 ? `${namespace}:` : undefined;
-      for await (const item of table.findCursor()) {
-        if (prefix !== undefined && !item.key.startsWith(prefix)) continue;
+        typeof namespace === "string" && namespace.length > 0
+          ? namespace.endsWith(":")
+            ? namespace
+            : `${namespace}:`
+          : undefined;
+      for await (const item of table.scan(prefix)) {
         yield [item.key, item.value];
       }
     },

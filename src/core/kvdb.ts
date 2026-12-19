@@ -377,7 +377,10 @@ export class KVDB {
     const txState = { onCommitInvalidations: [] as Array<() => Promise<void>> };
     const result = await driver.transaction(() => this.txStateStorage.run(txState, fn));
     if (txState.onCommitInvalidations.length > 0) {
-      await Promise.all(txState.onCommitInvalidations.map((inv) => inv().catch(() => {})));
+      // Execute sequentially so same-key multi-write afterWrite hooks preserve commit order.
+      for (const inv of txState.onCommitInvalidations) {
+        await inv().catch(() => {});
+      }
     }
     return result;
   }
@@ -492,7 +495,7 @@ export class KVDB {
     const table = this.tableCache.get(name);
     const effectiveName = this.tablePrefix ? `${this.tablePrefix}${name}` : name;
     if (table) {
-      await table.flush().catch(() => {});
+      await table.flush();
     }
     const driver = await this.getDriver();
     const dropped = driver.dropSchemaTable

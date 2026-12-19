@@ -341,6 +341,42 @@ export function describeDriverCompliance(label: string, makeDriver: MakeDriver):
           expect(stored && JSON.parse(stored.value).winner).toBe(winners[0]);
         }
       });
+
+      it("handles cross-type comparisons, $like escaping, immediate expiry TTLs, and non-object select projections", async () => {
+        // Cross-type comparisons
+        await driver.set("t_num", JSON.stringify({ v: 1, flag: 1, label: "a\\b|c" }));
+        await driver.set("t_str", JSON.stringify({ v: "1", flag: false, label: "axb|c" }));
+        await driver.set("t_bool", JSON.stringify({ v: true, flag: true, label: "a_b_c" }));
+
+        expect(keys(await find({ v: "1" }))).toEqual(["t_str"]);
+        expect(keys(await find({ flag: true }))).toEqual(["t_bool"]);
+        expect(keys(await find({ v: { $gt: 0 } }))).toEqual(["t_num"]);
+        expect(keys(await find({ v: { $lt: 100 } }))).toEqual(["t_num"]);
+
+        // $like treats backslash and pipe as literal characters consistently
+        expect(keys(await find({ label: { $like: "a\\b|c" } }))).toEqual(["t_num"]);
+
+        // Non-object values survive select projection cleanly
+        await driver.set("p_num", JSON.stringify(42));
+        await driver.set("p_arr", JSON.stringify([1, 2]));
+        await driver.set("p_null", JSON.stringify(null));
+        const nonObjRows = await driver.find(
+          parseWhere({}),
+          parseFindOptions({ select: ["v"] }),
+        );
+        const byKey = new Map(nonObjRows.map((r) => [r.key, JSON.parse(r.value)]));
+        expect(byKey.get("p_num")).toBe(42);
+        expect(byKey.get("p_arr")).toEqual([1, 2]);
+        expect(byKey.get("p_null")).toBeNull();
+
+        // Immediate expiry TTL (0, -1, NaN) deletes or omits the entry
+        await driver.set("ttl_zero", JSON.stringify("x"), 0);
+        await driver.set("ttl_neg", JSON.stringify("x"), -10);
+        await driver.set("ttl_nan", JSON.stringify("x"), Number.NaN);
+        expect(await driver.get("ttl_zero")).toBeUndefined();
+        expect(await driver.get("ttl_neg")).toBeUndefined();
+        expect(await driver.get("ttl_nan")).toBeUndefined();
+      });
     });
   });
 }

@@ -290,6 +290,8 @@ export class Queue<Payload = unknown, Result = unknown> {
       }
 
       if (candidates.length < CANDIDATE_LIMIT) break;
+      // Advance immediately past the contended candidate window so the next round doesn't re-read offset 0.
+      offset += CANDIDATE_LIMIT;
     }
 
     return undefined;

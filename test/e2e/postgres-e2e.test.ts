@@ -7,7 +7,7 @@
 //
 // Coverage:
 //   - lifecycle (lazy + explicit connect, close, raw escape hatch)
-//   - CRUD, overwrite, undefined-is-delete (KD-7), exists
+//   - CRUD, overwrite, set(undefined) throws KvdbSerializationError, exists
 //   - TTL (expiry-as-missing, survival, purgeExpired, background cleanup)
 //   - batch ops (setMany/getMany/deleteMany — order + counts)
 //   - prefix scan/delete (boundary correctness, LIKE-escaping)
@@ -120,11 +120,11 @@ describeE2E("e2e: PostgreSQL via public KVDB API", () => {
       expect(await users.get("a")).toEqual({ n: 2 });
     });
 
-    it("set(undefined) deletes the key (KD-7)", async () => {
+    it("set(undefined) throws KvdbSerializationError (v2.0)", async () => {
       const users = t();
       await users.set("a", { n: 1 });
-      await users.set("a", undefined as never);
-      expect(await users.exists("a")).toBe(false);
+      await expect(users.set("a", undefined as never)).rejects.toThrow(/Use table\.delete/);
+      expect(await users.exists("a")).toBe(true);
     });
 
     it("round-trips assorted JSON value shapes losslessly", async () => {
@@ -582,7 +582,7 @@ describeE2E("e2e: PostgreSQL via public KVDB API", () => {
     }
 
     beforeEach(async () => {
-      // Real tiered cache: in-process memory over a real better-sqlite3 store.
+      // Real tiered cache: in-process memory over a real node:sqlite store.
       cache = new Cache({ stores: ["memory", "sqlite-memory"] });
       setDefaultCache(cache);
       dbHits = vi.fn();

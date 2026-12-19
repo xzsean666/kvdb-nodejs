@@ -166,9 +166,10 @@ export function isWriteContentionError(err: unknown): boolean {
     }
   }
   if (typeof err === "object" && err !== null) {
-    const rec = err as { code?: unknown; errno?: unknown };
+    const rec = err as { code?: unknown; errno?: unknown; errcode?: unknown; message?: unknown };
     const code = rec.code;
     const errno = rec.errno;
+    const errcode = rec.errcode;
     if (
       code === "40001" ||
       code === "40P01" ||
@@ -176,10 +177,22 @@ export function isWriteContentionError(err: unknown): boolean {
       code === "ER_DUP_ENTRY" ||
       code === "ER_LOCK_DEADLOCK" ||
       code === "ER_LOCK_WAIT_TIMEOUT" ||
+      code === "SQLITE_BUSY" ||
+      code === "SQLITE_LOCKED" ||
       errno === 1062 ||
       errno === 1213 ||
+      errno === 1205 ||
+      errcode === 5 ||
+      errcode === 6 ||
       code === 11000 ||
       code === 112
+    ) {
+      return true;
+    }
+    if (
+      code === "ERR_SQLITE_ERROR" &&
+      typeof rec.message === "string" &&
+      (rec.message.includes("database is locked") || rec.message.includes("database table is locked"))
     ) {
       return true;
     }

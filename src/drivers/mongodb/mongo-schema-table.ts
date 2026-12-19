@@ -69,9 +69,14 @@ export function buildMongoUniquePartialFilter(
     const scalarType = mongoScalarType(def);
     if (scalarType) {
       clauses.push({ [k]: { $type: scalarType } });
+    } else if (def.type === "json") {
+      // MongoDB `partialFilterExpression` forbids `$or` and `$type: [...]`, so arbitrary
+      // nullable multi-type `json` columns cannot enforce SQL-compatible unique-null semantics.
+      throw new KvdbConfigError(
+        `MongoDB does not support unique indexes on nullable "json" key "${k}". ` +
+          `Set nullable: false or use a scalar key type (string/integer/number/boolean).`,
+      );
     }
-    // Note: MongoDB `partialFilterExpression` forbids `$or` and `$type: [...]`,
-    // so arbitrary multi-type `json` columns cannot safely use a partial filter.
   }
   if (clauses.length === 0) return undefined;
   if (clauses.length === 1) return clauses[0];

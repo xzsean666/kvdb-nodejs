@@ -10,7 +10,7 @@ export interface ScheduleOptions extends JobOptions {
   jobId?: string;
   /**
    * Optional IANA timezone identifier (e.g. "UTC", "Asia/Shanghai") for cron schedule evaluation.
-   * Defaults to the runtime's local timezone when omitted.
+   * Defaults to `"UTC"` when omitted.
    */
   timezone?: string;
 }

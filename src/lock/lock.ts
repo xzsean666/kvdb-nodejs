@@ -76,7 +76,9 @@ export class LockManager {
     let contended = false;
     const driver = await this.lockTable.getDriver();
     const useNativeRedis = Boolean(
-      driver.nativeAcquireLock && driver.nativeExtendLock && driver.nativeReleaseLock,
+      (driver.nativeAcquireLockWithFence || driver.nativeAcquireLock) &&
+      driver.nativeExtendLock &&
+      driver.nativeReleaseLock,
     );
     const physKey = useNativeRedis ? this.lockTable.resolvePhysicalKey(key) : "";
 
@@ -93,11 +95,26 @@ export class LockManager {
       let fencingToken = 0;
 
       if (useNativeRedis) {
-        acquired = await driver.nativeAcquireLock!(physKey, token, ttlMs);
-        if (acquired) {
-          acquiredAt = Date.now();
-          expiresAt = acquiredAt + ttlMs;
-          fencingToken = ++this.localRedisFencingSeq;
+        if (driver.nativeAcquireLockWithFence) {
+          const fence = await driver.nativeAcquireLockWithFence(
+            physKey,
+            token,
+            ttlMs,
+            FENCING_RETENTION_MS,
+          );
+          if (fence !== null && fence > 0) {
+            acquired = true;
+            acquiredAt = Date.now();
+            expiresAt = acquiredAt + ttlMs;
+            fencingToken = fence;
+          }
+        } else {
+          acquired = await driver.nativeAcquireLock!(physKey, token, ttlMs);
+          if (acquired) {
+            acquiredAt = Date.now();
+            expiresAt = acquiredAt + ttlMs;
+            fencingToken = ++this.localRedisFencingSeq;
+          }
         }
       } else {
         const recordTtlMs = Math.max(ttlMs * 2, FENCING_RETENTION_MS);
@@ -255,7 +272,7 @@ export class LockManager {
                   throw LOCK_LOST;
                 }
                 if (!curr || curr.token !== token) {
-                  lossReason = "stolen";
+                  lossReason = !curr && nowTime >= expiresAt ? "expired" : "stolen";
                   throw LOCK_LOST;
                 }
                 if (typeof curr.expiresAt !== "number" || curr.expiresAt <= nowTime) {

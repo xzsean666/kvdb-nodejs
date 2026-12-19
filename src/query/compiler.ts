@@ -10,8 +10,31 @@ import type { CompareOp, FieldPath, QueryNode, SortSpec, SortValueType } from ".
 import type { JsonValue } from "../types/json.js";
 import { KvdbQueryError } from "../core/errors.js";
 
-const MAX_LIKE_PATTERN_LENGTH = 1024;
-const MAX_LIKE_WILDCARD_SEGMENTS = 12;
+export const MAX_LIKE_PATTERN_LENGTH = 1024;
+export const MAX_LIKE_WILDCARD_SEGMENTS = 12;
+
+/**
+ * Validate `$like` pattern bounds identically across parser, SQL compilers, and MongoDB compiler:
+ * - maximum raw length: 1024 characters
+ * - maximum collapsed `%` wildcard count: 12
+ * Returns the pattern with consecutive `%` collapsed.
+ */
+export function assertValidLikePattern(pattern: string, pathSource?: string): string {
+  const location = pathSource ? ` at "${pathSource}"` : "";
+  if (pattern.length > MAX_LIKE_PATTERN_LENGTH) {
+    throw new KvdbQueryError(
+      `$like pattern exceeds maximum length of ${MAX_LIKE_PATTERN_LENGTH} characters${location}`,
+    );
+  }
+  const collapsed = pattern.replace(/%+/g, "%");
+  const wildcardCount = (collapsed.match(/%/g) ?? []).length;
+  if (wildcardCount > MAX_LIKE_WILDCARD_SEGMENTS) {
+    throw new KvdbQueryError(
+      `$like pattern exceeds maximum of ${MAX_LIKE_WILDCARD_SEGMENTS} wildcard segments${location}`,
+    );
+  }
+  return collapsed;
+}
 
 /** Escape LIKE wildcards (`escapeChar`, `%`, `_`) so text matches literally with `ESCAPE '<escapeChar>'`. */
 export function escapeSqlLike(prefix: string, escapeChar = "\\"): string {
@@ -51,6 +74,10 @@ export interface SqlDialect {
   coerceParam(value: JsonValue): unknown;
   /** Optional SQL boolean guard asserting that `path` evaluates to a JSON/column string. */
   isString?(path: FieldPath): string;
+  /** Optional SQL boolean guard asserting that `path` evaluates to a JSON/column number. */
+  isNumber?(path: FieldPath): string;
+  /** Optional SQL boolean guard asserting that `path` evaluates to a JSON boolean. */
+  isBoolean?(path: FieldPath): string;
   /** Optional SQL predicate for `$size` on JSON array at `path`. */
   arraySize?(path: FieldPath, sizeParamSql: string): string;
   /** Optional SQL predicate for `$all` array containment on `path`. */
@@ -116,6 +143,13 @@ function combine(
   return children.map((child) => `(${walk(child, dialect, params)})`).join(` ${operator} `);
 }
 
+function typeGuardFor(dialect: SqlDialect, path: FieldPath, valueType: string): string | undefined {
+  if (valueType === "string" && dialect.isString) return dialect.isString(path);
+  if (valueType === "number" && dialect.isNumber) return dialect.isNumber(path);
+  if (valueType === "boolean" && dialect.isBoolean) return dialect.isBoolean(path);
+  return undefined;
+}
+
 function compileCompare(
   op: CompareOp,
   path: FieldPath,
@@ -158,10 +192,8 @@ function compileCompare(
       for (const [groupType, group] of groups.entries()) {
         const left = dialect.scalarAt(path, group[0]);
         const placeholders = group.map((item) => bind(dialect, params, item)).join(", ");
-        const expr =
-          groupType === "string" && dialect.isString
-            ? `(${dialect.isString(path)} AND ${left} IN (${placeholders}))`
-            : `${left} IN (${placeholders})`;
+        const guard = typeGuardFor(dialect, path, groupType);
+        const expr = guard ? `(${guard} AND ${left} IN (${placeholders}))` : `${left} IN (${placeholders})`;
         parts.push(expr);
       }
       return parts.length === 1 ? parts[0]! : `(${parts.join(" OR ")})`;
@@ -176,11 +208,9 @@ function compileCompare(
     for (const [groupType, group] of groups.entries()) {
       const left = dialect.scalarAt(path, group[0]);
       const placeholders = group.map((item) => bind(dialect, params, item)).join(", ");
-      const notStringGuard =
-        groupType === "string" && dialect.isString
-          ? `NOT (${dialect.isString(path)}) OR `
-          : "";
-      parts.push(`(${left} IS NULL OR ${notStringGuard}${left} NOT IN (${placeholders}))`);
+      const guard = typeGuardFor(dialect, path, groupType);
+      const notTypeGuard = guard ? `NOT (${guard}) OR ` : "";
+      parts.push(`(${left} IS NULL OR ${notTypeGuard}${left} NOT IN (${placeholders}))`);
     }
     return parts.length === 1 ? parts[0]! : `(${parts.join(" AND ")})`;
   }
@@ -197,9 +227,9 @@ function compileCompare(
       );
     }
     // Mongo $ne also matches when the field is absent/null or a different type.
-    const notStringGuard =
-      typeof value === "string" && dialect.isString ? `NOT (${dialect.isString(path)}) OR ` : "";
-    return `(${left} IS NULL OR ${notStringGuard}${left} <> ${bind(dialect, params, value)})`;
+    const guard = typeGuardFor(dialect, path, typeof value);
+    const notTypeGuard = guard ? `NOT (${guard}) OR ` : "";
+    return `(${left} IS NULL OR ${notTypeGuard}${left} <> ${bind(dialect, params, value)})`;
   }
 
   if (op === "$startsWith" || op === "$contains" || op === "$like") {
@@ -209,19 +239,11 @@ function compileCompare(
     const textLeft = dialect.scalarAt(path, "");
     const strGuard = dialect.isString ? `${dialect.isString(path)} AND ` : "";
     if (op === "$like") {
-      if (value.length > MAX_LIKE_PATTERN_LENGTH) {
-        throw new KvdbQueryError(
-          `$like pattern exceeds maximum length of ${MAX_LIKE_PATTERN_LENGTH} characters at "${path.source}"`,
-        );
-      }
-      const collapsed = value.replace(/%+/g, "%");
-      const wildcardCount = (collapsed.match(/%/g) ?? []).length;
-      if (wildcardCount > MAX_LIKE_WILDCARD_SEGMENTS) {
-        throw new KvdbQueryError(
-          `$like pattern exceeds maximum of ${MAX_LIKE_WILDCARD_SEGMENTS} '%' wildcard segments at "${path.source}"`,
-        );
-      }
-      return `(${strGuard}${textLeft} LIKE ${bind(dialect, params, value)})`;
+      const collapsed = assertValidLikePattern(value, path.source);
+      // Use '|' as explicit ESCAPE char so literal backslashes behave identically
+      // across SQLite, PostgreSQL, MySQL, MongoDB, and the JS evaluator.
+      const sqlPattern = collapsed.replace(/\|/g, "||");
+      return `(${strGuard}${textLeft} LIKE ${bind(dialect, params, sqlPattern)} ESCAPE '|')`;
     }
     const pattern =
       op === "$startsWith"
@@ -267,8 +289,9 @@ function compileCompare(
     );
   }
   const expr = `${left} ${sqlOperator} ${bind(dialect, params, value)}`;
-  if (typeof value === "string" && dialect.isString) {
-    return `(${dialect.isString(path)} AND ${expr})`;
+  const guard = typeGuardFor(dialect, path, typeof value);
+  if (guard) {
+    return `(${guard} AND ${expr})`;
   }
   return expr;
 }

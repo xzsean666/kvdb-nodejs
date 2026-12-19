@@ -507,6 +507,12 @@ export class BlobStorage {
             throw new KvdbError("QUERY", `Missing or expired blob chunk for key "${key}"`);
           }
           const buf = Buffer.from(raw, "base64");
+          if (totalRead + buf.length > meta.size) {
+            throw new KvdbError(
+              "QUERY",
+              `Corrupted blob "${key}": size exceeds manifest (${meta.size} bytes)`,
+            );
+          }
           hasher?.update(buf);
           totalRead += buf.length;
           yield buf;
@@ -543,6 +549,7 @@ export class BlobStorage {
     table: Table<V, C>,
     key: string,
   ): Promise<BlobMeta | undefined> {
+    assertBlobSupported(table);
     validateBlobKey(key);
     return (await table.get(`_blob:${key}:meta`)) as unknown as BlobMeta | undefined;
   }

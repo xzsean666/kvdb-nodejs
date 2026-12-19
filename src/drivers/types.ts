@@ -163,6 +163,16 @@ export interface Driver extends KVStore {
 
   /** Optional 1-RTT native distributed lock acquisition (e.g., Redis SET NX PX). */
   nativeAcquireLock?(key: string, token: string, ttlMs: number): Promise<boolean>;
+  /**
+   * Optional 1-RTT native distributed lock acquisition returning a strictly monotonic
+   * distributed fencing token (positive integer), or `null` if the lock is currently held.
+   */
+  nativeAcquireLockWithFence?(
+    key: string,
+    token: string,
+    ttlMs: number,
+    fenceRetentionMs?: number,
+  ): Promise<number | null>;
   /** Optional 1-RTT native distributed lock extension (owner-verified). */
   nativeExtendLock?(key: string, token: string, ttlMs: number): Promise<boolean>;
   /** Optional 1-RTT native distributed lock release (owner-verified). */

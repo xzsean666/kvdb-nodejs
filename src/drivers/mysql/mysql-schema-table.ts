@@ -682,6 +682,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
         ) {
           throw err;
         }
+        await this.assertMatchingMysqlIndex(idxName, [name], Boolean(idxOpts.unique), err);
       }
     }
 
@@ -715,6 +716,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
       ) {
         throw err;
       }
+      await this.assertMatchingMysqlIndex(idxName, cols, Boolean(definition.unique), err);
     }
 
     this.schema = evolved as unknown as TableSchema<Columns>;
@@ -722,6 +724,40 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
       `UPDATE \`kvdb_schema_registry\` SET \`schema_json\` = ? WHERE \`logical_name\` = ?`,
       [JSON.stringify(this.schema), this.logicalName],
     );
+  }
+
+  private async assertMatchingMysqlIndex(
+    indexName: string,
+    expectedCols: readonly string[],
+    expectedUnique: boolean,
+    originalError: unknown,
+  ): Promise<void> {
+    const [rows] = await this.queryable.query(
+      `SELECT COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX
+       FROM information_schema.statistics
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?
+       ORDER BY SEQ_IN_INDEX ASC`,
+      [this.table, indexName],
+    );
+    const list = Array.isArray(rows)
+      ? (rows as Array<{ COLUMN_NAME?: string; NON_UNIQUE?: number | string }>)
+      : [];
+    if (list.length === 0) {
+      throw originalError;
+    }
+    const actualCols = list.map((r) => r.COLUMN_NAME);
+    const actualUnique = Number(list[0]!.NON_UNIQUE) === 0;
+    const matches =
+      actualUnique === expectedUnique &&
+      actualCols.length === expectedCols.length &&
+      actualCols.every((c, i) => c === expectedCols[i]);
+    if (!matches) {
+      throw new KvdbConfigError(
+        `Existing MySQL index "${indexName}" on "${this.table}" does not match requested definition ` +
+          `(expected columns=[${expectedCols.join(", ")}] unique=${expectedUnique}, ` +
+          `found columns=[${actualCols.join(", ")}] unique=${actualUnique})`,
+      );
+    }
   }
 
   private parsePk(val: unknown): string | number {

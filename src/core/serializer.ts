@@ -226,9 +226,20 @@ function resolveSerializableProperty(
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     const maybeToJson = (value as { toJSON?: () => unknown }).toJSON;
     if (typeof maybeToJson === "function") {
-      const jsonVal = maybeToJson.call(value);
-      if (jsonVal === undefined) return undefined;
-      return canonicalize(jsonVal, seen, pathStack, canonical);
+      if (seen.has(value)) {
+        const path = pathStack.length > 0 ? pathStack.join(".") : "<root>";
+        throw new KvdbSerializationError(`Circular reference detected at "${path}"`);
+      }
+      seen.add(value);
+      pathStack.push("toJSON()");
+      try {
+        const jsonVal = maybeToJson.call(value);
+        if (jsonVal === undefined) return undefined;
+        return canonicalize(jsonVal, seen, pathStack, canonical);
+      } finally {
+        pathStack.pop();
+        seen.delete(value);
+      }
     }
   }
   return canonicalize(value, seen, pathStack, canonical);

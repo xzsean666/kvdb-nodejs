@@ -91,7 +91,7 @@ export async function runDelete<Value>(
       }
       return res.changed;
     });
-    host.metrics?.recordDelete(performance.now() - start, updated, strKey, host.namespace, "delete");
+    host.metrics?.recordDelete(performance.now() - start, true, strKey, host.namespace, "delete");
     return updated;
   }
 
@@ -105,7 +105,7 @@ export async function runDelete<Value>(
     host.bumpKeyMutation(strKey);
     const ok = await host.writeBatcher.enqueueDelete(key);
     if (ok) host.notifyWatch(strKey, undefined, "delete");
-    host.metrics?.recordDelete(performance.now() - start, ok, strKey, host.namespace, "delete");
+    host.metrics?.recordDelete(performance.now() - start, true, strKey, host.namespace, "delete");
     return ok;
   }
 
@@ -140,7 +140,7 @@ export async function runDelete<Value>(
       })
     : Boolean(outcome.deleted);
 
-  host.metrics?.recordDelete(performance.now() - start, ok, strKey, host.namespace, "delete");
+  host.metrics?.recordDelete(performance.now() - start, true, strKey, host.namespace, "delete");
   return ok;
 }
 
@@ -165,7 +165,7 @@ export async function runRestore<Value>(
     }
     return res.changed;
   });
-  host.metrics?.recordWrite(performance.now() - start, outcome, strKey, host.namespace, "restore");
+  host.metrics?.recordWrite(performance.now() - start, true, strKey, host.namespace, "restore");
   return outcome;
 }
 
@@ -296,7 +296,7 @@ export async function runDeleteMany<Value>(
 
     host.metrics?.recordDelete(
       performance.now() - start,
-      markedCount > 0,
+      true,
       undefined,
       host.namespace,
       "deleteMany",
@@ -307,52 +307,59 @@ export async function runDeleteMany<Value>(
   const schema = await host.schemaDriver();
   const strKeys = uniqueKeys.map(String);
   const watchActive = Boolean(host.hasActivePubSub?.());
-  for (const sk of strKeys) host.bumpKeyMutation(sk);
-  let count = 0;
-  let notifiedStrKeys: string[] | undefined;
 
-  if (schema) {
-    if (!schema.deleteRecords) {
-      for (const key of uniqueKeys) if (await runDelete(host, key)) count++;
-      return count;
-    }
-    if (watchActive && schema.getExistingKeys) {
-      const existing = await schema.getExistingKeys(uniqueKeys);
-      const existingStr = new Set(Array.from(existing, String));
-      notifiedStrKeys = strKeys.filter((sk) => existingStr.has(sk));
-    }
-    count = await schema.deleteRecords(uniqueKeys);
-    await host.syncCacheBatch(
-      strKeys.map((sk) => ({ cKey: host.cacheKey(sk, true), value: undefined })),
-    );
-  } else {
-    const driver = await host.getDriver();
-    const physicalKeys = strKeys.map((sk) => toPhysicalKey(host.scope, sk));
-    if (driver.deleteMany) {
-      if (watchActive && driver.getExistingKeys) {
-        const existing = await driver.getExistingKeys(physicalKeys);
-        notifiedStrKeys = strKeys.filter((_, i) => existing.has(physicalKeys[i]!));
+  if (schema && !schema.deleteRecords) {
+    let count = 0;
+    for (const key of uniqueKeys) if (await runDelete(host, key)) count++;
+    return count;
+  }
+
+  const count = await host.runWithActiveUpdateLocks(strKeys, async () => {
+    await host.flushPendingBatchIfAny();
+    for (const sk of strKeys) host.bumpKeyMutation(sk);
+    let deletedCount = 0;
+    let notifiedStrKeys: string[] | undefined;
+
+    if (schema) {
+      if (watchActive && schema.getExistingKeys) {
+        const existing = await schema.getExistingKeys(uniqueKeys);
+        const existingStr = new Set(Array.from(existing, String));
+        notifiedStrKeys = strKeys.filter((sk) => existingStr.has(sk));
       }
-      count = await driver.deleteMany(physicalKeys);
+      deletedCount = await schema.deleteRecords!(uniqueKeys);
+      await host.syncCacheBatch(
+        strKeys.map((sk) => ({ cKey: host.cacheKey(sk, true), value: undefined })),
+      );
     } else {
-      notifiedStrKeys = [];
-      for (let i = 0; i < physicalKeys.length; i++) {
-        if (await driver.delete(physicalKeys[i]!)) {
-          count++;
-          notifiedStrKeys.push(strKeys[i]!);
+      const driver = await host.getDriver();
+      const physicalKeys = strKeys.map((sk) => toPhysicalKey(host.scope, sk));
+      if (driver.deleteMany) {
+        if (watchActive && driver.getExistingKeys) {
+          const existing = await driver.getExistingKeys(physicalKeys);
+          notifiedStrKeys = strKeys.filter((_, i) => existing.has(physicalKeys[i]!));
+        }
+        deletedCount = await driver.deleteMany(physicalKeys);
+      } else {
+        notifiedStrKeys = [];
+        for (let i = 0; i < physicalKeys.length; i++) {
+          if (await driver.delete(physicalKeys[i]!)) {
+            deletedCount++;
+            notifiedStrKeys.push(strKeys[i]!);
+          }
         }
       }
+      await host.syncCacheBatch(physicalKeys.map((pk) => ({ cKey: pk, value: undefined })));
     }
-    await host.syncCacheBatch(physicalKeys.map((pk) => ({ cKey: pk, value: undefined })));
-  }
 
-  if (count > 0) {
-    await host.invalidateQueryCache();
-    for (const sk of notifiedStrKeys ?? strKeys) host.notifyWatch(sk, undefined, "delete");
-  }
+    if (deletedCount > 0) {
+      await host.invalidateQueryCache();
+      for (const sk of notifiedStrKeys ?? strKeys) host.notifyWatch(sk, undefined, "delete");
+    }
+    return deletedCount;
+  });
   host.metrics?.recordDelete(
     performance.now() - start,
-    count > 0,
+    true,
     undefined,
     host.namespace,
     "deleteMany",

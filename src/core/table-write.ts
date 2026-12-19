@@ -475,14 +475,25 @@ export async function runUpdateRecord<Value, Columns extends Record<string, unkn
       const explicitMutationKeys = mutation.keys as Record<string, unknown> | undefined;
       lastExplicitKeys = explicitMutationKeys;
       lastAutoSync = mutation.autoSyncKeys !== false;
+      const clearedSoftDeleteKeys = isSoftDeleted
+        ? Object.fromEntries(
+            Object.entries(schema.schema.keys)
+              .filter(([k, def]) => def.nullable !== false && !(explicitMutationKeys && k in explicitMutationKeys))
+              .map(([k]) => [k, null]),
+          )
+        : undefined;
+      const effectiveExplicitKeys = clearedSoftDeleteKeys
+        ? { ...clearedSoftDeleteKeys, ...(explicitMutationKeys ?? {}) }
+        : lastExplicitKeys;
+      lastExplicitKeys = effectiveExplicitKeys;
       const mergedCols =
         resolveSchemaKeysForUpdate(
           schema.schema,
           finalValue,
           parsedCurrent?.keys,
-          lastExplicitKeys,
+          effectiveExplicitKeys,
           lastAutoSync,
-        ) ?? ({ ...(parsedCurrent?.keys ?? {}), ...(lastExplicitKeys ?? {}) } as Record<string, unknown>);
+        ) ?? ({ ...(parsedCurrent?.keys ?? {}), ...(effectiveExplicitKeys ?? {}) } as Record<string, unknown>);
       const validatedCols = validateKeyValues(schema.schema, mergedCols);
       finalColumns = validatedCols as Columns;
       finalTtl =
@@ -612,9 +623,9 @@ export async function runGetOrSet<Value, Columns extends Record<string, unknown>
   if (inFlight) return inFlight;
 
   const task = (async (): Promise<Value> => {
+    const startToken = host.mutationToken(strKey);
     const doubleChecked = await host.get(key, { skipCache: options.skipCache });
     if (doubleChecked !== undefined) return doubleChecked;
-    const startToken = host.mutationToken(strKey);
     const produced = await factory();
     if (produced === undefined) {
       throw new KvdbSerializationError(

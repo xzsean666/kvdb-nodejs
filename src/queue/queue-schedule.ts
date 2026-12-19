@@ -104,15 +104,29 @@ export async function schedule<Payload, Result>(
   };
 
   const scheduleTable = getScheduleTable(host);
-  await scheduleTable.set(scheduleKey(host.encodedQueueName, name), scheduledJob);
+  const schedKey = scheduleKey(host.encodedQueueName, name);
+  await scheduleTable.set(schedKey, scheduledJob);
 
-  // Enqueue the delayed job with deterministic jobId to prevent duplicates
+  // Enqueue the delayed job with deterministic jobId to prevent duplicates.
+  // Roll back the schedule metadata if pushing the initial delayed job fails.
   const jobId = `${scheduleJobPrefix(host.encodedQueueName, name)}${nextRunAt}`;
-  await host.push(payload, {
-    ...options,
-    jobId,
-    delayMs: Math.max(0, nextRunAt - now),
-  });
+  try {
+    await host.push(payload, {
+      ...options,
+      jobId,
+      delayMs: Math.max(0, nextRunAt - now),
+    });
+  } catch (err) {
+    await scheduleTable
+      .get(schedKey)
+      .then(async (curr) => {
+        if (curr && curr.scheduleToken === scheduleToken) {
+          await scheduleTable.delete(schedKey);
+        }
+      })
+      .catch(() => {});
+    throw err;
+  }
 
   return {
     name,

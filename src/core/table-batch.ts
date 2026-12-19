@@ -77,11 +77,10 @@ async function syncBatchCacheSets<Value>(
   for (const item of sets) {
     if (ctx.writeBatcher?.hasPending(item.key)) continue;
     const ttlMs = remainingBatchTtl(item);
-    if (isImmediateExpiryTtl(ttlMs)) {
+    if (isImmediateExpiryTtl(ttlMs) || item.skipCache) {
       expiredKeys.push(ctx.cacheKey(String(item.key), isSchema));
       continue;
     }
-    if (item.skipCache) continue;
     entries.push({
       key: ctx.cacheKey(String(item.key), isSchema),
       value: item.value,

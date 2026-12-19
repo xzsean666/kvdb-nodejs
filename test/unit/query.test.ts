@@ -42,7 +42,9 @@ describe("compileWhere (SQLite)", () => {
 
   it("compiles nested comparison", () => {
     const { sql, params } = compile({ "profile.age": { $gt: 18 } });
-    expect(sql).toBe("json_extract(value, '$.profile.age') > ?");
+    expect(sql).toBe(
+      "(json_type(value, '$.profile.age') IN ('integer', 'real') AND json_extract(value, '$.profile.age') > ?)",
+    );
     expect(params).toEqual([18]);
   });
 

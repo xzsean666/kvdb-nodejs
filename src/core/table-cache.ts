@@ -31,6 +31,7 @@ export class TableCacheCoordinator<Value> {
   private localQueryEpoch = 0;
   private lastQueryEpochValue: string | undefined;
   private queryCacheDirty = false;
+  private activeQueryCacheReads = 0;
   private mutationSeq = 0;
   private evictedWatermark = 0;
   private globalMutationVersion = 0;
@@ -81,6 +82,10 @@ export class TableCacheCoordinator<Value> {
     if (this.lastQueryEpochValue === fresh) {
       await this.cache.set(this.queryCacheEpochKey, fresh, Infinity);
     }
+    // If an invalidation bumped the epoch while cache.set was in flight, restore the latest epoch.
+    if (this.lastQueryEpochValue && this.lastQueryEpochValue !== fresh) {
+      await this.cache.set(this.queryCacheEpochKey, this.lastQueryEpochValue, Infinity);
+    }
     return this.lastQueryEpochValue ?? fresh;
   }
 
@@ -91,8 +96,18 @@ export class TableCacheCoordinator<Value> {
     if (!this.queryCacheEnabled || !this.cache || this.config.isInTransaction()) {
       return undefined;
     }
-    const epoch = await this.getQueryCacheEpoch();
-    return `${this.queryCachePrefix}v${epoch}:${kind}:${canonicalQueryString(query)}`;
+    this.activeQueryCacheReads += 1;
+    try {
+      const epoch = await this.getQueryCacheEpoch();
+      return `${this.queryCachePrefix}v${epoch}:${kind}:${canonicalQueryString(query)}`;
+    } catch (err) {
+      this.activeQueryCacheReads = Math.max(0, this.activeQueryCacheReads - 1);
+      throw err;
+    }
+  }
+
+  endQueryCacheRead(): void {
+    this.activeQueryCacheReads = Math.max(0, this.activeQueryCacheReads - 1);
   }
 
   markQueryCachePopulated(): void {
@@ -108,8 +123,9 @@ export class TableCacheCoordinator<Value> {
       });
       return;
     }
-    // Only skip epoch writes when this table exclusively owns its local cache and has no cached queries
-    if (this.config.ownsCache && !this.queryCacheDirty) return;
+    // Only skip epoch writes when this table exclusively owns its local cache,
+    // has no cached queries, and has no in-flight query reads about to populate it.
+    if (this.config.ownsCache && !this.queryCacheDirty && this.activeQueryCacheReads === 0) return;
     this.queryCacheDirty = false;
     await this.cache.set(this.queryCacheEpochKey, this.nextQueryEpoch(), Infinity);
   }
@@ -127,9 +143,9 @@ export class TableCacheCoordinator<Value> {
       });
       return;
     }
-    if (value === undefined) {
+    if (value === undefined || skipCache) {
       await this.cache.delete(cKey);
-    } else if (!skipCache) {
+    } else {
       await this.cache.set(cKey, value, ttlMs);
     }
   }
@@ -153,9 +169,9 @@ export class TableCacheCoordinator<Value> {
     const toSet: { key: string; value: Value; ttlMs?: number }[] = [];
     const toDelete: string[] = [];
     for (const item of items) {
-      if (item.value === undefined) {
+      if (item.value === undefined || item.skipCache) {
         toDelete.push(item.cKey);
-      } else if (!item.skipCache) {
+      } else {
         toSet.push({ key: item.cKey, value: item.value, ttlMs: item.ttlMs });
       }
     }

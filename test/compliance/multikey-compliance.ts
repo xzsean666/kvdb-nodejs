@@ -22,8 +22,8 @@ export function describeMultiKeyCompliance(label: string, makeDriver: MakeDriver
           "blocks_compliance",
           "users_lookup",
           "posts_evo",
-          "orders_filter",
-          "articles_clean",
+          "orders_query",
+          "cleanup_tbl",
         ]) {
           await driver.dropSchemaTable(tbl);
         }

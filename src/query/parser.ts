@@ -25,6 +25,7 @@ import type {
 } from "./ast.js";
 import type { JsonValue } from "../types/json.js";
 import { KvdbQueryError } from "../core/errors.js";
+import { assertValidLikePattern } from "./compiler.js";
 
 const COMPARE_OPS: ReadonlySet<string> = new Set([
   "$eq",
@@ -47,7 +48,6 @@ const COLUMN_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_QUERY_DEPTH = 64;
 const MAX_PATH_LENGTH = 256;
 const MAX_PATH_SEGMENTS = 32;
-const MAX_LIKE_PATTERN_LENGTH = 1024;
 const MAX_QUERY_WIDTH = 1000;
 const MAX_TOTAL_NODES = 2000;
 const MAX_SORT_FIELDS = 16;
@@ -441,17 +441,7 @@ function parseField(
           throw new KvdbQueryError(`${op} expects a string at "${path.source}"`);
         }
         if (op === "$like") {
-          if (operand.length > MAX_LIKE_PATTERN_LENGTH) {
-            throw new KvdbQueryError(
-              `$like pattern exceeds maximum length of ${MAX_LIKE_PATTERN_LENGTH} characters at "${path.source}"`,
-            );
-          }
-          const wildcardSegments = operand.split(/%+/).filter(Boolean).length;
-          if (wildcardSegments > 12) {
-            throw new KvdbQueryError(
-              `$like pattern exceeds maximum of 12 wildcard segments at "${path.source}"`,
-            );
-          }
+          assertValidLikePattern(operand, path.source);
         }
       } else {
         assertSafeJsonOperand(operand, path.source);

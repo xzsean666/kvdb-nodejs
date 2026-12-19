@@ -118,10 +118,20 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
 
   private createDialect(): PostgresDialect {
     const jsonCols = new Set<string>();
+    const nonStringCols = new Set<string>();
     for (const [name, def] of Object.entries(this.secondaryKeys)) {
       if (def.type === "json") jsonCols.add(name);
+      if (def.type !== "string") nonStringCols.add(name);
     }
-    return new PostgresDialect("value", jsonCols.size > 0 ? jsonCols : undefined);
+    const pkName = this.schema.primaryKey?.name;
+    if (pkName && this.schema.primaryKey?.type && this.schema.primaryKey.type !== "string") {
+      nonStringCols.add(pkName);
+    }
+    return new PostgresDialect(
+      "value",
+      jsonCols.size > 0 ? jsonCols : undefined,
+      nonStringCols.size > 0 ? nonStringCols : undefined,
+    );
   }
 
   private serializeColumnValue(name: string, val: unknown): unknown {

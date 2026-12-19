@@ -29,7 +29,6 @@ function assertFingerprintMatches(
   if (
     record &&
     record.status !== "rejected" &&
-    record.fingerprint !== undefined &&
     record.fingerprint !== fingerprint
   ) {
     throw new KvdbIdempotencyError(
@@ -283,7 +282,7 @@ export class IdempotencyManager {
             },
             { ttlMs },
           )
-          .catch((err: unknown) => {
+          .catch(async (err: unknown) => {
             if (err === CLAIM_LOST) {
               if (strictLease) {
                 throw new KvdbIdempotencyError(
@@ -292,6 +291,30 @@ export class IdempotencyManager {
               }
               return;
             }
+            // If persisting the resolved value fails (e.g. non-JSON-serializable result),
+            // transition the pending claim to rejected so callers do not stall until timeoutMs.
+            const msgProp = getErrorMessage(err);
+            const rawErrMsg = msgProp !== undefined && msgProp !== null ? String(msgProp) : String(err);
+            const errMsg = rawErrMsg.length > MAX_STORED_ERROR_LEN
+              ? rawErrMsg.slice(0, MAX_STORED_ERROR_LEN)
+              : rawErrMsg;
+            const rejectedTtl = Math.min(ttlMs, 10_000);
+            await targetTable
+              .update(
+                key,
+                (curr) => {
+                  if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
+                    throw CLAIM_LOST;
+                  }
+                  return {
+                    status: "rejected",
+                    error: errMsg,
+                    createdAt: Date.now(),
+                  };
+                },
+                { ttlMs: rejectedTtl },
+              )
+              .catch(() => {});
             throw err;
           });
         return result;
