@@ -10,7 +10,7 @@ import { PostgresDialect } from "./dialect.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
-import { serialize, deserialize } from "../../core/serializer.js";
+import { serialize, stableStringify } from "../../core/serializer.js";
 import {
   schemasEqual,
   evolveSchemaAddKey,
@@ -36,6 +36,23 @@ export type PgSchemaRowRecord = {
   columns: Record<string, unknown>;
   expiresAt?: number;
 };
+
+const KEY_ARRAY_CHUNK_SIZE = 5000;
+
+function parseSafeInteger(val: unknown): string | number {
+  if (typeof val === "number") return val;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    const num = Number(trimmed);
+    return Number.isSafeInteger(num) && String(num) === trimmed ? num : trimmed;
+  }
+  if (typeof val === "bigint") {
+    const num = Number(val);
+    return Number.isSafeInteger(num) ? num : val.toString();
+  }
+  const num = Number(val);
+  return Number.isSafeInteger(num) ? num : String(val);
+}
 
 export class PostgresSchemaTable<Columns extends Record<string, unknown>>
   implements SchemaTableDriver<unknown, Columns>
@@ -68,6 +85,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
         return res;
       } catch (err) {
         await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+        await existing.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
         throw err;
       }
     }
@@ -97,12 +115,32 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     return this.schema.timestamps !== false;
   }
 
+  private createDialect(): PostgresDialect {
+    const jsonCols = new Set<string>();
+    for (const [name, def] of Object.entries(this.secondaryKeys)) {
+      if (def.type === "json") jsonCols.add(name);
+    }
+    return new PostgresDialect("value", jsonCols.size > 0 ? jsonCols : undefined);
+  }
+
+  private serializeColumnValue(name: string, val: unknown): unknown {
+    const def = this.secondaryKeys[name]!;
+    const resolvedVal = val === undefined ? (def.default !== undefined ? def.default : null) : val;
+    if (resolvedVal === null) return null;
+    if (def.type === "json") return serialize(resolvedVal as any);
+    return resolvedVal;
+  }
+
   async setRecord(
     key: string | number,
     value: string,
     columns: Record<string, unknown>,
     ttlMs?: number,
   ): Promise<void> {
+    if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
+      await this.delete(key);
+      return;
+    }
     const pk = this.pkName;
     const names = Object.keys(this.secondaryKeys);
     const now = Date.now();
@@ -111,15 +149,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     const params: unknown[] = [key];
 
     for (const name of names) {
-      const val = columns[name];
-      const def = this.secondaryKeys[name]!;
-      if (val === undefined) {
-        params.push(def.default !== undefined ? def.default : null);
-      } else if (def.type === "json") {
-        params.push(serialize(val as any));
-      } else {
-        params.push(val);
-      }
+      params.push(this.serializeColumnValue(name, columns[name]));
     }
 
     params.push(value);
@@ -157,13 +187,29 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     for (const item of items) {
       deduped.set(item.key, item);
     }
-    const uniqueItems = Array.from(deduped.values());
+    const expiredKeys: (string | number)[] = [];
+    const liveItems: typeof items = [];
+    for (const item of deduped.values()) {
+      if (item.ttlMs !== undefined && (Number.isNaN(item.ttlMs) || item.ttlMs <= 0)) {
+        expiredKeys.push(item.key);
+      } else {
+        liveItems.push(item);
+      }
+    }
     const sortedItems =
-      uniqueItems.length > 1
-        ? uniqueItems.sort((a, b) => compareKeysDeterministic(a.key, b.key))
-        : uniqueItems;
+      liveItems.length > 1
+        ? liveItems.sort((a, b) => compareKeysDeterministic(a.key, b.key))
+        : liveItems;
     await this.runWithTxClient(async (client) => {
       const pk = this.pkName;
+      if (expiredKeys.length > 0) {
+        for (let i = 0; i < expiredKeys.length; i += KEY_ARRAY_CHUNK_SIZE) {
+          const chunk = expiredKeys.slice(i, i + KEY_ARRAY_CHUNK_SIZE);
+          await client.query(`DELETE FROM "${this.table}" WHERE "${pk}" = ANY($1)`, [chunk]);
+        }
+      }
+      if (sortedItems.length === 0) return;
+
       const names = Object.keys(this.secondaryKeys);
       const fields = [pk, ...names, "value", "expires_at"];
       if (this.hasTimestamps) fields.push("created_at", "updated_at");
@@ -174,7 +220,8 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
         .join(", ");
       const now = Date.now();
 
-      const CHUNK_SIZE = 200;
+      const colsPerRow = fields.length;
+      const CHUNK_SIZE = Math.max(1, Math.min(200, Math.floor(60_000 / colsPerRow)));
       for (let i = 0; i < sortedItems.length; i += CHUNK_SIZE) {
         const chunk = sortedItems.slice(i, i + CHUNK_SIZE);
         const params: unknown[] = [];
@@ -186,15 +233,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
           tuplePlaceholders.push(`$${params.length}`);
 
           for (const name of names) {
-            const val = item.columns[name];
-            const def = this.secondaryKeys[name]!;
-            if (val === undefined) {
-              params.push(def.default !== undefined ? def.default : null);
-            } else if (def.type === "json") {
-              params.push(serialize(val as any));
-            } else {
-              params.push(val);
-            }
+            params.push(this.serializeColumnValue(name, item.columns[name]));
             tuplePlaceholders.push(`$${params.length}`);
           }
 
@@ -251,32 +290,38 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
   async getRecords(keys: (string | number)[]): Promise<(PgSchemaRowRecord | undefined)[]> {
     if (keys.length === 0) return [];
     const pk = this.pkName;
-    const result = await this.queryable.query<Record<string, unknown>>(
-      `SELECT * FROM "${this.table}" WHERE "${pk}" = ANY($1)`,
-      [keys],
-    );
     const now = Date.now();
     const byKey = new Map<string | number, PgSchemaRowRecord>();
     const expiredKeys: (string | number)[] = [];
-    for (const row of result.rows) {
-      const parsedKey = this.parsePk(row[pk]);
-      const expiry = row.expires_at === null ? null : Number(row.expires_at);
-      if (expiry !== null && expiry <= now) {
-        expiredKeys.push(parsedKey);
-        continue;
+    for (let i = 0; i < keys.length; i += KEY_ARRAY_CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + KEY_ARRAY_CHUNK_SIZE);
+      const result = await this.queryable.query<Record<string, unknown>>(
+        `SELECT * FROM "${this.table}" WHERE "${pk}" = ANY($1)`,
+        [chunk],
+      );
+      for (const row of result.rows) {
+        const parsedKey = this.parsePk(row[pk]);
+        const expiry = row.expires_at === null ? null : Number(row.expires_at);
+        if (expiry !== null && expiry <= now) {
+          expiredKeys.push(parsedKey);
+          continue;
+        }
+        byKey.set(parsedKey, {
+          key: parsedKey,
+          value: row.value as string,
+          columns: this.parseColumns(row),
+          expiresAt: expiry ?? undefined,
+        });
       }
-      byKey.set(parsedKey, {
-        key: parsedKey,
-        value: row.value as string,
-        columns: this.parseColumns(row),
-        expiresAt: expiry ?? undefined,
-      });
     }
     if (expiredKeys.length > 0) {
-      await this.queryable.query(
-        `DELETE FROM "${this.table}" WHERE "${pk}" = ANY($1) AND "expires_at" IS NOT NULL AND "expires_at" <= $2`,
-        [expiredKeys, now],
-      );
+      for (let i = 0; i < expiredKeys.length; i += KEY_ARRAY_CHUNK_SIZE) {
+        const chunk = expiredKeys.slice(i, i + KEY_ARRAY_CHUNK_SIZE);
+        await this.queryable.query(
+          `DELETE FROM "${this.table}" WHERE "${pk}" = ANY($1) AND "expires_at" IS NOT NULL AND "expires_at" <= $2`,
+          [chunk, now],
+        );
+      }
     }
     return keys.map((k) => byKey.get(k));
   }
@@ -352,15 +397,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
               : {};
         const colValues: unknown[] = [];
         for (const name of names) {
-          const val = cols[name];
-          const def = this.secondaryKeys[name]!;
-          if (val === undefined) {
-            colValues.push(def.default !== undefined ? def.default : null);
-          } else if (def.type === "json") {
-            colValues.push(serialize(val as any));
-          } else {
-            colValues.push(val);
-          }
+          colValues.push(this.serializeColumnValue(name, cols[name]));
         }
         const nextValue = next.value;
         const nextExpiresAt = expiresAtFromTtl(next.ttlMs, now) ?? null;
@@ -414,11 +451,16 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
   async deleteRecords(keys: (string | number)[]): Promise<number> {
     if (keys.length === 0) return 0;
     const pk = this.pkName;
-    const result = await this.queryable.query(
-      `DELETE FROM "${this.table}" WHERE "${pk}" = ANY($1)`,
-      [keys],
-    );
-    return result.rowCount ?? 0;
+    let total = 0;
+    for (let i = 0; i < keys.length; i += KEY_ARRAY_CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + KEY_ARRAY_CHUNK_SIZE);
+      const result = await this.queryable.query(
+        `DELETE FROM "${this.table}" WHERE "${pk}" = ANY($1)`,
+        [chunk],
+      );
+      total += result.rowCount ?? 0;
+    }
+    return total;
   }
 
   async clear(): Promise<void> {
@@ -430,7 +472,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     options: FindOptions = {},
   ): Promise<Array<{ key: string | number; value: string; columns: Record<string, unknown> }>> {
     validateQueryColumns(where, this.schema);
-    const dialect = new PostgresDialect("value");
+    const dialect = this.createDialect();
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [...compiled.params];
     const nowIdx = params.push(Date.now());
@@ -466,7 +508,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     options: FindOptions = {},
   ): AsyncGenerator<{ key: string | number; value: string; columns: Record<string, unknown> }> {
     validateQueryColumns(where, this.schema);
-    const dialect = new PostgresDialect("value");
+    const dialect = this.createDialect();
     const compiled = compileWhere(where, dialect);
     const pk = this.pkName;
     const baseParams: unknown[] = [...compiled.params];
@@ -512,7 +554,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
               : (row.value as string),
             columns: this.parseColumns(row),
           };
-          lastKey = parsedKey;
+          lastKey = typeof row[pk] === "bigint" ? row[pk].toString() : (row[pk] as string | number);
           yielded++;
         }
         if (result.rows.length < fetchSize) break;
@@ -562,7 +604,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
             columns: this.parseColumns(row),
           };
           lastSortVal = row._sort_val;
-          lastKey = parsedKey;
+          lastKey = typeof row[pk] === "bigint" ? row[pk].toString() : (row[pk] as string | number);
           hasCursor = true;
           yielded++;
         }
@@ -596,7 +638,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
 
   async count(where: QueryNode): Promise<number> {
     validateQueryColumns(where, this.schema);
-    const dialect = new PostgresDialect("value");
+    const dialect = this.createDialect();
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [...compiled.params];
     const nowIdx = params.push(Date.now());
@@ -610,6 +652,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
       throw new KvdbConfigError(`Unknown key: ${columnName}`);
     }
+    const colDef = columnName !== this.pkName ? this.secondaryKeys[columnName] : undefined;
     const result = await this.queryable.query<{ k: unknown; count: string | number }>(
       `SELECT "${columnName}" AS k, COUNT(*) AS count FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $1) GROUP BY "${columnName}"`,
       [Date.now()],
@@ -617,7 +660,8 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     const counts: Record<string, number> = {};
     for (const row of result.rows) {
       if (row.k !== null && row.k !== undefined) {
-        counts[String(row.k)] = Number(row.count);
+        const keyStr = colDef?.type === "json" ? stableStringify(row.k) : String(row.k);
+        counts[keyStr] = Number(row.count);
       }
     }
     return counts;
@@ -627,12 +671,16 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     const existing = new Set<string | number>();
     if (keys.length === 0) return existing;
     const pk = this.pkName;
-    const result = await this.queryable.query<Record<string, unknown>>(
-      `SELECT "${pk}" FROM "${this.table}" WHERE "${pk}" = ANY($1) AND ("expires_at" IS NULL OR "expires_at" > $2)`,
-      [keys, Date.now()],
-    );
-    for (const row of result.rows) {
-      existing.add(this.parsePk(row[pk]));
+    const now = Date.now();
+    for (let i = 0; i < keys.length; i += KEY_ARRAY_CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + KEY_ARRAY_CHUNK_SIZE);
+      const result = await this.queryable.query<Record<string, unknown>>(
+        `SELECT "${pk}" FROM "${this.table}" WHERE "${pk}" = ANY($1) AND ("expires_at" IS NULL OR "expires_at" > $2)`,
+        [chunk, now],
+      );
+      for (const row of result.rows) {
+        existing.add(this.parsePk(row[pk]));
+      }
     }
     return existing;
   }
@@ -673,12 +721,12 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
       throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
     }
     const idxName = safeIndexName(rawIdxName);
-    await this.pool.query(
+    await this.queryable.query(
       `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${idxName}" ON "${this.table}" (${cols.map((c) => `"${c}"`).join(", ")})`,
     );
 
     this.schema = evolved as unknown as TableSchema<Columns>;
-    await this.pool.query(
+    await this.queryable.query(
       "UPDATE kvdb_schema_registry SET schema_json = $1 WHERE logical_name = $2",
       [JSON.stringify(this.schema), this.logicalName],
     );
@@ -686,30 +734,26 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
 
   private parsePk(val: unknown): string | number {
     const pkType = this.schema.primaryKey?.type ?? "string";
-    return pkType === "integer" ? Number(val) : String(val);
+    return pkType === "integer" ? parseSafeInteger(val) : String(val);
   }
 
   private parseColumns(row: Record<string, unknown>): Record<string, unknown> {
     const columns: Record<string, unknown> = {};
     for (const [name, definition] of Object.entries(this.secondaryKeys)) {
       const raw = row[name];
-      if (raw === null || raw === undefined) {
+      if (raw === undefined) {
+        columns[name] = definition.default !== undefined ? definition.default : null;
+      } else if (raw === null) {
         columns[name] = null;
-      } else if (definition.type === "integer" || definition.type === "number") {
+      } else if (definition.type === "integer") {
+        columns[name] = parseSafeInteger(raw);
+      } else if (definition.type === "number") {
         columns[name] = Number(raw);
       } else if (definition.type === "boolean") {
         columns[name] = Boolean(raw);
-      } else if (definition.type === "json" && typeof raw === "string") {
-        if (raw.startsWith("{") || raw.startsWith("[")) {
-          try {
-            columns[name] = deserialize(raw);
-          } catch {
-            columns[name] = raw;
-          }
-        } else {
-          columns[name] = raw;
-        }
       } else {
+        // For JSONB columns, node-postgres already parses objects/arrays/numbers/booleans.
+        // A string value is genuinely a JSON string scalar (e.g. "[1,2]" or "123") — preserve as-is.
         columns[name] = raw;
       }
     }

@@ -17,9 +17,17 @@ import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { evaluateQuery, sortDocuments } from "../../query/evaluator.js";
 import { parseSelectPaths, projectValue } from "../../query/projection.js";
 import { deserialize, serializeFast } from "../../core/serializer.js";
-import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
+import { KvdbConfigError, KvdbConnectionError, KvdbRateLimitError } from "../../core/errors.js";
 
 const MAX_UPDATE_ATTEMPTS = 50;
+const PROVIDER: ProviderName = "redis";
+const REDIS_CAPABILITIES: DriverCapabilities = {
+  nativeTtl: true,
+  jsonQuery: "none",
+  managesOwnPool: true,
+  supportsTransactions: false,
+  supportsPrefixScan: true,
+};
 
 const GET_WITH_PTTL_LUA = `
 local val = redis.call('GET', KEYS[1])
@@ -84,7 +92,7 @@ local elapsed = tonumber(ARGV[4])
 local ttlMs = tonumber(ARGV[5])
 local weight = math.max(0, 1 - (elapsed / windowMs))
 local nextCur = cur + tokens
-local estimated = math.floor(prev * weight + nextCur)
+local estimated = prev * weight + nextCur
 if estimated <= limit then
   redis.call('SET', KEYS[1], tostring(nextCur), 'PX', ttlMs)
   return { 1, estimated }
@@ -125,14 +133,8 @@ async function loadRedisClass(): Promise<any> {
 }
 
 export class RedisDriverFactory implements DriverFactory {
-  readonly provider: ProviderName = "redis";
-  readonly capabilities: DriverCapabilities = {
-    nativeTtl: true,
-    jsonQuery: "none",
-    managesOwnPool: true,
-    supportsTransactions: false,
-    supportsPrefixScan: true,
-  };
+  readonly provider: ProviderName = PROVIDER;
+  readonly capabilities: DriverCapabilities = REDIS_CAPABILITIES;
 
   constructor(private readonly options: RedisDriverOptions = {}) {}
 
@@ -169,14 +171,8 @@ export class RedisDriverFactory implements DriverFactory {
 }
 
 export class RedisDriver implements Driver {
-  readonly provider: ProviderName = "redis";
-  readonly capabilities: DriverCapabilities = {
-    nativeTtl: true,
-    jsonQuery: "none",
-    managesOwnPool: true,
-    supportsTransactions: false,
-    supportsPrefixScan: true,
-  };
+  readonly provider: ProviderName = PROVIDER;
+  readonly capabilities: DriverCapabilities = REDIS_CAPABILITIES;
 
   private closed = false;
   private subClient: Redis | undefined;
@@ -280,7 +276,13 @@ export class RedisDriver implements Driver {
           continue;
         }
         const pttlEntry = results?.[j + pttlOffset];
-        const pttl = pttlEntry && !pttlEntry[0] ? Number(pttlEntry[1]) : -1;
+        if (pttlEntry?.[0]) throw pttlEntry[0];
+        const pttl = pttlEntry ? Number(pttlEntry[1]) : -2;
+        if (pttl === -2) {
+          // Key expired or was deleted between MGET and PTTL.
+          out.push(undefined);
+          continue;
+        }
         out.push({
           value: val,
           expiresAt: pttl > 0 ? chunkNow + pttl : undefined,
@@ -336,13 +338,27 @@ export class RedisDriver implements Driver {
     return deleted;
   }
 
-  private async *scanKeyBatches(pattern: string): AsyncGenerator<string[]> {
+  private async *scanKeyBatches(pattern: string, dedupe = true): AsyncGenerator<string[]> {
+    const seen = dedupe ? new Set<string>() : undefined;
     let cursor = "0";
     do {
       const [nextCursor, batch] = await this.client.scan(cursor, "MATCH", pattern, "COUNT", 250);
       cursor = nextCursor;
       if (batch.length > 0) {
-        yield batch;
+        if (seen) {
+          const uniqueBatch: string[] = [];
+          for (const key of batch) {
+            if (!seen.has(key)) {
+              seen.add(key);
+              uniqueBatch.push(key);
+            }
+          }
+          if (uniqueBatch.length > 0) {
+            yield uniqueBatch;
+          }
+        } else {
+          yield batch;
+        }
       }
     } while (cursor !== "0");
   }
@@ -351,7 +367,7 @@ export class RedisDriver implements Driver {
     const pattern = prefix !== undefined
       ? `${escapeRedisGlob(this.fullKey(prefix))}*`
       : `${escapeRedisGlob(this.prefix)}*`;
-    for await (const batch of this.scanKeyBatches(pattern)) {
+    for await (const batch of this.scanKeyBatches(pattern, false)) {
       const entries = await this.readKeysWithTtl(batch);
       for (let i = 0; i < batch.length; i++) {
         const k = batch[i];
@@ -366,7 +382,7 @@ export class RedisDriver implements Driver {
   async getByPrefix(prefix: string): Promise<KVEntry[]> {
     const pattern = `${escapeRedisGlob(this.fullKey(prefix))}*`;
     const result: KVEntry[] = [];
-    for await (const batch of this.scanKeyBatches(pattern)) {
+    for await (const batch of this.scanKeyBatches(pattern, false)) {
       const values = await this.client.mget(batch);
       for (let j = 0; j < batch.length; j++) {
         const k = batch[j];
@@ -386,7 +402,7 @@ export class RedisDriver implements Driver {
     const pattern = `${escapeRedisGlob(this.fullKey(prefix))}*`;
     let deleted = 0;
     const CHUNK_SIZE = 500;
-    for await (const batch of this.scanKeyBatches(pattern)) {
+    for await (const batch of this.scanKeyBatches(pattern, false)) {
       for (let i = 0; i < batch.length; i += CHUNK_SIZE) {
         const chunk = batch.slice(i, i + CHUNK_SIZE);
         deleted += await this.client.del(...chunk);
@@ -415,7 +431,7 @@ export class RedisDriver implements Driver {
       const offset = options.offset ?? 0;
       const limit = options.limit ?? Infinity;
 
-      for await (const batch of this.scanKeyBatches(pattern)) {
+      for await (const batch of this.scanKeyBatches(pattern, false)) {
         const values = await this.client.mget(batch);
         for (let j = 0; j < batch.length; j++) {
           const k = batch[j];
@@ -443,7 +459,7 @@ export class RedisDriver implements Driver {
     }
 
     const candidates: Array<{ key: string; value: string; doc: unknown }> = [];
-    for await (const batch of this.scanKeyBatches(pattern)) {
+    for await (const batch of this.scanKeyBatches(pattern, false)) {
       const values = await this.client.mget(batch);
       for (let j = 0; j < batch.length; j++) {
         const k = batch[j];
@@ -491,7 +507,7 @@ export class RedisDriver implements Driver {
       ? `${escapeRedisGlob(this.fullKey(keyPrefix))}*`
       : `${escapeRedisGlob(this.prefix)}*`;
     let total = 0;
-    for await (const batch of this.scanKeyBatches(pattern)) {
+    for await (const batch of this.scanKeyBatches(pattern, false)) {
       const values = await this.client.mget(batch);
       for (let j = 0; j < batch.length; j++) {
         const v = values[j];
@@ -602,6 +618,18 @@ export class RedisDriver implements Driver {
     limit: number,
     elapsedMs: number,
   ): Promise<{ allowed: boolean; current: number }> {
+    if (!Number.isFinite(windowMs) || windowMs <= 0) {
+      throw new KvdbRateLimitError("nativeRateLimitConsume windowMs must be a positive finite number");
+    }
+    if (!Number.isFinite(limit) || limit <= 0) {
+      throw new KvdbRateLimitError("nativeRateLimitConsume limit must be a positive finite number");
+    }
+    if (!Number.isFinite(tokens) || tokens <= 0) {
+      throw new KvdbRateLimitError("nativeRateLimitConsume tokens must be a positive finite number");
+    }
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
+      throw new KvdbRateLimitError("nativeRateLimitConsume elapsedMs must be a non-negative finite number");
+    }
     const cKey = this.fullKey(curKey);
     const pKey = this.fullKey(prevKey);
     const ttlMs = Math.max(1, Math.floor(windowMs * 2));

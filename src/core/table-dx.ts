@@ -239,6 +239,7 @@ export async function runPaginate<Value, Columns extends Record<string, unknown>
   const [total, items] = await Promise.all([
     host.count({
       where: baseQuery.where,
+      keys: baseQuery.keys,
       columns: baseQuery.columns,
       includeDeleted: baseQuery.includeDeleted,
     }),

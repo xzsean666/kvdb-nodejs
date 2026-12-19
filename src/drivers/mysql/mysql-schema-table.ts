@@ -21,7 +21,7 @@ import {
 } from "../../core/table-schema.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
-import { serialize, deserialize } from "../../core/serializer.js";
+import { serialize, deserialize, stableStringify } from "../../core/serializer.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
   buildSingleSortKeysetClause,
@@ -93,6 +93,15 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     return this.txContext?.getStore() ?? this.pool;
   }
 
+  private buildDialect(): MysqlDialect {
+    const columnTypes = new Map<string, string>();
+    columnTypes.set(this.pkName, this.schema.primaryKey?.type ?? "string");
+    for (const [name, def] of Object.entries(this.secondaryKeys)) {
+      columnTypes.set(name, def.type);
+    }
+    return new MysqlDialect("value", columnTypes);
+  }
+
   private async runWithTxConn<T>(fn: (conn: PoolConnection) => Promise<T>): Promise<T> {
     const existing = this.txContext?.getStore();
     if (existing) {
@@ -104,6 +113,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
         return res;
       } catch (err) {
         await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+        await existing.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
         throw err;
       }
     }
@@ -139,6 +149,10 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     columns: Record<string, unknown>,
     ttlMs?: number,
   ): Promise<void> {
+    if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
+      await this.delete(key);
+      return;
+    }
     const pk = this.pkName;
     const now = Date.now();
     const cols = Object.keys(this.secondaryKeys);
@@ -177,18 +191,34 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     }>,
   ): Promise<void> {
     if (items.length === 0) return;
-    // Deduplicate by primary key (last write wins) to avoid redundant rows in batch SQL
+    // Deduplicate by primary key (last write wins) BEFORE splitting into expired vs live
     const deduped = new Map<string | number, typeof items[number]>();
     for (const item of items) {
       deduped.set(item.key, item);
     }
-    const uniqueItems = Array.from(deduped.values());
+    const expiredKeys: (string | number)[] = [];
+    const liveItems: typeof items = [];
+    for (const item of deduped.values()) {
+      if (item.ttlMs !== undefined && (Number.isNaN(item.ttlMs) || item.ttlMs <= 0)) {
+        expiredKeys.push(item.key);
+      } else {
+        liveItems.push(item);
+      }
+    }
     const sortedItems =
-      uniqueItems.length > 1
-        ? uniqueItems.sort((a, b) => compareKeysDeterministic(a.key, b.key))
-        : uniqueItems;
+      liveItems.length > 1
+        ? liveItems.sort((a, b) => compareKeysDeterministic(a.key, b.key))
+        : liveItems;
     await this.runWithTxConn(async (conn) => {
       const pk = this.pkName;
+      if (expiredKeys.length > 0) {
+        const DELETE_CHUNK = 500;
+        for (let i = 0; i < expiredKeys.length; i += DELETE_CHUNK) {
+          const chunk = expiredKeys.slice(i, i + DELETE_CHUNK);
+          await conn.query(`DELETE FROM \`${this.table}\` WHERE \`${pk}\` IN (?)`, [chunk]);
+        }
+      }
+      if (sortedItems.length === 0) return;
       const now = Date.now();
       const cols = Object.keys(this.secondaryKeys);
       const colNames = [pk, ...cols, "value", "expires_at"];
@@ -198,7 +228,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
       if (this.hasTimestamps) updateCols.push("updated_at");
       const { aliasClause, updateClause } = buildMysqlUpsertUpdate(updateCols, this.useRowAlias);
 
-      const CHUNK_SIZE = 200;
+      const CHUNK_SIZE = Math.max(1, Math.min(200, Math.floor(60_000 / colNames.length)));
       for (let i = 0; i < sortedItems.length; i += CHUNK_SIZE) {
         const chunk = sortedItems.slice(i, i + CHUNK_SIZE);
         const allParams: unknown[] = [];
@@ -352,7 +382,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     options: FindOptions = {},
   ): Promise<Array<{ key: string | number; value: string; columns: Record<string, unknown> }>> {
     validateQueryColumns(where, this.schema);
-    const dialect = new MysqlDialect("value");
+    const dialect = this.buildDialect();
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [Date.now(), ...compiled.params];
     const pk = this.pkName;
@@ -401,7 +431,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     columns: Record<string, unknown>;
   }> {
     validateQueryColumns(where, this.schema);
-    const dialect = new MysqlDialect("value");
+    const dialect = this.buildDialect();
     const compiled = compileWhere(where, dialect);
     const pk = this.pkName;
     const baseParams: unknown[] = [Date.now(), ...compiled.params];
@@ -535,7 +565,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
 
   async count(where: QueryNode): Promise<number> {
     validateQueryColumns(where, this.schema);
-    const dialect = new MysqlDialect("value");
+    const dialect = this.buildDialect();
     const compiled = compileWhere(where, dialect);
     const params: unknown[] = [Date.now(), ...compiled.params];
 
@@ -548,15 +578,26 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
       throw new KvdbConfigError(`Unknown key: ${columnName}`);
     }
+    const colType =
+      columnName === this.pkName
+        ? (this.schema.primaryKey?.type ?? "string")
+        : this.secondaryKeys[columnName]?.type;
     const [rows] = await this.queryable.query<RowDataPacket[]>(
       `SELECT \`${columnName}\` AS k, COUNT(*) AS count FROM \`${this.table}\` WHERE (\`expires_at\` IS NULL OR \`expires_at\` > ?) GROUP BY \`${columnName}\``,
       [Date.now()],
     );
     const counts: Record<string, number> = {};
     for (const row of rows) {
-      if (row.k !== null && row.k !== undefined) {
-        counts[String(row.k)] = Number(row.count);
+      if (row.k === null || row.k === undefined) continue;
+      let keyStr: string;
+      if (colType === "boolean") {
+        keyStr = Boolean(row.k) && row.k !== "0" ? "true" : "false";
+      } else if (colType === "json" && typeof row.k === "object") {
+        keyStr = stableStringify(row.k);
+      } else {
+        keyStr = String(row.k);
       }
+      counts[keyStr] = (counts[keyStr] ?? 0) + Number(row.count);
     }
     return counts;
   }
@@ -678,8 +719,33 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     const evolved = evolveSchemaAddKey(this.schema, name, definition);
     if (schemasEqual(this.schema, evolved)) return;
 
-    const colSql = `\`${name}\` ${mysqlType(definition.type)}${definition.nullable === false ? " NOT NULL" : ""}${definition.default !== undefined && definition.type !== "json" ? ` DEFAULT ${mysqlDefault(definition.default)}` : ""}`;
-    await this.queryable.query(`ALTER TABLE \`${this.table}\` ADD COLUMN ${colSql}`);
+    const needsJsonBackfill =
+      definition.type === "json" &&
+      definition.default !== undefined &&
+      definition.default !== null;
+    const deferNotNull = needsJsonBackfill && definition.nullable === false;
+
+    const colSql = `\`${name}\` ${mysqlType(definition.type)}${definition.nullable === false && !deferNotNull ? " NOT NULL" : ""}${definition.default !== undefined && definition.type !== "json" ? ` DEFAULT ${mysqlDefault(definition.default)}` : ""}`;
+    try {
+      await this.queryable.query(`ALTER TABLE \`${this.table}\` ADD COLUMN ${colSql}`);
+    } catch (err: any) {
+      // Idempotent retry: MySQL DDL auto-commits, so a prior partial addKey() may have added the column
+      if (err?.errno !== 1060 && err?.code !== "ER_DUP_FIELDNAME") {
+        throw err;
+      }
+    }
+
+    if (needsJsonBackfill) {
+      await this.queryable.query(
+        `UPDATE \`${this.table}\` SET \`${name}\` = ? WHERE \`${name}\` IS NULL`,
+        [serialize(definition.default)],
+      );
+      if (deferNotNull) {
+        await this.queryable.query(
+          `ALTER TABLE \`${this.table}\` MODIFY COLUMN \`${name}\` ${mysqlType(definition.type)} NOT NULL`,
+        );
+      }
+    }
 
     if (definition.index) {
       const idxOpts = typeof definition.index === "object" ? definition.index : {};
@@ -688,9 +754,15 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
         throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
       }
       const idxName = sharedSafeIndexName(rawIdxName, 64);
-      await this.queryable.query(
-        `CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (\`${name}\`)`,
-      );
+      try {
+        await this.queryable.query(
+          `CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (\`${name}\`)`,
+        );
+      } catch (err: any) {
+        if (err?.errno !== 1061 && err?.code !== "ER_DUP_KEYNAME" && !String(err?.message).includes("Duplicate key name")) {
+          throw err;
+        }
+      }
     }
 
     this.schema = evolved as unknown as TableSchema<Columns>;
@@ -710,12 +782,12 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
       throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
     }
     const idxName = sharedSafeIndexName(rawIdxName, 64);
-    await this.pool.query(
+    await this.queryable.query(
       `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (${cols.map((c) => `\`${c}\``).join(", ")})`,
     );
 
     this.schema = evolved as unknown as TableSchema<Columns>;
-    await this.pool.query(
+    await this.queryable.query(
       `UPDATE \`kvdb_schema_registry\` SET \`schema_json\` = ? WHERE \`logical_name\` = ?`,
       [JSON.stringify(this.schema), this.logicalName],
     );

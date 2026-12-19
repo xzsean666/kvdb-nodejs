@@ -133,7 +133,7 @@ describe("PostgreSQL Multi-Key Driver (TASK-018)", () => {
         id: "42", // PG BIGINT might return as string
         code: "ITEM-42",
         active: true,
-        payload: JSON.stringify({ color: "blue" }),
+        payload: { color: "blue" },
         value: JSON.stringify({ name: "Widget" }),
         expires_at: null,
       },

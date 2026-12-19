@@ -14,7 +14,7 @@ import { MemoryStore } from "./stores/memory-store.js";
 import { SqliteCacheStore } from "./stores/sqlite-store.js";
 import { serializeFast, deserialize } from "../core/serializer.js";
 import { remainingTtl } from "../core/expiry.js";
-import { KvdbConfigError } from "../core/errors.js";
+import { KvdbConfigError, KvdbConnectionError } from "../core/errors.js";
 
 /** A store, or shorthand spec resolved into one. */
 import { RedisStore } from "./stores/redis-store.js";
@@ -72,14 +72,18 @@ function resolveStore(spec: CacheStoreSpec): KVStore {
 }
 
 export class Cache {
+  private static readonly MAX_KEY_VERSIONS = 50_000;
+
   private readonly stores: KVStore[];
   private readonly defaultTtlMs: number | undefined;
   private readonly refreshing = new Set<string>();
   private readonly inFlightMisses = new Map<string, Promise<unknown>>();
   private readonly keyVersions = new Map<string, number>();
   private readonly activeWrites = new Map<string, number>();
+  private activeGlobalOps = 0;
   private globalVersion = 0;
   private closed = false;
+  private closePromise?: Promise<void>;
 
   constructor(options: CacheOptions = {}) {
     const specs =
@@ -104,6 +108,12 @@ export class Cache {
     this.defaultTtlMs = options.defaultTtlMs;
   }
 
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new KvdbConnectionError("Cache is closed");
+    }
+  }
+
   private beginWrite(key: string): void {
     this.activeWrites.set(key, (this.activeWrites.get(key) ?? 0) + 1);
     this.bumpKeyVersion(key);
@@ -116,13 +126,31 @@ export class Cache {
     this.bumpKeyVersion(key);
   }
 
+  private beginGlobalOp(): void {
+    this.activeGlobalOps++;
+    this.globalVersion++;
+    this.keyVersions.clear();
+    this.inFlightMisses.clear();
+  }
+
+  private endGlobalOp(): void {
+    if (this.activeGlobalOps > 0) this.activeGlobalOps--;
+    this.globalVersion++;
+    this.keyVersions.clear();
+  }
+
   private bumpKeyVersion(key: string): void {
-    const next = (this.keyVersions.get(key) ?? 0) + 1;
-    if (this.keyVersions.size > 10_000) {
+    const prev = this.keyVersions.get(key);
+    if (prev !== undefined) {
+      this.keyVersions.delete(key);
+      this.keyVersions.set(key, prev + 1);
+      return;
+    }
+    if (this.keyVersions.size >= Cache.MAX_KEY_VERSIONS) {
       this.keyVersions.clear();
       this.globalVersion++;
     }
-    this.keyVersions.set(key, next);
+    this.keyVersions.set(key, 1);
   }
 
   private currentVersion(key: string): string {
@@ -130,16 +158,19 @@ export class Cache {
   }
 
   async get<V>(key: string): Promise<V | undefined> {
+    this.assertOpen();
     const hit = await this.readRaw(key);
     return hit === undefined ? undefined : deserialize<V>(hit.value);
   }
 
   async getMany<V>(keys: readonly string[]): Promise<(V | undefined)[]> {
+    this.assertOpen();
     if (keys.length === 0) return [];
     const rawHits: (RawEntry | undefined)[] = new Array(keys.length);
     let pendingIndices = keys.map((_, i) => i);
 
     for (let tier = 0; tier < this.stores.length && pendingIndices.length > 0; tier++) {
+      if (this.closed) break;
       const store = this.stores[tier]!;
       const tierKeys = pendingIndices.map((idx) => keys[idx]!);
       const startVersions = tier > 0 ? tierKeys.map((k) => this.currentVersion(k)) : undefined;
@@ -157,8 +188,18 @@ export class Cache {
           continue;
         }
         const key = keys[idx]!;
-        if (tier > 0 && (this.currentVersion(key) !== startVersions![i] || (this.activeWrites.get(key) ?? 0) > 0)) {
-          rawHits[idx] = (this.activeWrites.get(key) ?? 0) > 0 ? undefined : await this.stores[0]!.get(key);
+        if (
+          tier > 0 &&
+          (this.closed ||
+            this.activeGlobalOps > 0 ||
+            this.currentVersion(key) !== startVersions![i] ||
+            (this.activeWrites.get(key) ?? 0) > 0)
+        ) {
+          if (this.closed || this.activeGlobalOps > 0 || (this.activeWrites.get(key) ?? 0) > 0) {
+            rawHits[idx] = undefined;
+          } else {
+            rawHits[idx] = await this.stores[0]!.get(key);
+          }
         } else {
           rawHits[idx] = entry;
           if (tier > 0) toBackfill.push({ key, entry, startVersion: startVersions![i]! });
@@ -178,15 +219,16 @@ export class Cache {
   }
 
   async set<V>(key: string, value: V, ttlOrOpts?: number | { ttlMs?: number }): Promise<void> {
+    this.assertOpen();
     if (value === undefined) {
       await this.delete(key);
       return;
     }
-    this.beginWrite(key);
-    this.inFlightMisses.delete(key);
     const text = serializeFast(value);
     const ttlMs = typeof ttlOrOpts === "number" ? ttlOrOpts : ttlOrOpts?.ttlMs;
     const effectiveTtl = ttlMs ?? this.defaultTtlMs;
+    this.beginWrite(key);
+    this.inFlightMisses.delete(key);
     try {
       await Promise.all(this.stores.map((store) => store.set(key, text, effectiveTtl)));
     } finally {
@@ -197,19 +239,20 @@ export class Cache {
   async setMany<V>(
     entries: readonly { key: string; value: V; ttlMs?: number }[],
   ): Promise<void> {
+    this.assertOpen();
     if (entries.length === 0) return;
     // Last write wins per key so delete-after-set or set-after-delete preserves input order.
     const latestByKey = new Map<string, { key: string; value: V; ttlMs?: number }>();
     for (const entry of entries) {
       latestByKey.set(entry.key, entry);
     }
+    // Prepare and serialize all entries BEFORE marking writes active so a
+    // serialization error cannot leak activeWrites or evict inFlightMisses.
     const toDelete: string[] = [];
     const toWrite: { key: string; value: string; ttlMs?: number }[] = [];
     const trackedKeys: string[] = [];
     for (const entry of latestByKey.values()) {
-      this.beginWrite(entry.key);
       trackedKeys.push(entry.key);
-      this.inFlightMisses.delete(entry.key);
       if (entry.value === undefined) {
         toDelete.push(entry.key);
       } else {
@@ -219,6 +262,10 @@ export class Cache {
           ttlMs: entry.ttlMs ?? this.defaultTtlMs,
         });
       }
+    }
+    for (const k of trackedKeys) {
+      this.beginWrite(k);
+      this.inFlightMisses.delete(k);
     }
     try {
       if (toDelete.length > 0) {
@@ -245,6 +292,7 @@ export class Cache {
   }
 
   async delete(key: string): Promise<boolean> {
+    this.assertOpen();
     this.beginWrite(key);
     this.inFlightMisses.delete(key);
     try {
@@ -256,63 +304,75 @@ export class Cache {
   }
 
   async deleteMany(keys: readonly string[]): Promise<number> {
+    this.assertOpen();
     if (keys.length === 0) return 0;
-    const keyList = [...keys];
+    const keyList = [...new Set(keys)];
     for (const k of keyList) {
-      this.bumpKeyVersion(k);
+      this.beginWrite(k);
       this.inFlightMisses.delete(k);
     }
-    const counts = await Promise.all(
-      this.stores.map(async (store) => {
-        if (store.deleteMany) return store.deleteMany(keyList);
-        let n = 0;
-        for (const k of keyList) {
-          if (await store.delete(k)) n++;
-        }
-        return n;
-      }),
-    );
-    return Math.max(0, ...counts);
+    try {
+      const counts = await Promise.all(
+        this.stores.map(async (store) => {
+          if (store.deleteMany) return store.deleteMany(keyList);
+          let n = 0;
+          for (const k of keyList) {
+            if (await store.delete(k)) n++;
+          }
+          return n;
+        }),
+      );
+      return Math.max(0, ...counts);
+    } finally {
+      for (const k of keyList) this.endWrite(k);
+    }
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
-    this.globalVersion++;
-    this.keyVersions.clear();
-    this.inFlightMisses.clear();
-    const results = await Promise.all(
-      this.stores.map(async (store) => {
-        if (store.deleteByPrefix) {
-          return store.deleteByPrefix(prefix);
-        }
-        if (store.iterator) {
-          const keys: string[] = [];
-          for await (const [key] of store.iterator(prefix)) {
-            keys.push(key);
+    this.assertOpen();
+    this.beginGlobalOp();
+    try {
+      const results = await Promise.all(
+        this.stores.map(async (store) => {
+          if (store.deleteByPrefix) {
+            return store.deleteByPrefix(prefix);
           }
-          if (keys.length === 0) return 0;
-          if (store.deleteMany) {
-            return store.deleteMany(keys);
+          if (store.iterator) {
+            const keys: string[] = [];
+            for await (const [key] of store.iterator(prefix)) {
+              keys.push(key);
+            }
+            if (keys.length === 0) return 0;
+            if (store.deleteMany) {
+              return store.deleteMany(keys);
+            }
+            let count = 0;
+            for (const k of keys) {
+              if (await store.delete(k)) count++;
+            }
+            return count;
           }
-          let count = 0;
-          for (const k of keys) {
-            if (await store.delete(k)) count++;
-          }
-          return count;
-        }
-        return 0;
-      }),
-    );
-    return Math.max(0, ...results);
+          return 0;
+        }),
+      );
+      return Math.max(0, ...results);
+    } finally {
+      this.endGlobalOp();
+    }
   }
 
   async clear(): Promise<void> {
-    this.globalVersion++;
-    this.keyVersions.clear();
-    this.inFlightMisses.clear();
-    await Promise.all(this.stores.map((store) => store.clear()));
+    this.assertOpen();
+    this.beginGlobalOp();
+    try {
+      await Promise.all(this.stores.map((store) => store.clear()));
+    } finally {
+      this.endGlobalOp();
+    }
   }
 
   async wrap<V>(key: string, fn: () => Promise<V>, options: WrapOptions = {}): Promise<V> {
+    this.assertOpen();
     const inFlight = this.inFlightMisses.get(key);
     if (inFlight !== undefined) {
       return inFlight as Promise<V>;
@@ -333,7 +393,7 @@ export class Cache {
         }
 
         const value = await fn();
-        if (this.currentVersion(key) === startVersion) {
+        if (!this.closed && this.activeGlobalOps === 0 && this.currentVersion(key) === startVersion) {
           await this.set(key, value, options.ttlMs);
         }
         return value;
@@ -352,12 +412,20 @@ export class Cache {
   private async readRaw(key: string): Promise<RawEntry | undefined> {
     const startVersion = this.currentVersion(key);
     for (let tier = 0; tier < this.stores.length; tier++) {
+      if (this.closed) return undefined;
       const store = this.stores[tier]!;
       const entry = await store.get(key);
       if (entry === undefined) continue;
       if (tier > 0) {
-        if (this.currentVersion(key) !== startVersion || (this.activeWrites.get(key) ?? 0) > 0) {
-          if ((this.activeWrites.get(key) ?? 0) > 0) return undefined;
+        if (
+          this.closed ||
+          this.activeGlobalOps > 0 ||
+          this.currentVersion(key) !== startVersion ||
+          (this.activeWrites.get(key) ?? 0) > 0
+        ) {
+          if (this.closed || this.activeGlobalOps > 0 || (this.activeWrites.get(key) ?? 0) > 0) {
+            return undefined;
+          }
           return this.stores[0]!.get(key);
         }
         await this.backfill(key, entry, tier, startVersion);
@@ -379,8 +447,10 @@ export class Cache {
     const ttlMs = remaining === Infinity ? undefined : Math.max(1, Math.floor(remaining));
     for (let tier = 0; tier < foundTier; tier++) {
       if (
-        startVersion !== undefined &&
-        (this.currentVersion(key) !== startVersion || (this.activeWrites.get(key) ?? 0) > 0)
+        this.closed ||
+        this.activeGlobalOps > 0 ||
+        (startVersion !== undefined &&
+          (this.currentVersion(key) !== startVersion || (this.activeWrites.get(key) ?? 0) > 0))
       ) {
         return;
       }
@@ -399,7 +469,7 @@ export class Cache {
     void (async () => {
       try {
         const value = await fn();
-        if (!this.closed && this.currentVersion(key) === startVersion) {
+        if (!this.closed && this.activeGlobalOps === 0 && this.currentVersion(key) === startVersion) {
           await this.set(key, value, ttlMs);
         }
       } catch {
@@ -412,9 +482,17 @@ export class Cache {
   }
 
   async close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
-    await Promise.all(
+    this.globalVersion++;
+    this.inFlightMisses.clear();
+    this.refreshing.clear();
+    this.activeWrites.clear();
+    this.keyVersions.clear();
+    this.activeGlobalOps = 0;
+    this.closePromise = Promise.all(
       this.stores.map((store) => store.close?.()),
-    );
+    ).then(() => undefined);
+    return this.closePromise;
   }
 }

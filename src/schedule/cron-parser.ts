@@ -1,15 +1,15 @@
 // Lightweight zero-dependency 5-field Cron parser and matcher
 import { KvdbConfigError } from "../core/errors.js";
 
-const PREDEFINED_CRON_ALIASES: Record<string, string> = {
-  "@yearly": "0 0 1 1 *",
-  "@annually": "0 0 1 1 *",
-  "@monthly": "0 0 1 * *",
-  "@weekly": "0 0 * * 0",
-  "@daily": "0 0 * * *",
-  "@midnight": "0 0 * * *",
-  "@hourly": "0 * * * *",
-};
+const PREDEFINED_CRON_ALIASES = new Map<string, string>([
+  ["@yearly", "0 0 1 1 *"],
+  ["@annually", "0 0 1 1 *"],
+  ["@monthly", "0 0 1 * *"],
+  ["@weekly", "0 0 * * 0"],
+  ["@daily", "0 0 * * *"],
+  ["@midnight", "0 0 * * *"],
+  ["@hourly", "0 * * * *"],
+]);
 
 interface ParsedCron {
   minutes: Set<number>;
@@ -88,8 +88,11 @@ function parseField(field: string, min: number, max: number): Set<number> {
 }
 
 export function parseCronExpression(expression: string): ParsedCron {
+  if (typeof expression !== "string") {
+    throw new KvdbConfigError(`Cron expression must be a string, got ${typeof expression}`);
+  }
   const trimmed = expression.trim();
-  const resolved = PREDEFINED_CRON_ALIASES[trimmed] ?? trimmed;
+  const resolved = PREDEFINED_CRON_ALIASES.get(trimmed.toLowerCase()) ?? trimmed;
   const fields = resolved.split(/\s+/);
 
   if (fields.length !== 5 || !fields[0] || !fields[1] || !fields[2] || !fields[3] || !fields[4]) {
@@ -129,6 +132,9 @@ export function parseCronExpression(expression: string): ParsedCron {
  * for a given cron expression.
  */
 export function getNextCronTime(expression: string, fromTimestamp: number = Date.now()): number {
+  if (typeof fromTimestamp !== "number" || !Number.isFinite(fromTimestamp)) {
+    throw new KvdbConfigError(`Invalid cron reference timestamp: ${String(fromTimestamp)}`);
+  }
   const parsed = parseCronExpression(expression);
 
   // Advance by 1 full minute, zeroing seconds and milliseconds

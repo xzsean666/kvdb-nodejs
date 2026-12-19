@@ -116,10 +116,12 @@ describe("TASK-051: Query Select Pushdown, SQLite Event-Loop Yield & Explain", (
       await items.set(`k${i}`, { n: i });
     }
 
-    let timerFiredMidScan = false;
-    setTimeout(() => {
-      timerFiredMidScan = true;
-    }, 0);
+    let yieldedMidScan = false;
+    let countAtYield = -1;
+    setImmediate(() => {
+      yieldedMidScan = true;
+      countAtYield = collected.length;
+    });
 
     const collected: number[] = [];
     for await (const row of items.findCursor({ yieldEvery: 2 })) {
@@ -127,7 +129,9 @@ describe("TASK-051: Query Select Pushdown, SQLite Event-Loop Yield & Explain", (
     }
 
     expect(collected).toHaveLength(6);
-    expect(timerFiredMidScan).toBe(true);
+    expect(yieldedMidScan).toBe(true);
+    expect(countAtYield).toBeGreaterThanOrEqual(2);
+    expect(countAtYield).toBeLessThan(6);
   });
 
   it("produces accurate diagnostics in table.explain()", async () => {

@@ -71,16 +71,23 @@ async function syncBatchCacheSets<Value>(
 ): Promise<void> {
   if (!ctx.cache) return;
   const entries: { key: string; value: Value; ttlMs?: number }[] = [];
+  const expiredKeys: string[] = [];
   for (const item of sets) {
-    if (item.skipCache) continue;
     if (ctx.writeBatcher?.hasPending(item.key)) continue;
+    const ttlMs = remainingBatchTtl(item);
+    if (ttlMs !== undefined && ttlMs <= 0) {
+      expiredKeys.push(ctx.cacheKey(String(item.key), isSchema));
+      continue;
+    }
+    if (item.skipCache) continue;
     entries.push({
       key: ctx.cacheKey(String(item.key), isSchema),
       value: item.value,
-      ttlMs: remainingBatchTtl(item),
+      ttlMs,
     });
   }
   if (entries.length > 0) await ctx.cache.setMany(entries);
+  if (expiredKeys.length > 0) await ctx.cache.deleteMany(expiredKeys);
 }
 
 async function syncBatchCacheDeletes<Value>(
@@ -109,21 +116,29 @@ export async function flushTableBatch<Value>(
       const cKey = ctx.cacheKey(String(op.key), Boolean(schema));
       if (op.type === "set" && op.item) {
         const ttlMs = remainingBatchTtl(op.item);
-        const raw = serializeFast(op.item.value as JsonValue);
+        const raw = op.item.encodedValue ?? serializeFast(op.item.value as JsonValue);
         if (schema) {
-          const resolvedKeys = resolveSchemaKeysForSet(
-            schema.schema,
-            op.item.value,
-            op.item.keys,
-            op.item.autoSyncKeys !== false,
-          );
-          const cols = validateKeyValues(schema.schema, resolvedKeys);
+          const cols =
+            op.item.validatedColumns ??
+            validateKeyValues(
+              schema.schema,
+              resolveSchemaKeysForSet(
+                schema.schema,
+                op.item.value,
+                op.item.keys,
+                op.item.autoSyncKeys !== false,
+              ),
+            );
           await schema.setRecord(op.item.key, raw, cols, ttlMs);
         } else {
           await driver!.set(cKey, raw, ttlMs);
         }
-        if (ctx.cache && !op.item.skipCache && !ctx.writeBatcher?.hasPending(op.key)) {
-          await ctx.cache.set(cKey, op.item.value, ttlMs);
+        if (ctx.cache && !ctx.writeBatcher?.hasPending(op.key)) {
+          if (ttlMs !== undefined && ttlMs <= 0) {
+            await ctx.cache.delete(cKey);
+          } else if (!op.item.skipCache) {
+            await ctx.cache.set(cKey, op.item.value, ttlMs);
+          }
         }
         await emitAfterWriteBatch(ctx, [op.item]);
       } else if (op.type === "delete") {
@@ -144,16 +159,21 @@ export async function flushTableBatch<Value>(
   if (schema) {
     if (payload.sets.length > 0) {
       const recordsToSet = payload.sets.map((item) => {
-        const resolvedKeys = resolveSchemaKeysForSet(
-          schema.schema,
-          item.value,
-          item.keys,
-          item.autoSyncKeys !== false,
-        );
+        const columns =
+          item.validatedColumns ??
+          validateKeyValues(
+            schema.schema,
+            resolveSchemaKeysForSet(
+              schema.schema,
+              item.value,
+              item.keys,
+              item.autoSyncKeys !== false,
+            ),
+          );
         return {
           key: item.key,
-          value: serializeFast(item.value as JsonValue),
-          columns: validateKeyValues(schema.schema, resolvedKeys),
+          value: item.encodedValue ?? serializeFast(item.value as JsonValue),
+          columns,
           ttlMs: remainingBatchTtl(item),
         };
       });
@@ -192,7 +212,7 @@ export async function flushTableBatch<Value>(
     if (payload.sets.length > 0) {
       const entries = payload.sets.map((item) => ({
         key: toPhysicalKey(ctx.scope, String(item.key)),
-        value: serializeFast(item.value as JsonValue),
+        value: item.encodedValue ?? serializeFast(item.value as JsonValue),
         ttlMs: remainingBatchTtl(item),
       }));
       if (driver.setMany && payload.sqlAggregation) {

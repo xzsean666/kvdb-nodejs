@@ -22,13 +22,15 @@ import type {
   MultiKeyIndexDefinition,
 } from "../../core/table-schema.js";
 import {
+  SQLITE_BATCH_CHUNK_SIZE,
   clearSqliteStatementCache,
   closeStatement,
+  getCachedBatchStatement,
   getCachedSqliteStatement,
   quoteSqliteIdent as quoteIdent,
   runSqliteTransaction as runTransaction,
 } from "./sqlite-utils.js";
-import { formatSqlDefault, validateQueryColumns } from "../shared/schema-helpers.js";
+import { formatSqlDefault, safeIndexName, validateQueryColumns } from "../shared/schema-helpers.js";
 
 export type SchemaRowRecord = {
   key: string | number;
@@ -48,6 +50,8 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     getBy: Map<string, StatementSync>;
   };
   private readonly queryStatements = new Map<string, StatementSync>();
+  private readonly fullBatchStatements = new Map<string, StatementSync>();
+  private readonly batchStatements = new Map<string, StatementSync>();
 
   constructor(
     private readonly database: DatabaseSync,
@@ -55,6 +59,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     private readonly logicalName: string,
     schema: TableSchema<Columns>,
     private readonly withTxIsolation: <T>(fn: () => T) => MaybePromise<T> = (fn) => fn(),
+    private readonly waitForTxIsolation: () => Promise<void> = async () => {},
   ) {
     this.schema = schema;
     this.buildStatements();
@@ -70,8 +75,32 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
 
   dispose(): void {
     clearSqliteStatementCache(this.queryStatements);
+    clearSqliteStatementCache(this.fullBatchStatements);
+    clearSqliteStatementCache(this.batchStatements);
     this.closeOwnStatements();
     (this as any).statements = undefined;
+  }
+
+  private getBatchStatement(kind: "get" | "delete" | "exists", size: number): StatementSync {
+    const key = `${kind}:${size}`;
+    const pk = this.pkName;
+    return getCachedBatchStatement(
+      this.fullBatchStatements,
+      this.batchStatements,
+      this.database,
+      key,
+      size === SQLITE_BATCH_CHUNK_SIZE,
+      () => {
+        const placeholders = Array.from({ length: size }, () => "?").join(", ");
+        if (kind === "get") {
+          return `SELECT * FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`;
+        }
+        if (kind === "delete") {
+          return `DELETE FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`;
+        }
+        return `SELECT ${quoteIdent(pk)} AS k FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders}) AND ("expires_at" IS NULL OR "expires_at" > ?)`;
+      },
+    );
   }
 
   private get pkName(): string {
@@ -159,6 +188,10 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     ttlMs?: number,
   ): MaybePromise<void> {
     return this.withTxIsolation(() => {
+      if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
+        this.statements.delete.run(key);
+        return;
+      }
       const params = this.buildRowParams(key, value, columns, ttlMs, Date.now());
       this.statements.upsert.run(params as any);
     });
@@ -180,42 +213,27 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   getRecords(keys: (string | number)[]): MaybePromise<(SchemaRowRecord | undefined)[]> {
     return this.withTxIsolation(() => {
       if (keys.length === 0) return [];
-      const pk = this.pkName;
       const now = Date.now();
       const byKey = new Map<string | number, SchemaRowRecord>();
       const expiredKeys: (string | number)[] = [];
-      const CHUNK_SIZE = 500;
-      for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-        const chunk = keys.slice(i, i + CHUNK_SIZE);
-        const placeholders = chunk.map(() => "?").join(", ");
-        const sql = `SELECT * FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`;
-        const stmt = this.database.prepare(sql);
-        try {
-          const rows = stmt.all(...(chunk as any[])) as Record<string, unknown>[];
-          for (const row of rows) {
-            const mapped = this.mapSchemaRow(row);
-            if (mapped.expiresAt !== undefined && mapped.expiresAt <= now) {
-              expiredKeys.push(mapped.key);
-              continue;
-            }
-            byKey.set(mapped.key, mapped);
+      for (let i = 0; i < keys.length; i += SQLITE_BATCH_CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + SQLITE_BATCH_CHUNK_SIZE);
+        const stmt = this.getBatchStatement("get", chunk.length);
+        const rows = stmt.all(...(chunk as any[])) as Record<string, unknown>[];
+        for (const row of rows) {
+          const mapped = this.mapSchemaRow(row);
+          if (mapped.expiresAt !== undefined && mapped.expiresAt <= now) {
+            expiredKeys.push(mapped.key);
+            continue;
           }
-        } finally {
-          closeStatement(stmt);
+          byKey.set(mapped.key, mapped);
         }
       }
       if (expiredKeys.length > 0) {
-        for (let i = 0; i < expiredKeys.length; i += CHUNK_SIZE) {
-          const chunk = expiredKeys.slice(i, i + CHUNK_SIZE);
-          const placeholders = chunk.map(() => "?").join(", ");
-          const delStmt = this.database.prepare(
-            `DELETE FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`,
-          );
-          try {
-            delStmt.run(...(chunk as any[]));
-          } finally {
-            closeStatement(delStmt);
-          }
+        for (let i = 0; i < expiredKeys.length; i += SQLITE_BATCH_CHUNK_SIZE) {
+          const chunk = expiredKeys.slice(i, i + SQLITE_BATCH_CHUNK_SIZE);
+          const delStmt = this.getBatchStatement("delete", chunk.length);
+          delStmt.run(...(chunk as any[]));
         }
       }
       return keys.map((k) => byKey.get(k));
@@ -284,6 +302,10 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
           }
         }
         const result = mutate(current);
+        if (result.ttlMs !== undefined && (Number.isNaN(result.ttlMs) || result.ttlMs <= 0)) {
+          this.statements.delete.run(key);
+          return;
+        }
         const cols =
           result.columns !== undefined
             ? { ...(current ? current.columns : {}), ...result.columns }
@@ -312,6 +334,10 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       runTransaction(this.database, () => {
         const now = Date.now();
         for (const item of items) {
+          if (item.ttlMs !== undefined && (Number.isNaN(item.ttlMs) || item.ttlMs <= 0)) {
+            this.statements.delete.run(item.key);
+            continue;
+          }
           const params = this.buildRowParams(item.key, item.value, item.columns, item.ttlMs, now);
           this.statements.upsert.run(params as any);
         }
@@ -323,21 +349,12 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     return this.withTxIsolation(() => {
       const existing = new Set<string | number>();
       if (keys.length === 0) return existing;
-      const pk = this.pkName;
       const now = Date.now();
-      const CHUNK_SIZE = 500;
-      for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-        const chunk = keys.slice(i, i + CHUNK_SIZE);
-        const placeholders = chunk.map(() => "?").join(", ");
-        const stmt = this.database.prepare(
-          `SELECT ${quoteIdent(pk)} AS k FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders}) AND ("expires_at" IS NULL OR "expires_at" > ?)`,
-        );
-        try {
-          const rows = stmt.all(...(chunk as any[]), now) as Array<{ k: string | number }>;
-          for (const row of rows) existing.add(row.k);
-        } finally {
-          closeStatement(stmt);
-        }
+      for (let i = 0; i < keys.length; i += SQLITE_BATCH_CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + SQLITE_BATCH_CHUNK_SIZE);
+        const stmt = this.getBatchStatement("exists", chunk.length);
+        const rows = stmt.all(...(chunk as any[]), now) as Array<{ k: string | number }>;
+        for (const row of rows) existing.add(row.k);
       }
       return existing;
     });
@@ -346,21 +363,12 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   deleteRecords(keys: (string | number)[]): MaybePromise<number> {
     return this.withTxIsolation(() => {
       if (keys.length === 0) return 0;
-      const pk = this.pkName;
       return runTransaction(this.database, () => {
         let count = 0;
-        const CHUNK_SIZE = 500;
-        for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-          const chunk = keys.slice(i, i + CHUNK_SIZE);
-          const placeholders = chunk.map(() => "?").join(", ");
-          const stmt = this.database.prepare(
-            `DELETE FROM ${quoteIdent(this.table)} WHERE ${quoteIdent(pk)} IN (${placeholders})`,
-          );
-          try {
-            count += Number(stmt.run(...(chunk as any[])).changes);
-          } finally {
-            closeStatement(stmt);
-          }
+        for (let i = 0; i < keys.length; i += SQLITE_BATCH_CHUNK_SIZE) {
+          const chunk = keys.slice(i, i + SQLITE_BATCH_CHUNK_SIZE);
+          const stmt = this.getBatchStatement("delete", chunk.length);
+          count += Number(stmt.run(...(chunk as any[])).changes);
         }
         return count;
       }, "IMMEDIATE");
@@ -415,14 +423,15 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     const columns: Record<string, unknown> = {};
     for (const [name, definition] of Object.entries(this.secondaryKeys)) {
       const raw = row[name];
-      columns[name] =
-        raw === null
-          ? null
-          : definition.type === "json" && typeof raw === "string"
-            ? deserialize(raw)
-            : definition.type === "boolean"
-              ? Boolean(raw)
-              : raw;
+      if (raw === null || raw === undefined) {
+        columns[name] = raw === null ? null : (definition.default ?? null);
+      } else if (definition.type === "json" && typeof raw === "string") {
+        columns[name] = deserialize(raw);
+      } else if (definition.type === "boolean") {
+        columns[name] = Boolean(raw);
+      } else {
+        columns[name] = raw;
+      }
     }
     const expiry = row.expires_at as number | null | undefined;
     return {
@@ -438,13 +447,15 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   find(
     where: QueryNode,
     options: FindOptions = {},
-  ): Array<{ key: string | number; value: string; columns: Record<string, unknown> }> {
-    const { sql, params, selectPaths } = this.buildFindSql(where, options);
-    const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
-    const rows = stmt.all(...(params as any[])) as Record<string, unknown>[];
-    return rows.map((row) => {
-      const mapped = this.mapSchemaRow(row, selectPaths);
-      return { key: mapped.key, value: mapped.value, columns: mapped.columns };
+  ): MaybePromise<Array<{ key: string | number; value: string; columns: Record<string, unknown> }>> {
+    return this.withTxIsolation(() => {
+      const { sql, params, selectPaths } = this.buildFindSql(where, options);
+      const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
+      const rows = stmt.all(...(params as any[])) as Record<string, unknown>[];
+      return rows.map((row) => {
+        const mapped = this.mapSchemaRow(row, selectPaths);
+        return { key: mapped.key, value: mapped.value, columns: mapped.columns };
+      });
     });
   }
 
@@ -452,6 +463,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     where: QueryNode,
     options: FindOptions = {},
   ): AsyncIterable<{ key: string | number; value: string; columns: Record<string, unknown> }> {
+    await this.waitForTxIsolation();
     const { sql, params, selectPaths } = this.buildFindSql(where, options);
     const stmt = this.database.prepare(sql);
     const yieldEvery = options.yieldEvery && options.yieldEvery > 0 ? options.yieldEvery : 0;
@@ -470,65 +482,91 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     }
   }
 
-  count(where: QueryNode): number {
-    validateQueryColumns(where, this.schema);
-    const dialect = new SqliteDialect("value", this.table);
-    const compiled = compileWhere(where, dialect);
-    const params: unknown[] = [Date.now(), ...compiled.params];
-    const sql = `SELECT COUNT(*) AS c FROM ${quoteIdent(
-      this.table,
-    )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) AND (${compiled.sql})`;
+  count(where: QueryNode): MaybePromise<number> {
+    return this.withTxIsolation(() => {
+      validateQueryColumns(where, this.schema);
+      const dialect = new SqliteDialect("value", this.table);
+      const compiled = compileWhere(where, dialect);
+      const params: unknown[] = [Date.now(), ...compiled.params];
+      const sql = `SELECT COUNT(*) AS c FROM ${quoteIdent(
+        this.table,
+      )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) AND (${compiled.sql})`;
 
-    const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
-    const row = stmt.get(...(params as any[])) as { c: number };
-    return row.c;
+      const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
+      const row = stmt.get(...(params as any[])) as { c: number };
+      return row.c;
+    });
   }
 
-  countByColumn(columnName: string): Record<string, number> {
-    if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
-      throw new KvdbConfigError(`Unknown key: ${columnName}`);
-    }
-    const colIdent = quoteIdent(columnName);
-    const sql = `SELECT ${colIdent} AS k, COUNT(*) AS c FROM ${quoteIdent(
-      this.table,
-    )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) GROUP BY ${colIdent}`;
-    const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
-    const rows = stmt.all(Date.now()) as Array<{ k: unknown; c: number }>;
-    const counts: Record<string, number> = {};
-    for (const row of rows) {
-      if (row.k !== null && row.k !== undefined) {
-        counts[String(row.k)] = Number(row.c);
+  countByColumn(columnName: string): MaybePromise<Record<string, number>> {
+    return this.withTxIsolation(() => {
+      if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
+        throw new KvdbConfigError(`Unknown key: ${columnName}`);
       }
-    }
-    return counts;
+      const colDef = Object.hasOwn(this.secondaryKeys, columnName)
+        ? this.secondaryKeys[columnName]
+        : undefined;
+      const isBool = colDef?.type === "boolean";
+      const colIdent = quoteIdent(columnName);
+      const sql = `SELECT ${colIdent} AS k, COUNT(*) AS c FROM ${quoteIdent(
+        this.table,
+      )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) GROUP BY ${colIdent}`;
+      const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
+      const rows = stmt.all(Date.now()) as Array<{ k: unknown; c: number }>;
+      const counts: Record<string, number> = {};
+      for (const row of rows) {
+        if (row.k !== null && row.k !== undefined) {
+          const key = isBool ? String(Boolean(row.k)) : String(row.k);
+          counts[key] = (counts[key] ?? 0) + Number(row.c);
+        }
+      }
+      return counts;
+    });
   }
 
-  addKey(name: string, definition: KeyDefinition): void {
-    const evolved = evolveSchemaAddKey(this.schema, name, definition);
-    if (schemasEqual(this.schema, evolved)) return;
+  addKey(name: string, definition: KeyDefinition): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      const evolved = evolveSchemaAddKey(this.schema, name, definition);
+      if (schemasEqual(this.schema, evolved)) return;
 
-    clearSqliteStatementCache(this.queryStatements);
-    const colSql = `${quoteIdent(name)} ${sqliteType(definition.type)}${
-      definition.nullable === false ? " NOT NULL" : ""
-    }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default)}` : ""}`;
-    this.database.exec(`ALTER TABLE ${quoteIdent(this.table)} ADD COLUMN ${colSql}`);
+      const nextSchema = evolved as unknown as TableSchema<Columns>;
+      runTransaction(
+        this.database,
+        () => {
+          const colSql = `${quoteIdent(name)} ${sqliteType(definition.type)}${
+            definition.nullable === false ? " NOT NULL" : ""
+          }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default)}` : ""}`;
+          this.database.exec(`ALTER TABLE ${quoteIdent(this.table)} ADD COLUMN ${colSql}`);
 
-    if (definition.index) {
-      const idxOpts = typeof definition.index === "object" ? definition.index : {};
-      const idxName = idxOpts.name ?? `${this.table}_${name}_idx`;
-      this.database.exec(
-        `CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
-          idxName,
-        )} ON ${quoteIdent(this.table)} (${quoteIdent(name)})`,
+          if (definition.index) {
+            const idxOpts = typeof definition.index === "object" ? definition.index : {};
+            const idxName = safeIndexName(idxOpts.name ?? `${this.table}_${name}_idx`);
+            this.database.exec(
+              `CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
+                idxName,
+              )} ON ${quoteIdent(this.table)} (${quoteIdent(name)})`,
+            );
+          }
+
+          const updateStmt = this.database.prepare(
+            "UPDATE kvdb_schema_registry SET schema_json = ? WHERE logical_name = ?",
+          );
+          try {
+            updateStmt.run(JSON.stringify(nextSchema), this.logicalName);
+          } finally {
+            closeStatement(updateStmt);
+          }
+        },
+        "IMMEDIATE",
       );
-    }
 
-    this.schema = evolved as unknown as TableSchema<Columns>;
-    this.database
-      .prepare("UPDATE kvdb_schema_registry SET schema_json = ? WHERE logical_name = ?")
-      .run(JSON.stringify(this.schema), this.logicalName);
-    this.closeOwnStatements();
-    this.buildStatements();
+      this.schema = nextSchema;
+      clearSqliteStatementCache(this.queryStatements);
+      clearSqliteStatementCache(this.fullBatchStatements);
+      clearSqliteStatementCache(this.batchStatements);
+      this.closeOwnStatements();
+      this.buildStatements();
+    });
   }
 
   private closeOwnStatements(): void {
@@ -543,23 +581,37 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     closeStatement(this.statements?.upsert);
   }
 
-  addIndex(definition: TableIndexDefinition | MultiKeyIndexDefinition): void {
-    const evolved = evolveSchemaAddIndex(this.schema, definition);
-    if (schemasEqual(this.schema, evolved)) return;
+  addIndex(definition: TableIndexDefinition | MultiKeyIndexDefinition): MaybePromise<void> {
+    return this.withTxIsolation(() => {
+      const evolved = evolveSchemaAddIndex(this.schema, definition);
+      if (schemasEqual(this.schema, evolved)) return;
 
-    clearSqliteStatementCache(this.queryStatements);
-    const cols = definition.keys ?? definition.columns ?? [];
-    const idxName = definition.name ?? `${this.table}_${cols.join("_")}_idx`;
-    this.database.exec(
-      `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
-        idxName,
-      )} ON ${quoteIdent(this.table)} (${cols.map(quoteIdent).join(",")})`,
-    );
+      const nextSchema = evolved as unknown as TableSchema<Columns>;
+      runTransaction(
+        this.database,
+        () => {
+          const cols = definition.keys ?? definition.columns ?? [];
+          const idxName = safeIndexName(definition.name ?? `${this.table}_${cols.join("_")}_idx`);
+          this.database.exec(
+            `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
+              idxName,
+            )} ON ${quoteIdent(this.table)} (${cols.map(quoteIdent).join(",")})`,
+          );
 
-    this.schema = evolved as unknown as TableSchema<Columns>;
-    this.database
-      .prepare("UPDATE kvdb_schema_registry SET schema_json = ? WHERE logical_name = ?")
-      .run(JSON.stringify(this.schema), this.logicalName);
+          const updateStmt = this.database.prepare(
+            "UPDATE kvdb_schema_registry SET schema_json = ? WHERE logical_name = ?",
+          );
+          try {
+            updateStmt.run(JSON.stringify(nextSchema), this.logicalName);
+          } finally {
+            closeStatement(updateStmt);
+          }
+        },
+        "IMMEDIATE",
+      );
+
+      this.schema = nextSchema;
+    });
   }
 }
 

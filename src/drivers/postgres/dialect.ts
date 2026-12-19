@@ -20,8 +20,10 @@ import type { JsonValue } from "../../types/json.js";
 
 export class PostgresDialect implements SqlDialect {
   private readonly column: string;
-  constructor(column: string = "value") {
+  private readonly jsonColumns?: ReadonlySet<string>;
+  constructor(column: string = "value", jsonColumns?: ReadonlySet<string>) {
     this.column = column === "value" ? "value" : quoteIdentifier(column);
+    this.jsonColumns = jsonColumns;
   }
 
   scalarAt(path: FieldPath, valueHint?: JsonValue): string {
@@ -123,9 +125,12 @@ export class PostgresDialect implements SqlDialect {
 
   sortTarget(path: FieldPath, sortType?: SortValueType): SortTargetExpr {
     if (path.sourceKind === "column" && path.segments.length === 0) {
+      const isJsonCol = this.jsonColumns?.has(path.source) === true;
       return {
         expr: quoteIdentifier(path.source),
-        formatParam: (v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : v),
+        ...(isJsonCol ? { wrapParam: (p) => `(${p})::jsonb` } : {}),
+        formatParam: (v) =>
+          isJsonCol || (v !== null && typeof v === "object") ? JSON.stringify(v) : v,
       };
     }
     if (sortType === "number") {
@@ -157,7 +162,7 @@ function pathArray(path: FieldPath): string {
         return String(segment.index);
       }
       const key = segment.key;
-      if (/^[A-Za-z0-9_$-]+$/.test(key)) {
+      if (/^[A-Za-z0-9_$-]+$/.test(key) && key.toLowerCase() !== "null") {
         return key.replace(/'/g, "''");
       }
       const escaped = key.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/'/g, "''");
@@ -169,9 +174,15 @@ function pathArray(path: FieldPath): string {
 /** `profile.age` -> `'profile','age'` for jsonb_extract_path(...) arguments. */
 function pathLiterals(path: FieldPath): string {
   return path.segments
-    .map((segment) =>
-      "index" in segment ? `'${segment.index}'` : `'${segment.key.replace(/'/g, "''")}'`,
-    )
+    .map((segment) => {
+      if ("index" in segment) {
+        if (!Number.isSafeInteger(segment.index) || segment.index < 0) {
+          throw new Error(`Invalid array index in JSON path: ${String(segment.index)}`);
+        }
+        return `'${segment.index}'`;
+      }
+      return `'${segment.key.replace(/'/g, "''")}'`;
+    })
     .join(", ");
 }
 

@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
+import { deserialize } from "../core/serializer.js";
 import type {
   PubSubMessage,
   PubSubOptions,
@@ -13,6 +14,8 @@ import type {
 const DEFAULT_PUBSUB_TABLE = "_kvdb_pubsub_events";
 const DEFAULT_POLL_INTERVAL_MS = 50;
 const MESSAGE_TTL_MS = 60_000; // 60 seconds event retention
+const CLOCK_SKEW_MS = 2_000; // Sliding lookback window to tolerate cross-node clock skew
+const MAX_SEEN_IDS = 10_000; // Bounded dedup cache cap
 
 interface SubscriberEntry {
   handler: MessageHandler<any>;
@@ -29,8 +32,7 @@ export class PubSubManager {
   private pollTimer?: NodeJS.Timeout;
   private isPolling = false;
   private lastProcessedTimestamp = Date.now();
-  private lastProcessedIdAtTs: string | undefined;
-  private readonly seenIdsAtLastTs = new Set<string>();
+  private readonly seenIds = new Map<string, number>();
   private seqCounter = 0;
   private readonly pollIntervalMs: number;
   private currentPollDelayMs: number;
@@ -70,7 +72,8 @@ export class PubSubManager {
     // 1. Instant in-process delivery
     this.localBus.emit(`channel:${channel}`, payload, message);
 
-    // 2. Cross-instance delivery: prefer native driver pub/sub (e.g., Redis PUBLISH), else event table
+    // 2. Cross-instance delivery: prefer native driver pub/sub (e.g., Redis PUBLISH), else event table.
+    // Best-effort: local delivery already succeeded and transport errors do not reject publish().
     this.currentPollDelayMs = this.pollIntervalMs;
     try {
       const driver = await this.eventTable.getDriver();
@@ -173,50 +176,56 @@ export class PubSubManager {
     }
     this.localBus.removeAllListeners();
     this.channelSubscribers.clear();
+    this.seenIds.clear();
   }
 
   private async ensureCrossInstanceTransport(channel: string): Promise<void> {
     if (this.isClosed) return;
+    let driver: Awaited<ReturnType<Table<PubSubMessage>["getDriver"]>>;
     try {
-      const driver = await this.eventTable.getDriver();
-      if (driver.nativeSubscribe) {
-        if (this.nativeChannelUnsubs.has(channel)) return;
-        let pending = this.nativePendingSub.get(channel);
-        if (!pending) {
-          pending = (async () => {
-            const unsub = await driver.nativeSubscribe!(channel, (rawJson) => {
-              if (this.isClosed) return;
-              try {
-                const msg = JSON.parse(rawJson) as PubSubMessage<any> & { _sender?: string };
-                if (!msg || msg._sender === this.instanceId) return;
-                const handlers = this.channelSubscribers.get(channel);
-                if (handlers && handlers.size > 0) {
-                  for (const h of [...handlers]) {
-                    Promise.resolve()
-                      .then(() => h.handler(msg.payload, msg))
-                      .catch(() => {});
-                  }
-                }
-              } catch {
-                // Ignore malformed payload
-              }
-            });
-            if (this.isClosed || !this.channelSubscribers.has(channel)) {
-              await unsub().catch(() => {});
-              return;
-            }
-            this.nativeChannelUnsubs.set(channel, unsub);
-          })().finally(() => {
-            this.nativePendingSub.delete(channel);
-          });
-          this.nativePendingSub.set(channel, pending);
-        }
-        await pending;
-        return;
-      }
+      driver = await this.eventTable.getDriver();
     } catch {
       // Fallback to polling if driver lookup fails transiently
+      this.ensurePolling();
+      return;
     }
+
+    if (driver.nativeSubscribe) {
+      if (this.nativeChannelUnsubs.has(channel)) return;
+      let pending = this.nativePendingSub.get(channel);
+      if (!pending) {
+        pending = (async () => {
+          const unsub = await driver.nativeSubscribe!(channel, (rawJson) => {
+            if (this.isClosed) return;
+            try {
+              const msg = deserialize<PubSubMessage<any> & { _sender?: string }>(rawJson);
+              if (!msg || typeof msg !== "object" || msg._sender === this.instanceId) return;
+              const handlers = this.channelSubscribers.get(channel);
+              if (handlers && handlers.size > 0) {
+                for (const h of [...handlers]) {
+                  Promise.resolve()
+                    .then(() => h.handler(msg.payload, msg))
+                    .catch(() => {});
+                }
+              }
+            } catch {
+              // Ignore malformed payload
+            }
+          });
+          if (this.isClosed || !this.channelSubscribers.has(channel)) {
+            await unsub().catch(() => {});
+            return;
+          }
+          this.nativeChannelUnsubs.set(channel, unsub);
+        })().finally(() => {
+          this.nativePendingSub.delete(channel);
+        });
+        this.nativePendingSub.set(channel, pending);
+      }
+      await pending;
+      return;
+    }
+
     this.ensurePolling();
   }
 
@@ -224,7 +233,9 @@ export class PubSubManager {
     if (this.pollTimer || this.isClosed) return;
     if (!this.indexEnsured) {
       this.indexEnsured = true;
-      this.eventTable.ensureIndex("timestamp").catch(() => {});
+      this.eventTable.ensureIndex("timestamp").catch(() => {
+        this.indexEnsured = false;
+      });
     }
     this.scheduleNextPoll();
   }
@@ -250,6 +261,26 @@ export class PubSubManager {
     this.currentPollDelayMs = this.pollIntervalMs;
   }
 
+  private pruneSeenIds(cutoff: number): void {
+    for (const [id, ts] of this.seenIds) {
+      if (ts < cutoff) {
+        this.seenIds.delete(id);
+      }
+    }
+    while (this.seenIds.size > MAX_SEEN_IDS) {
+      const oldestKey = this.seenIds.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.seenIds.delete(oldestKey);
+    }
+  }
+
+  private recordSeen(id: string, timestamp: number): void {
+    this.seenIds.set(id, timestamp);
+    if (this.seenIds.size > MAX_SEEN_IDS) {
+      this.pruneSeenIds(Math.max(0, this.lastProcessedTimestamp - CLOCK_SKEW_MS));
+    }
+  }
+
   private async pollEvents(): Promise<void> {
     if (this.isClosed || this.isPolling || this.channelSubscribers.size === 0) return;
     this.isPolling = true;
@@ -258,23 +289,28 @@ export class PubSubManager {
     try {
       const BATCH_LIMIT = 100;
       const MAX_BATCHES_PER_TICK = 10;
+      const minTs = Math.max(0, this.lastProcessedTimestamp - CLOCK_SKEW_MS);
+      this.pruneSeenIds(minTs);
+
+      let pageTs = minTs;
+      let pageId: string | undefined;
 
       for (let batch = 0; batch < MAX_BATCHES_PER_TICK; batch++) {
         if (this.isClosed || this.channelSubscribers.size === 0) break;
 
         const where =
-          this.lastProcessedIdAtTs !== undefined
+          pageId !== undefined
             ? {
                 $or: [
-                  { timestamp: { $gt: this.lastProcessedTimestamp } },
+                  { timestamp: { $gt: pageTs } },
                   {
-                    timestamp: this.lastProcessedTimestamp,
-                    id: { $gt: this.lastProcessedIdAtTs },
+                    timestamp: pageTs,
+                    id: { $gt: pageId },
                   },
                 ],
               }
             : {
-                timestamp: { $gte: this.lastProcessedTimestamp },
+                timestamp: { $gte: pageTs },
               };
 
         const records = await this.eventTable.find({
@@ -288,29 +324,30 @@ export class PubSubManager {
 
         if (this.isClosed || this.channelSubscribers.size === 0) break;
         if (!records || records.length === 0) break;
-        processedAny = true;
 
+        let progressed = false;
         for (const rec of records) {
           const msg = rec.value as (PubSubMessage<any> & { _sender?: string }) | undefined;
-          if (!msg) continue;
+          if (!msg || typeof msg.timestamp !== "number" || typeof msg.id !== "string") continue;
 
-          if (msg.timestamp < this.lastProcessedTimestamp) {
+          pageTs = msg.timestamp;
+          pageId = msg.id;
+          progressed = true;
+
+          if (msg.timestamp > this.lastProcessedTimestamp) {
+            this.lastProcessedTimestamp = msg.timestamp;
+          }
+
+          if (this.seenIds.has(msg.id)) {
             continue;
           }
-          if (msg.timestamp === this.lastProcessedTimestamp) {
-            if (this.seenIdsAtLastTs.has(msg.id)) continue;
-            this.seenIdsAtLastTs.add(msg.id);
-            this.lastProcessedIdAtTs = msg.id;
-          } else {
-            this.lastProcessedTimestamp = msg.timestamp;
-            this.seenIdsAtLastTs.clear();
-            this.seenIdsAtLastTs.add(msg.id);
-            this.lastProcessedIdAtTs = msg.id;
-          }
+          this.recordSeen(msg.id, msg.timestamp);
 
           if (msg._sender === this.instanceId) {
             continue;
           }
+          processedAny = true;
+
           const handlers = this.channelSubscribers.get(msg.channel);
           if (handlers && handlers.size > 0) {
             for (const h of [...handlers]) {
@@ -321,7 +358,7 @@ export class PubSubManager {
           }
         }
 
-        if (records.length < BATCH_LIMIT) break;
+        if (records.length < BATCH_LIMIT || !progressed) break;
       }
     } catch {
       // Best-effort polling

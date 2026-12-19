@@ -8,9 +8,12 @@
 
 import type { QueryNode, FieldPath, SortSpec } from "../../query/ast.js";
 import type { JsonValue } from "../../types/json.js";
+import { KvdbQueryError } from "../../core/errors.js";
 
 /** The queryable copy of each value lives under this field (see the driver). */
 const FIELD_PREFIX = "doc.";
+const MAX_LIKE_PATTERN_LENGTH = 1024;
+const MAX_LIKE_WILDCARD_SEGMENTS = 12;
 
 export function compileMongoFilter(node: QueryNode): Record<string, unknown> {
   return compile(node, FIELD_PREFIX);
@@ -89,7 +92,19 @@ function compileCompare(op: string, field: string, value: JsonValue): Record<str
     return { [field]: { $type: "string", $regex: escapeMongoRegex(String(value)) } };
   }
   if (op === "$like") {
-    const collapsed = String(value).replace(/%+/g, "%");
+    const raw = String(value);
+    if (raw.length > MAX_LIKE_PATTERN_LENGTH) {
+      throw new KvdbQueryError(
+        `$like pattern exceeds maximum length of ${MAX_LIKE_PATTERN_LENGTH} characters`,
+      );
+    }
+    const collapsed = raw.replace(/%+/g, "%");
+    const wildcardCount = (collapsed.match(/%/g) ?? []).length;
+    if (wildcardCount > MAX_LIKE_WILDCARD_SEGMENTS) {
+      throw new KvdbQueryError(
+        `$like pattern exceeds maximum of ${MAX_LIKE_WILDCARD_SEGMENTS} '%' wildcard segments`,
+      );
+    }
     let regexStr = "^";
     for (const ch of collapsed) {
       if (ch === "%") regexStr += ".*";
@@ -110,7 +125,7 @@ function compileCompare(op: string, field: string, value: JsonValue): Record<str
   return { [field]: { [op]: value } };
 }
 
-function escapeMongoRegex(value: string): string {
+export function escapeMongoRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 

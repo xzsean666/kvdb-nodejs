@@ -52,13 +52,16 @@ export class MemoryStore implements KVStore {
 
   deleteByPrefix(prefix: string): number {
     const now = Date.now();
+    const keysToDelete: string[] = [];
     let count = 0;
-    for (const key of Array.from(this.entries.keys())) {
+    for (const [key, entry] of this.entries.entries()) {
       if (key.startsWith(prefix)) {
-        const entry = this.entries.get(key);
-        const live = entry !== undefined && !isExpired(entry, now);
-        if (this.entries.delete(key) && live) count++;
+        keysToDelete.push(key);
+        if (!isExpired(entry, now)) count++;
       }
+    }
+    for (const key of keysToDelete) {
+      this.entries.delete(key);
     }
     return count;
   }

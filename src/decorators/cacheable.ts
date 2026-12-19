@@ -42,17 +42,31 @@ export interface CacheableOptions {
   cacheKey?: string | CacheKeyBuilder;
 }
 
-const symbolIds = new WeakMap<symbol, number>();
+const uniqueSymbolIds = new WeakMap<symbol, number>();
 let nextSymbolId = 0;
+let nextPrivateMethodId = 0;
 
-function formatMethodName(name: string | symbol): string {
-  if (typeof name === "string") return name;
-  let id = symbolIds.get(name);
+function formatSymbol(sym: symbol): string {
+  const globalKey = Symbol.keyFor(sym);
+  if (globalKey !== undefined) {
+    return `for:${JSON.stringify(globalKey)}`;
+  }
+  let id = uniqueSymbolIds.get(sym);
   if (id === undefined) {
     id = ++nextSymbolId;
-    symbolIds.set(name, id);
+    uniqueSymbolIds.set(sym, id);
   }
-  return `${String(name)}#${id}`;
+  return `uniq:${String(sym)}#${id}`;
+}
+
+function formatMethodName(name: string | symbol, isPrivate: boolean): string {
+  if (isPrivate) {
+    const id = ++nextPrivateMethodId;
+    const label = typeof name === "string" ? name : formatSymbol(name);
+    return `priv:${id}:${label}`;
+  }
+  if (typeof name === "string") return `pub:${name}`;
+  return `sym:${formatSymbol(name)}`;
 }
 
 /** Cache the result of an (async) method, keyed by class+method+arguments. */
@@ -61,7 +75,7 @@ export function Cacheable(options: CacheableOptions = {}) {
     target: (this: This, ...args: Args) => Return,
     context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
   ): (this: This, ...args: Args) => Promise<Awaited<Return>> {
-    const methodName = formatMethodName(context.name);
+    const methodName = formatMethodName(context.name, Boolean(context.private));
     const isStatic = Boolean(context.static);
     return async function (this: This, ...args: Args): Promise<Awaited<Return>> {
       const cache = requireCache(options.cache);
@@ -91,7 +105,7 @@ export function CacheClear(options: CacheClearOptions) {
     target: (this: This, ...args: Args) => Return,
     context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
   ): (this: This, ...args: Args) => Promise<Awaited<Return>> {
-    const methodName = formatMethodName(context.name);
+    const methodName = formatMethodName(context.name, Boolean(context.private));
     const isStatic = Boolean(context.static);
     return async function (this: This, ...args: Args): Promise<Awaited<Return>> {
       const cache = requireCache(options.cache);

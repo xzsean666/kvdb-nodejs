@@ -11,10 +11,12 @@ const DEFAULT_WAIT_TIMEOUT_MS = 5_000;
 const DEFAULT_RETRY_INTERVAL_MS = 100;
 
 export class LockManager {
+  private readonly db: KVDB;
   private readonly lockTable: Table<LockRecord>;
   private readonly metrics: KVDB["metrics"];
 
   constructor(db: KVDB, tableName: string = DEFAULT_LOCK_TABLE) {
+    this.db = db;
     this.lockTable = db.table<LockRecord>(tableName, { autoBatch: false, cache: false, internal: true });
     this.metrics = db.metrics;
   }
@@ -51,12 +53,14 @@ export class LockManager {
     while (true) {
       const now = Date.now();
       let acquired = false;
+      let acquiredAt = now;
       let expiresAt = now + ttlMs;
 
       if (useNativeRedis) {
         acquired = await driver.nativeAcquireLock!(physKey, token, ttlMs);
         if (acquired) {
-          expiresAt = Date.now() + ttlMs;
+          acquiredAt = Date.now();
+          expiresAt = acquiredAt + ttlMs;
         }
       } else {
         try {
@@ -68,6 +72,7 @@ export class LockManager {
                 // Held by an active process
                 throw new Error("__KVDB_LOCKED__");
               }
+              acquiredAt = currentTime;
               expiresAt = currentTime + ttlMs;
               return {
                 token,
@@ -108,6 +113,20 @@ export class LockManager {
           if (useNativeRedis) {
             try {
               return await driver.nativeReleaseLock!(physKey, token);
+            } catch {
+              return false;
+            }
+          }
+
+          if (driver.transaction) {
+            try {
+              return await this.db.transaction(async () => {
+                const curr = await this.lockTable.get(key);
+                if (!curr || curr.token !== token) {
+                  return false;
+                }
+                return this.lockTable.delete(key);
+              });
             } catch {
               return false;
             }
@@ -215,8 +234,8 @@ export class LockManager {
           return next;
         };
 
-        if (autoHeartbeat && ttlMs >= 100) {
-          const interval = Math.max(50, Math.min(Math.floor(ttlMs / 2), 30_000));
+        if (autoHeartbeat && ttlMs >= 30) {
+          const interval = Math.max(10, Math.min(Math.floor(ttlMs / 3), 30_000));
           let heartbeatInFlight = false;
           heartbeatTimer = setInterval(() => {
             if (!active || heartbeatInFlight) return;
@@ -235,7 +254,7 @@ export class LockManager {
         const handle: LockHandle = {
           key,
           token,
-          acquiredAt: now,
+          acquiredAt,
           get expiresAt() {
             return expiresAt;
           },

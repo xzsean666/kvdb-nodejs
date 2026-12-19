@@ -59,9 +59,23 @@ function validateBlobOptions(options: BlobOptions): {
   };
 }
 
+function validChunkCount(totalChunks: number): number {
+  return Number.isSafeInteger(totalChunks) &&
+    totalChunks > 0 &&
+    totalChunks <= MAX_CHUNKS_SAFETY_CAP
+    ? totalChunks
+    : 0;
+}
+
 function computeRemainingTtl(expiresAt: number | undefined): number | undefined {
   if (expiresAt === undefined || !Number.isFinite(expiresAt)) return undefined;
   return Math.max(1, expiresAt - Date.now());
+}
+
+function chunkTtlFor(optionsTtlMs: number | undefined, expiresAt: number | undefined): number | undefined {
+  if (expiresAt === undefined || !Number.isFinite(expiresAt)) return optionsTtlMs;
+  // Write chunks with full requested ttlMs so chunk expiry is always >= meta expiry (targetExpiresAt)
+  return optionsTtlMs;
 }
 
 export class BlobStorage {
@@ -120,6 +134,7 @@ export class BlobStorage {
 
     const writtenChunkKeys: string[] = [];
     let aborted = false;
+    let metaWriteAttempted = false;
 
     const workerCount = Math.min(MAX_UPLOAD_CONCURRENCY, totalChunks);
     let nextChunkIndex = 0;
@@ -133,7 +148,7 @@ export class BlobStorage {
         const cKey = chunkKey(key, i, version);
         writtenChunkKeys.push(cKey);
         await table.set(cKey, slice.toString("base64"), {
-          ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
+          ttlMs: chunkTtlFor(options.ttlMs, expiresAt),
           skipCache,
         });
       }
@@ -142,6 +157,7 @@ export class BlobStorage {
     try {
       await Promise.all(workers);
 
+      metaWriteAttempted = true;
       await table.set(`_blob:${key}:meta`, meta, {
         ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
       });
@@ -149,7 +165,14 @@ export class BlobStorage {
       aborted = true;
       await Promise.allSettled(workers);
       if (writtenChunkKeys.length > 0) {
-        await table.deleteMany(writtenChunkKeys).catch(() => {});
+        let safeToCleanup = !metaWriteAttempted;
+        if (metaWriteAttempted) {
+          const currentMeta = await this.getBlobMeta(table, key).catch(() => undefined);
+          safeToCleanup = currentMeta?.version !== version;
+        }
+        if (safeToCleanup) {
+          await table.deleteMany(writtenChunkKeys).catch(() => {});
+        }
       }
       throw err;
     }
@@ -186,6 +209,7 @@ export class BlobStorage {
     let pendingLen = 0;
     let totalBytes = 0;
     let chunkIdx = 0;
+    let metaWriteAttempted = false;
 
     const scheduleSliceUpload = async (slice: Buffer): Promise<void> => {
       if (firstError !== undefined) {
@@ -201,7 +225,7 @@ export class BlobStorage {
       writtenChunkKeys.push(cKey);
       const task = table
         .set(cKey, slice.toString("base64"), {
-          ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
+          ttlMs: chunkTtlFor(options.ttlMs, expiresAt),
           skipCache,
         })
         .catch((err) => {
@@ -274,6 +298,7 @@ export class BlobStorage {
         createdAt: now,
         version,
       };
+      metaWriteAttempted = true;
       await table.set(`_blob:${key}:meta`, meta, {
         ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
       });
@@ -282,7 +307,14 @@ export class BlobStorage {
     } catch (err) {
       await Promise.allSettled(allTasks);
       if (writtenChunkKeys.length > 0) {
-        await table.deleteMany(writtenChunkKeys).catch(() => {});
+        let safeToCleanup = !metaWriteAttempted;
+        if (metaWriteAttempted) {
+          const currentMeta = await this.getBlobMeta(table, key).catch(() => undefined);
+          safeToCleanup = currentMeta?.version !== version;
+        }
+        if (safeToCleanup) {
+          await table.deleteMany(writtenChunkKeys).catch(() => {});
+        }
       }
       throw err;
     }
@@ -296,6 +328,7 @@ export class BlobStorage {
     key: string,
   ): Promise<Buffer | undefined> {
     assertBlobSupported(table);
+    validateBlobKey(key);
     const meta = await this.getBlobMeta(table, key);
     if (!meta) return undefined;
 
@@ -308,7 +341,7 @@ export class BlobStorage {
     }
 
     if (meta.size === 0) {
-      return Buffer.alloc(0);
+      return meta.totalChunks <= 1 ? Buffer.alloc(0) : undefined;
     }
 
     const chunkKeys = buildChunkKeys(key, meta.totalChunks, meta.version);
@@ -335,6 +368,7 @@ export class BlobStorage {
     key: string,
   ): AsyncGenerator<Buffer, void, unknown> {
     assertBlobSupported(table);
+    validateBlobKey(key);
     const meta = await this.getBlobMeta(table, key);
     if (!meta) return;
 
@@ -347,6 +381,12 @@ export class BlobStorage {
     }
 
     if (meta.size === 0) {
+      if (meta.totalChunks > 1) {
+        throw new KvdbError(
+          "QUERY",
+          `Corrupted blob "${key}": expected 0 bytes with ${meta.totalChunks} chunks`,
+        );
+      }
       return;
     }
 
@@ -402,6 +442,7 @@ export class BlobStorage {
     table: Table<any>,
     key: string,
   ): Promise<BlobMeta | undefined> {
+    validateBlobKey(key);
     return (await table.get(`_blob:${key}:meta`)) as BlobMeta | undefined;
   }
 
@@ -413,21 +454,27 @@ export class BlobStorage {
     key: string,
   ): Promise<boolean> {
     assertBlobSupported(table);
+    validateBlobKey(key);
+    const metaKey = `_blob:${key}:meta`;
     const meta = await this.getBlobMeta(table, key);
     if (!meta) return false;
 
-    const validCount =
-      Number.isSafeInteger(meta.totalChunks) &&
-      meta.totalChunks > 0 &&
-      meta.totalChunks <= MAX_CHUNKS_SAFETY_CAP
-        ? meta.totalChunks
-        : 0;
+    const validCount = validChunkCount(meta.totalChunks);
     const chunkKeys = buildChunkKeys(key, validCount, meta.version);
 
     if (chunkKeys.length > 0) {
       await table.deleteMany(chunkKeys);
     }
-    await table.delete(`_blob:${key}:meta`);
+
+    // Re-verify version before deleting metadata so a concurrent putBlob() overwrite is not wiped
+    const latestMeta = await this.getBlobMeta(table, key);
+    if (
+      latestMeta &&
+      latestMeta.version === meta.version &&
+      (meta.version !== undefined || latestMeta.createdAt === meta.createdAt)
+    ) {
+      await table.delete(metaKey);
+    }
 
     return true;
   }
@@ -438,15 +485,12 @@ export class BlobStorage {
     previousMeta: BlobMeta | undefined,
     currentVersion: string,
   ): Promise<void> {
-    if (
-      previousMeta &&
-      previousMeta.version !== currentVersion &&
-      Number.isSafeInteger(previousMeta.totalChunks) &&
-      previousMeta.totalChunks > 0 &&
-      previousMeta.totalChunks <= MAX_CHUNKS_SAFETY_CAP
-    ) {
-      const oldKeys = buildChunkKeys(key, previousMeta.totalChunks, previousMeta.version);
-      await table.deleteMany(oldKeys).catch(() => {});
+    if (previousMeta && previousMeta.version !== currentVersion) {
+      const oldCount = validChunkCount(previousMeta.totalChunks);
+      if (oldCount > 0) {
+        const oldKeys = buildChunkKeys(key, oldCount, previousMeta.version);
+        await table.deleteMany(oldKeys).catch(() => {});
+      }
     }
   }
 }

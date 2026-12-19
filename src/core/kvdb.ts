@@ -327,7 +327,21 @@ export class KVDB {
 
   /** Dynamically alter an existing schema table: add keys and/or indexes. */
   async alterTable(namespace: string, options: AlterTableOptions): Promise<void> {
-    const tbl = this.table(namespace);
+    let tbl = this.tableCache.get(namespace);
+    if (!tbl) {
+      const driver = await this.getDriver();
+      const effectiveSchemaName = this.tablePrefix ? `${this.tablePrefix}${namespace}` : namespace;
+      let discoveredSchema: TableSchema | undefined;
+      if (driver.openSchemaTable) {
+        try {
+          const opened = await driver.openSchemaTable(effectiveSchemaName, undefined);
+          discoveredSchema = opened?.schema;
+        } catch {
+          // Not yet registered as a schema table; fall back to opening normally so Table.addKey throws a clear error
+        }
+      }
+      tbl = this.table(namespace, discoveredSchema ? { schema: discoveredSchema } : {});
+    }
     for (const [name, def] of Object.entries(options.addKeys ?? {})) {
       await tbl.addKey(name, def);
     }

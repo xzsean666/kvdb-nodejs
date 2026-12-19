@@ -175,9 +175,10 @@ describeE2E("e2e: PostgreSQL via public KVDB API", () => {
       const c = t();
       await c.setMany([
         { key: "live", value: 1, ttlMs: 60_000 },
-        { key: "dead1", value: 2, ttlMs: -1 },
-        { key: "dead2", value: 3, ttlMs: -1 },
+        { key: "dead1", value: 2, ttlMs: 30 },
+        { key: "dead2", value: 3, ttlMs: 30 },
       ]);
+      await new Promise((r) => setTimeout(r, 60));
       const purged = await db.purgeExpired();
       expect(purged).toBeGreaterThanOrEqual(2);
       expect(await c.get("live")).toBe(1);

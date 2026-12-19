@@ -10,7 +10,7 @@ export const SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export function simpleHash(value: string): string {
   let hash = 0;
   for (const char of value) {
-    hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+    hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
   }
   return hash.toString(36);
 }

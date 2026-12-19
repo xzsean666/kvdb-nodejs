@@ -31,7 +31,9 @@ export function createKeyvAdapter<Value = unknown>(
     },
 
     async set(key: string, value: Value, ttlMs?: number): Promise<void> {
-      await table.set(key, value, { ttlMs });
+      // Keyv treats ttl === 0 (or undefined) as "no expiry", whereas KVDB treats ttlMs <= 0 as immediate expiry.
+      const effectiveTtl = ttlMs === 0 ? undefined : ttlMs;
+      await table.set(key, value, { ttlMs: effectiveTtl });
     },
 
     async delete(key: string): Promise<boolean> {

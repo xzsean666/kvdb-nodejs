@@ -6,8 +6,8 @@
 // json_type returns NULL only when the path is absent, which gives us a clean
 // presence test that distinguishes "missing" from "present but null".
 
-import type { SqlDialect } from "../../query/compiler.js";
-import type { FieldPath } from "../../query/ast.js";
+import type { SqlDialect, SortTargetExpr } from "../../query/compiler.js";
+import type { FieldPath, SortValueType } from "../../query/ast.js";
 import type { JsonValue } from "../../types/json.js";
 
 export class SqliteDialect implements SqlDialect {
@@ -105,6 +105,31 @@ export class SqliteDialect implements SqlDialect {
       );
     }
     return `json_array(${parts.join(", ")})`;
+  }
+
+  sortTarget(path: FieldPath, sortType?: SortValueType): SortTargetExpr {
+    if (path.sourceKind === "column" && path.segments.length === 0) {
+      return { expr: quoteIdentifier(path.source) };
+    }
+    if (sortType === "number") {
+      const args = this.jsonTargetArgs(path, false);
+      return {
+        expr: `(CASE WHEN json_type(${args}) IN ('integer', 'real') THEN json_extract(${args}) ELSE NULL END)`,
+      };
+    }
+    if (sortType === "boolean") {
+      const args = this.jsonTargetArgs(path, false);
+      return {
+        expr: `(CASE WHEN json_type(${args}) IN ('true', 'false') THEN json_extract(${args}) ELSE NULL END)`,
+      };
+    }
+    if (sortType === "string") {
+      const args = this.jsonTargetArgs(path, false);
+      return {
+        expr: `(CASE WHEN json_type(${args}) = 'text' THEN json_extract(${args}) ELSE NULL END)`,
+      };
+    }
+    return { expr: this.scalarAt(path) };
   }
 }
 

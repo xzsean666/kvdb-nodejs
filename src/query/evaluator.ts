@@ -133,11 +133,11 @@ function evaluateCompare(
       );
     case "$in":
       if (!Array.isArray(target)) return false;
-      if (!exists) return target.includes(null) || target.includes(undefined as any);
+      if (!exists) return target.some((val) => val === null || val === undefined);
       return target.some((val) => isEqual(actual, val));
     case "$nin":
       if (!Array.isArray(target)) return true;
-      if (!exists) return !target.includes(null) && !target.includes(undefined as any);
+      if (!exists) return !target.some((val) => val === null || val === undefined);
       return !target.some((val) => isEqual(actual, val));
     case "$startsWith":
       return exists && typeof actual === "string" && typeof target === "string" && actual.startsWith(target);
@@ -235,6 +235,49 @@ function typeRank(v: unknown): number {
   return 4;
 }
 
+function toCanonicalJson(value: unknown): string {
+  try {
+    return stringifyCanonical(value, new WeakSet<object>(), 0);
+  } catch {
+    return "";
+  }
+}
+
+function stringifyCanonical(value: unknown, seen: WeakSet<object>, depth: number): string {
+  if (depth > 64) {
+    throw new Error("max depth exceeded");
+  }
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "";
+  }
+  if (value instanceof Date) {
+    return JSON.stringify(Number.isNaN(value.getTime()) ? null : value.toISOString());
+  }
+  if (value instanceof RegExp) {
+    return JSON.stringify(value.toString());
+  }
+  if (seen.has(value)) {
+    throw new Error("circular reference");
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stringifyCanonical(item, seen, depth + 1)).join(",")}]`;
+    }
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const parts: string[] = [];
+    for (const k of keys) {
+      const v = record[k];
+      if (v === undefined) continue;
+      parts.push(`${JSON.stringify(k)}:${stringifyCanonical(v, seen, depth + 1)}`);
+    }
+    return `{${parts.join(",")}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function compareValues(a: unknown, b: unknown): number {
   if (a === b) return 0;
   const ra = typeRank(a);
@@ -244,7 +287,7 @@ function compareValues(a: unknown, b: unknown): number {
   if (ra === 1) return a === b ? 0 : a ? 1 : -1;
   if (ra === 2) return (a as number) - (b as number);
   if (ra === 3) return (a as string) < (b as string) ? -1 : 1;
-  const sa = String(a);
-  const sb = String(b);
+  const sa = toCanonicalJson(a);
+  const sb = toCanonicalJson(b);
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }

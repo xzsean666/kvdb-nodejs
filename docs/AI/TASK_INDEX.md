@@ -80,14 +80,14 @@
 | **TASK-068** | Multi-Key `KeyDefinition.path` 与预编译 O(1) 自动键提取校验 | M10 | **DONE** | TASK-067 | `src/core/table-schema.ts`, `src/core/table-mutations.ts` |
 | **TASK-069** | `Table` / `autoBatch` 全写入更新链路自动同步与 `insert()` | M10 | **DONE** | TASK-068 | `src/core/table.ts`, `src/core/table-batch.ts`, `src/core/batcher.ts`, `src/index.ts` |
 | **TASK-070** | Multi-Key 自动同步单元测试与多引擎回归验证 | M10 | **DONE** | TASK-069 | `test/unit/task068-070-multikey-autosync.test.ts`, `examples/27-production-dx-ergonomics.ts`, `docs/AI/*` |
+| **TASK-071** | `table-cache`/`table-dx` 拆分、统一 `keys` 语义与严格 URL 校验 | M11 | **DONE** | TASK-070 | `src/core/*`, `src/drivers/*`, `src/query/parser.ts`, `test/unit/task071-comprehensive-optimizations.test.ts`, `test/unit/skill-doctest.test.ts` |
+| **TASK-072** | 全仓深度审计修复、Multi-Key 跨引擎一致性与安全并发加固 | M11 | **DONE** | TASK-071 | `src/*`, `test/unit/task072-comprehensive-audit-fixes.test.ts`, `docs/AI/*` |
 
 ---
 
 ## 2. 状态流转总览
 
-- **已完成 (DONE)**: TASK-001 ~ TASK-070 (共 70 项)
-- **进行中 (IN_PROGRESS)**: 0 项
-- **后续规划 (TODO)**: 0 项
+- **已完成 (DONE)**: TASK-001 ~ TASK-072 (共 72 项)
 - **进行中 (IN_PROGRESS)**: 0 项
 - **后续规划 (TODO)**: 0 项
 - **待审查/验证中 (REVIEW)**: 0 项

@@ -9,6 +9,8 @@ const DEFAULT_IDEMPOTENCY_TABLE = "_kvdb_idempotency";
 const DEFAULT_TTL_MS = 86_400_000; // 24 hours
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_RETRY_INTERVAL_MS = 100;
+const MAX_CUSTOM_TABLES = 100;
+const MAX_STORED_ERROR_LEN = 512;
 
 export class IdempotencyManager {
   private readonly db: KVDB;
@@ -31,14 +33,24 @@ export class IdempotencyManager {
       return this.table;
     }
     let custom = this.customTables.get(tableName);
-    if (!custom) {
-      custom = this.db.table<IdempotencyRecord>(tableName, {
-        autoBatch: false,
-        cache: false,
-        internal: true,
-      });
+    if (custom) {
+      // Refresh LRU insertion order
+      this.customTables.delete(tableName);
       this.customTables.set(tableName, custom);
+      return custom;
     }
+    if (this.customTables.size >= MAX_CUSTOM_TABLES) {
+      const oldestKey = this.customTables.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.customTables.delete(oldestKey);
+      }
+    }
+    custom = this.db.table<IdempotencyRecord>(tableName, {
+      autoBatch: false,
+      cache: false,
+      internal: true,
+    });
+    this.customTables.set(tableName, custom);
     return custom;
   }
 
@@ -110,10 +122,47 @@ export class IdempotencyManager {
 
       if (claimed) {
         let result: T;
+        let finished = false;
+        let heartbeatTimer: NodeJS.Timeout | undefined;
+        let heartbeatInFlight = false;
+        if (timeoutMs >= 75) {
+          const heartbeatIntervalMs = Math.max(25, Math.min(Math.floor(timeoutMs / 3), 30_000));
+          heartbeatTimer = setInterval(() => {
+            if (finished || heartbeatInFlight) return;
+            heartbeatInFlight = true;
+            targetTable
+              .update(
+                key,
+                (curr) => {
+                  if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
+                    throw new Error("__KVDB_CLAIM_LOST__");
+                  }
+                  return {
+                    ...curr,
+                    createdAt: Date.now(),
+                  };
+                },
+                { ttlMs: pendingTtlMs },
+              )
+              .catch(() => {})
+              .finally(() => {
+                heartbeatInFlight = false;
+              });
+          }, heartbeatIntervalMs);
+          heartbeatTimer.unref?.();
+        }
         try {
           result = await fn();
         } catch (err: any) {
-          const errMsg = err?.message ?? String(err);
+          finished = true;
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = undefined;
+          }
+          const rawErrMsg = err?.message ?? String(err);
+          const errMsg = rawErrMsg.length > MAX_STORED_ERROR_LEN
+            ? rawErrMsg.slice(0, MAX_STORED_ERROR_LEN)
+            : rawErrMsg;
           const rejectedTtl = Math.min(ttlMs, 10_000);
           // Mark as rejected only if we still own the pending claim
           await targetTable
@@ -133,6 +182,12 @@ export class IdempotencyManager {
             )
             .catch(() => {});
           throw err;
+        } finally {
+          finished = true;
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = undefined;
+          }
         }
 
         // Persist resolved result outside fn() error handler so a storage failure never marks a succeeded execution as rejected
@@ -164,7 +219,9 @@ export class IdempotencyManager {
 
       // 4. Poll until the active execution resolves, fails, becomes stale, or times out
       while (Date.now() - startTime < timeoutMs) {
-        const nextSleep = Math.min(retryIntervalMs, timeoutMs - (Date.now() - startTime));
+        const remaining = timeoutMs - (Date.now() - startTime);
+        if (remaining <= 0) break;
+        const nextSleep = Math.min(retryIntervalMs, remaining);
         if (nextSleep > 0) {
           await new Promise((resolve) => setTimeout(resolve, nextSleep));
         }
@@ -172,6 +229,9 @@ export class IdempotencyManager {
         const pollRec = await targetTable.get(key);
         if (pollRec?.status === "resolved") {
           return pollRec.result as T;
+        }
+        if (Date.now() - startTime >= timeoutMs) {
+          break;
         }
         if (
           !pollRec ||

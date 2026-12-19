@@ -105,3 +105,40 @@ export function clearSqliteStatementCache(cache: Map<string, StatementSync>): vo
   }
   cache.clear();
 }
+
+export const SQLITE_BATCH_CHUNK_SIZE = 500;
+
+export function getCachedBatchStatement(
+  fullCache: Map<string, StatementSync>,
+  variableCache: Map<string, StatementSync>,
+  database: DatabaseSync,
+  key: string,
+  isFullChunk: boolean,
+  buildSql: () => string,
+  maxVariableEntries = 16,
+): StatementSync {
+  const target = isFullChunk ? fullCache : variableCache;
+  let stmt = target.get(key);
+  if (stmt) {
+    if (!isFullChunk) {
+      target.delete(key);
+      target.set(key, stmt);
+    }
+    return stmt;
+  }
+  if (!isFullChunk && target.size >= maxVariableEntries) {
+    const oldest = target.keys().next().value;
+    if (oldest !== undefined) {
+      closeStatement(target.get(oldest));
+      target.delete(oldest);
+    }
+  }
+  stmt = database.prepare(buildSql());
+  target.set(key, stmt);
+  return stmt;
+}
+
+export function isSqliteMissingTableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /no such table/i.test(msg);
+}

@@ -28,9 +28,14 @@ export interface SqliteStoreOptions {
 }
 
 export class SqliteCacheStore implements KVStore {
+  private static readonly CHUNK_SIZE = 500;
+  private static readonly MAX_CACHED_CHUNK_STMTS = 16;
+
   private readonly database: DatabaseSync;
   private readonly table: string;
   private closed = false;
+  private readonly getManyChunkStmts = new Map<number, StatementSync>();
+  private readonly deleteManyChunkStmts = new Map<number, StatementSync>();
   private readonly statements: {
     get: StatementSync;
     upsert: StatementSync;
@@ -129,19 +134,38 @@ export class SqliteCacheStore implements KVStore {
     this.database.exec(`DELETE FROM "${this.table}"`);
   }
 
+  private getChunkStatement(
+    kind: "get" | "delete",
+    size: number,
+  ): { stmt: StatementSync; transient: boolean } {
+    const cache = kind === "get" ? this.getManyChunkStmts : this.deleteManyChunkStmts;
+    const existing = cache.get(size);
+    if (existing) return { stmt: existing, transient: false };
+    const placeholders = new Array<string>(size).fill("?").join(", ");
+    const sql =
+      kind === "get"
+        ? `SELECT key, value, expires_at FROM "${this.table}" WHERE key IN (${placeholders})`
+        : `DELETE FROM "${this.table}" WHERE key IN (${placeholders})`;
+    const stmt = this.database.prepare(sql);
+    if (
+      size === SqliteCacheStore.CHUNK_SIZE ||
+      cache.size < SqliteCacheStore.MAX_CACHED_CHUNK_STMTS
+    ) {
+      cache.set(size, stmt);
+      return { stmt, transient: false };
+    }
+    return { stmt, transient: true };
+  }
+
   getMany(keys: string[]): (RawEntry | undefined)[] {
     this.assertOpen();
     if (keys.length === 0) return [];
     const now = Date.now();
     const byKey = new Map<string, RawEntry>();
     const expiredKeys: string[] = [];
-    const CHUNK_SIZE = 500;
-    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-      const chunk = keys.slice(i, i + CHUNK_SIZE);
-      const placeholders = chunk.map(() => "?").join(", ");
-      const stmt = this.database.prepare(
-        `SELECT key, value, expires_at FROM "${this.table}" WHERE key IN (${placeholders})`,
-      );
+    for (let i = 0; i < keys.length; i += SqliteCacheStore.CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + SqliteCacheStore.CHUNK_SIZE);
+      const { stmt, transient } = this.getChunkStatement("get", chunk.length);
       try {
         const rows = stmt.all(...chunk) as { key: string; value: string; expires_at: number | null }[];
         for (const row of rows) {
@@ -152,7 +176,7 @@ export class SqliteCacheStore implements KVStore {
           byKey.set(row.key, { value: row.value, expiresAt: row.expires_at ?? undefined });
         }
       } finally {
-        closeStatement(stmt);
+        if (transient) closeStatement(stmt);
       }
     }
     if (expiredKeys.length > 0) {
@@ -163,6 +187,7 @@ export class SqliteCacheStore implements KVStore {
 
   setMany(entries: KVEntry[]): void {
     this.assertOpen();
+    if (entries.length === 0) return;
     runSqliteTransaction(this.database, () => {
       for (const entry of entries) this.set(entry.key, entry.value, entry.ttlMs);
     }, "IMMEDIATE");
@@ -173,17 +198,13 @@ export class SqliteCacheStore implements KVStore {
     if (keys.length === 0) return 0;
     return runSqliteTransaction(this.database, () => {
       let count = 0;
-      const CHUNK_SIZE = 500;
-      for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-        const chunk = keys.slice(i, i + CHUNK_SIZE);
-        const placeholders = chunk.map(() => "?").join(", ");
-        const stmt = this.database.prepare(
-          `DELETE FROM "${this.table}" WHERE key IN (${placeholders})`,
-        );
+      for (let i = 0; i < keys.length; i += SqliteCacheStore.CHUNK_SIZE) {
+        const chunk = keys.slice(i, i + SqliteCacheStore.CHUNK_SIZE);
+        const { stmt, transient } = this.getChunkStatement("delete", chunk.length);
         try {
           count += Number(stmt.run(...chunk).changes);
         } finally {
-          closeStatement(stmt);
+          if (transient) closeStatement(stmt);
         }
       }
       return count;
@@ -236,6 +257,10 @@ export class SqliteCacheStore implements KVStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    for (const stmt of this.getManyChunkStmts.values()) closeStatement(stmt);
+    this.getManyChunkStmts.clear();
+    for (const stmt of this.deleteManyChunkStmts.values()) closeStatement(stmt);
+    this.deleteManyChunkStmts.clear();
     closeStatement(this.statements?.get);
     closeStatement(this.statements?.upsert);
     closeStatement(this.statements?.delete);

@@ -415,15 +415,15 @@ export class Table<
 
     if (this.writeBatcher && !this.inTransaction) {
       // Eagerly validate JSON serializability and schema columns so invalid input fails immediately
-      serializeFast(before.value);
+      const encodedValue = serializeFast(before.value);
       const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
       const autoSync = options.autoSyncKeys !== false;
       const resolvedKeys = this.deps.schema
         ? resolveSchemaKeysForSet(this.deps.schema, before.value, explicitKeys, autoSync, value)
         : explicitKeys;
-      if (this.deps.schema) {
-        validateKeyValues(this.deps.schema, resolvedKeys);
-      }
+      const validatedColumns = this.deps.schema
+        ? validateKeyValues(this.deps.schema, resolvedKeys)
+        : undefined;
       await this.writeBatcher.enqueue({
         key,
         value: before.value as Value,
@@ -431,6 +431,8 @@ export class Table<
         autoSyncKeys: autoSync,
         ttlMs: before.ttlMs,
         skipCache: options.skipCache,
+        encodedValue,
+        validatedColumns,
       });
       this.bumpKeyMutation(strKey);
       this.notifyWatch(strKey, before.value as Value, "set");
@@ -488,15 +490,15 @@ export class Table<
           ttlMs: effectiveTtl,
         })
       : { namespace: this.namespace, key: strKey, value: written as JsonValue, ttlMs: effectiveTtl };
-    serializeFast(before.value);
+    const encodedValue = serializeFast(before.value);
     const finalKeys = this.deps.schema
       ? isFreshUpsert
         ? resolveSchemaKeysForSet(this.deps.schema, before.value, explicitKeys, autoSync, written)
         : resolveSchemaKeysForUpdate(this.deps.schema, before.value, existingColumns, explicitKeys, autoSync)
       : (explicitKeys ?? existingColumns);
-    if (this.deps.schema) {
-      validateKeyValues(this.deps.schema, finalKeys);
-    }
+    const validatedColumns = this.deps.schema
+      ? validateKeyValues(this.deps.schema, finalKeys)
+      : undefined;
     await this.writeBatcher!.enqueue({
       key,
       value: before.value as Value,
@@ -504,6 +506,8 @@ export class Table<
       autoSyncKeys: autoSync,
       ttlMs: before.ttlMs,
       skipCache: options.skipCache,
+      encodedValue,
+      validatedColumns,
     });
     this.bumpKeyMutation(strKey);
     this.notifyWatch(strKey, before.value as Value, "set");
@@ -748,6 +752,7 @@ export class Table<
       keys?: Partial<Columns>;
       columns?: Partial<Columns>;
       ttlMs?: number;
+      autoSyncKeys?: boolean;
     },
   ): Promise<{ value: Value; columns: Columns; keys: Columns }> {
     assertPrimitiveKey(key);
@@ -768,6 +773,8 @@ export class Table<
       let finalValue!: Value;
       let finalColumns!: Columns;
       let finalTtl: number | undefined;
+      let lastExplicitKeys: Record<string, unknown> | undefined;
+      let lastAutoSync = true;
       const hasBeforeWrite = this.deps.hooks.has("beforeWrite");
 
       const buildMutation = (
@@ -791,13 +798,15 @@ export class Table<
         const explicitMutationKeys = (mutation.keys ?? mutation.columns) as
           | Record<string, unknown>
           | undefined;
+        lastExplicitKeys = explicitMutationKeys;
+        lastAutoSync = mutation.autoSyncKeys !== false;
         const mergedCols =
           resolveSchemaKeysForUpdate(
             schema.schema,
             finalValue,
             parsedCurrent?.columns,
             explicitMutationKeys,
-            true,
+            lastAutoSync,
           ) ??
           ({
             ...(parsedCurrent ? parsedCurrent.columns : {}),
@@ -820,7 +829,9 @@ export class Table<
       } else {
         const next = buildMutation(await schema.getRecord(key));
         let encoded = next.value;
+        let columnsToWrite = next.columns ?? {};
         if (hasBeforeWrite) {
+          const prevValue = finalValue;
           const before = await this.deps.hooks.run("beforeWrite", {
             namespace: this.namespace,
             key: strKey,
@@ -830,8 +841,21 @@ export class Table<
           finalValue = before.value as Value;
           finalTtl = before.ttlMs;
           encoded = serializeFast(finalValue as JsonValue);
+          if (finalValue !== prevValue) {
+            const synced = resolveSchemaKeysForUpdate(
+              schema.schema,
+              finalValue,
+              columnsToWrite,
+              lastExplicitKeys,
+              lastAutoSync,
+            );
+            if (synced) {
+              columnsToWrite = validateKeyValues(schema.schema, synced);
+              finalColumns = columnsToWrite as Columns;
+            }
+          }
         }
-        await schema.setRecord(key, encoded, next.columns ?? {}, finalTtl);
+        await schema.setRecord(key, encoded, columnsToWrite, finalTtl);
       }
 
       await this.emitWriteEffects([{ strKey, cKey, value: finalValue, ttlMs: finalTtl }]);
@@ -1507,6 +1531,7 @@ export class Table<
     const effectiveQuery = needsPostPagination
       ? {
           where: query.where,
+          keys: query.keys,
           columns: query.columns,
           sort: query.sort,
           includeDeleted: query.includeDeleted,
@@ -2035,6 +2060,7 @@ export class Table<
     if (this.softDeleteEnabled && !query.includeDeleted) {
       for await (const _item of this.streamRawEntries({
         where: query.where,
+        keys: query.keys,
         columns: query.columns,
         includeDeleted: false,
         select: ["_deletedAt"],

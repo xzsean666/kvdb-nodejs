@@ -29,8 +29,10 @@ describe("KVDB.purgeExpired (SQLite)", () => {
     db = new KVDB({ driver: "sqlite", url: ":memory:" });
     const t = db.table<number>("n");
     await t.set("live", 1, { ttlMs: 60_000 });
-    await t.set("dead1", 1, { ttlMs: -1 });
-    await t.set("dead2", 1, { ttlMs: -1 });
+    await t.set("dead1", 1, { ttlMs: 30 });
+    await t.set("dead2", 1, { ttlMs: 30 });
+    await t.flush();
+    await new Promise((resolve) => setTimeout(resolve, 60));
     expect(await db.purgeExpired()).toBe(2);
     expect(await db.purgeExpired()).toBe(0);
     expect(await t.get("live")).toBe(1);

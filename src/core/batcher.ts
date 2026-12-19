@@ -89,6 +89,10 @@ export interface BatchSetItem<V = unknown> {
   ttlMs?: number;
   enqueuedAt?: number;
   skipCache?: boolean;
+  /** Optional pre-serialized payload to avoid double serialization on flush. */
+  encodedValue?: string;
+  /** Optional pre-validated schema column map to avoid double validation on flush. */
+  validatedColumns?: Record<string, unknown>;
 }
 
 export interface BatchOpItem<V = unknown> {
@@ -234,6 +238,7 @@ export class WriteBatcher<V = unknown> {
           } else {
             existing.type = "set";
             // Incremental shallow merge for multi-key columns
+            const hasBothKeys = Boolean(existing.item?.keys && cleanItem.keys);
             const mergedKeys =
               existing.item?.keys || cleanItem.keys
                 ? { ...(existing.item?.keys ?? {}), ...(cleanItem.keys ?? {}) }
@@ -241,6 +246,7 @@ export class WriteBatcher<V = unknown> {
             existing.item = {
               ...cleanItem,
               keys: mergedKeys,
+              validatedColumns: hasBothKeys ? undefined : cleanItem.validatedColumns,
               ttlMs: cleanItem.ttlMs,
               enqueuedAt: cleanItem.enqueuedAt,
               skipCache: Boolean(existing.item?.skipCache && cleanItem.skipCache),

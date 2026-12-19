@@ -7,6 +7,7 @@ import { RedisDriverFactory } from "../../drivers/redis/redis-driver.js";
 export class RedisStore implements KVStore {
   private driverPromise?: Promise<RedisDriver>;
   private driver?: RedisDriver;
+  private closePromise?: Promise<void>;
   private closed = false;
 
   constructor(private readonly options: RedisDriverOptions = {}) {}
@@ -25,7 +26,8 @@ export class RedisStore implements KVStore {
       }
       const d = await this.driverPromise;
       if (this.closed) {
-        await d.close().catch(() => {});
+        // Ownership of closing `d` belongs strictly to close().
+        await this.closePromise;
         throw new Error("RedisStore is closed");
       }
       this.driver = d;
@@ -84,20 +86,24 @@ export class RedisStore implements KVStore {
   }
 
   async close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
     const pending = this.driverPromise;
     const current = this.driver;
     this.driver = undefined;
     this.driverPromise = undefined;
-    if (current) {
-      await current.close();
-    } else if (pending) {
-      try {
-        const d = await pending;
-        await d.close();
-      } catch {
-        // Ignore connection failure on close
+    this.closePromise = (async () => {
+      if (current) {
+        await current.close();
+      } else if (pending) {
+        try {
+          const d = await pending;
+          await d.close();
+        } catch {
+          // Ignore connection failure on close
+        }
       }
-    }
+    })();
+    return this.closePromise;
   }
 }

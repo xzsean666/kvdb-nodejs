@@ -48,6 +48,12 @@ import { PostgresSchemaTable, pgType, pgDefault } from "./postgres-schema-table.
 
 const PROVIDER: ProviderName = "postgres";
 
+const KEY_ARRAY_CHUNK_SIZE = 5000;
+
+function isMissingRelationError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === "42P01";
+}
+
 const CAPABILITIES: DriverCapabilities = {
   nativeTtl: false,
   jsonQuery: "pg-jsonb",
@@ -145,21 +151,27 @@ export class PostgresDriver implements Driver {
     return this.txContext.getStore() ?? this.pool;
   }
 
-  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+  private async withSavepoint<T>(client: PoolClient, fn: () => Promise<T>): Promise<T> {
+    const sp = `kvdb_sp_${++this.savepointSeq}`;
+    await client.query(`SAVEPOINT ${sp}`);
+    try {
+      const res = await fn();
+      await client.query(`RELEASE SAVEPOINT ${sp}`);
+      return res;
+    } catch (err) {
+      await client.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+      await client.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
+      throw err;
+    }
+  }
+
+  private async runInTransaction<T>(
+    fn: (client: PoolClient) => Promise<T>,
+    bindContext: boolean,
+  ): Promise<T> {
     const existing = this.txContext.getStore();
     if (existing) {
-      const runNested = async (): Promise<T> => {
-        const sp = `kvdb_sp_${++this.savepointSeq}`;
-        await existing.query(`SAVEPOINT ${sp}`);
-        try {
-          const res = await fn();
-          await existing.query(`RELEASE SAVEPOINT ${sp}`);
-          return res;
-        } catch (err) {
-          await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-          throw err;
-        }
-      };
+      const runNested = () => this.withSavepoint(existing, () => fn(existing));
       const prevChain = this.nestedTxChains.get(existing) ?? Promise.resolve();
       const nextChain = prevChain.then(runNested, runNested);
       this.nestedTxChains.set(
@@ -174,7 +186,9 @@ export class PostgresDriver implements Driver {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      const res = await this.txContext.run(client, fn);
+      const res = bindContext
+        ? await this.txContext.run(client, () => fn(client))
+        : await fn(client);
       await client.query("COMMIT");
       return res;
     } catch (err) {
@@ -185,32 +199,12 @@ export class PostgresDriver implements Driver {
     }
   }
 
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    return this.runInTransaction(() => fn(), true);
+  }
+
   private async runWithTxClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
-    const existing = this.txContext.getStore();
-    if (existing) {
-      const sp = `kvdb_sp_${++this.savepointSeq}`;
-      await existing.query(`SAVEPOINT ${sp}`);
-      try {
-        const res = await fn(existing);
-        await existing.query(`RELEASE SAVEPOINT ${sp}`);
-        return res;
-      } catch (err) {
-        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-        throw err;
-      }
-    }
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const res = await fn(client);
-      await client.query("COMMIT");
-      return res;
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      client.release();
-    }
+    return this.runInTransaction(fn, false);
   }
 
   async get(key: string): Promise<RawEntry | undefined> {
@@ -233,6 +227,10 @@ export class PostgresDriver implements Driver {
   }
 
   async set(key: string, value: string, ttlMs?: number): Promise<void> {
+    if (ttlMs !== undefined && (Number.isNaN(ttlMs) || ttlMs <= 0)) {
+      await this.delete(key);
+      return;
+    }
     const now = Date.now();
     await this.queryable.query(
       `INSERT INTO "${this.table}" ("key", "value", "expires_at", "created_at", "updated_at")
@@ -303,16 +301,19 @@ export class PostgresDriver implements Driver {
 
   async getMany(keys: string[]): Promise<(RawEntry | undefined)[]> {
     if (keys.length === 0) return [];
-    const result = await this.queryable.query<{ key: string; value: string; expires_at: string | null }>(
-      `SELECT "key", "value", "expires_at" FROM "${this.table}" WHERE "key" = ANY($1)`,
-      [keys],
-    );
     const now = Date.now();
     const byKey = new Map<string, RawEntry>();
-    for (const row of result.rows) {
-      const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
-      if (expiresAt !== undefined && expiresAt <= now) continue;
-      byKey.set(row.key, { value: row.value, expiresAt });
+    for (let i = 0; i < keys.length; i += KEY_ARRAY_CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + KEY_ARRAY_CHUNK_SIZE);
+      const result = await this.queryable.query<{ key: string; value: string; expires_at: string | null }>(
+        `SELECT "key", "value", "expires_at" FROM "${this.table}" WHERE "key" = ANY($1)`,
+        [chunk],
+      );
+      for (const row of result.rows) {
+        const expiresAt = row.expires_at === null ? undefined : Number(row.expires_at);
+        if (expiresAt !== undefined && expiresAt <= now) continue;
+        byKey.set(row.key, { value: row.value, expiresAt });
+      }
     }
     return keys.map((key) => byKey.get(key));
   }
@@ -324,11 +325,26 @@ export class PostgresDriver implements Driver {
     for (const entry of entries) {
       deduped.set(entry.key, entry);
     }
-    const uniqueEntries = Array.from(deduped.values());
-    const sortedEntries = uniqueEntries.length > 1
-      ? uniqueEntries.sort((a, b) => compareKeysDeterministic(a.key, b.key))
-      : uniqueEntries;
+    const expiredKeys: string[] = [];
+    const liveEntries: KVEntry[] = [];
+    for (const entry of deduped.values()) {
+      if (entry.ttlMs !== undefined && (Number.isNaN(entry.ttlMs) || entry.ttlMs <= 0)) {
+        expiredKeys.push(entry.key);
+      } else {
+        liveEntries.push(entry);
+      }
+    }
+    const sortedEntries = liveEntries.length > 1
+      ? liveEntries.sort((a, b) => compareKeysDeterministic(a.key, b.key))
+      : liveEntries;
     await this.runWithTxClient(async (client) => {
+      if (expiredKeys.length > 0) {
+        for (let i = 0; i < expiredKeys.length; i += KEY_ARRAY_CHUNK_SIZE) {
+          const chunk = expiredKeys.slice(i, i + KEY_ARRAY_CHUNK_SIZE);
+          await client.query(`DELETE FROM "${this.table}" WHERE "key" = ANY($1)`, [chunk]);
+        }
+      }
+      if (sortedEntries.length === 0) return;
       const now = Date.now();
       const CHUNK_SIZE = 200;
       for (let i = 0; i < sortedEntries.length; i += CHUNK_SIZE) {
@@ -358,8 +374,13 @@ export class PostgresDriver implements Driver {
 
   async deleteMany(keys: string[]): Promise<number> {
     if (keys.length === 0) return 0;
-    const result = await this.queryable.query(`DELETE FROM "${this.table}" WHERE "key" = ANY($1)`, [keys]);
-    return result.rowCount ?? 0;
+    let total = 0;
+    for (let i = 0; i < keys.length; i += KEY_ARRAY_CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + KEY_ARRAY_CHUNK_SIZE);
+      const result = await this.queryable.query(`DELETE FROM "${this.table}" WHERE "key" = ANY($1)`, [chunk]);
+      total += result.rowCount ?? 0;
+    }
+    return total;
   }
 
   async *iterator(prefix?: string): AsyncGenerator<[string, RawEntry]> {
@@ -640,14 +661,14 @@ export class PostgresDriver implements Driver {
                 [now],
               );
               total += res.rowCount ?? 0;
-            } catch {
-              // Ignore if dropped
+            } catch (err) {
+              if (!isMissingRelationError(err)) throw err;
             }
           }
         }
       }
-    } catch {
-      // Ignore registry error
+    } catch (err) {
+      if (!isMissingRelationError(err)) throw err;
     }
 
     return total;

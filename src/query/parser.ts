@@ -45,6 +45,8 @@ const VALID_PATH_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9_$-]*$/;
 const COLUMN_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_QUERY_DEPTH = 64;
 const MAX_QUERY_WIDTH = 1000;
+const MAX_TOTAL_NODES = 2000;
+const MAX_SORT_FIELDS = 16;
 const MAX_IN_OPERANDS = 10_000;
 const MAX_SELECT_PATHS = 64;
 const DANGEROUS_PATH_SEGMENTS: ReadonlySet<string> = new Set([
@@ -52,6 +54,47 @@ const DANGEROUS_PATH_SEGMENTS: ReadonlySet<string> = new Set([
   "constructor",
   "prototype",
 ]);
+
+interface ParseBudget {
+  count: number;
+}
+
+function createBudget(): ParseBudget {
+  return { count: 0 };
+}
+
+function consumeBudget(budget: ParseBudget): void {
+  budget.count++;
+  if (budget.count > MAX_TOTAL_NODES) {
+    throw new KvdbQueryError(`Query exceeds maximum total node budget of ${MAX_TOTAL_NODES}`);
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function validatePathSegment(part: string, source: string, label = "path"): PathSegment {
+  if (part.length === 0) {
+    throw new KvdbQueryError(`Empty segment in ${label} "${source}"`);
+  }
+  if (DANGEROUS_PATH_SEGMENTS.has(part)) {
+    throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
+  }
+  if (/^\d+$/.test(part)) {
+    const index = Number(part);
+    if (!Number.isSafeInteger(index)) {
+      throw new KvdbQueryError(`Array index too large in ${label} "${source}"`);
+    }
+    return { index };
+  }
+  if (!VALID_PATH_SEGMENT.test(part)) {
+    throw new KvdbQueryError(`Invalid characters in ${label} segment "${part}"`);
+  }
+  return { key: part };
+}
 
 function assertSafeJsonOperand(
   value: unknown,
@@ -114,10 +157,10 @@ function assertSafeJsonOperand(
 }
 
 function assertSafePlainObject(label: string, value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isPlainObject(value)) {
     throw new KvdbQueryError(`${label} expects a plain object`);
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 /** Parse a dotted path string into a FieldPath. */
@@ -128,33 +171,26 @@ export function parsePath(source: string): FieldPath {
   if (source.length === 0) {
     throw new KvdbQueryError("Empty field path");
   }
-  const segments: PathSegment[] = source.split(".").map((part) => {
-    if (part.length === 0) {
-      throw new KvdbQueryError(`Empty segment in path "${source}"`);
-    }
-    if (DANGEROUS_PATH_SEGMENTS.has(part)) {
-      throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
-    }
-    if (/^\d+$/.test(part)) {
-      const index = Number(part);
-      if (!Number.isSafeInteger(index)) {
-        throw new KvdbQueryError(`Array index too large in path "${source}"`);
-      }
-      return { index };
-    }
-    if (!VALID_PATH_SEGMENT.test(part)) {
-      throw new KvdbQueryError(`Invalid characters in field path segment "${part}"`);
-    }
-    return { key: part };
-  });
+  const segments: PathSegment[] = source
+    .split(".")
+    .map((part) => validatePathSegment(part, source, "path"));
   return { segments, source };
 }
 
 /** Parse a `where` document into a QueryNode. */
 export function parseWhere(where: Record<string, unknown> | undefined, depth = 0): QueryNode {
+  return parseWhereInternal(where, depth, createBudget());
+}
+
+function parseWhereInternal(
+  where: Record<string, unknown> | undefined,
+  depth: number,
+  budget: ParseBudget,
+): QueryNode {
   if (depth > MAX_QUERY_DEPTH) {
     throw new KvdbQueryError(`Maximum query nesting depth of ${MAX_QUERY_DEPTH} exceeded`);
   }
+  consumeBudget(budget);
   if (where === undefined) {
     return { kind: "true" };
   }
@@ -171,7 +207,7 @@ export function parseWhere(where: Record<string, unknown> | undefined, depth = 0
       throw new KvdbQueryError(`Invalid query key "${key}": prototype pollution prevention`);
     }
   }
-  const children = entries.map(([key, value]) => parseEntry(key, value, depth));
+  const children = entries.map(([key, value]) => parseEntry(key, value, depth, budget));
   return children.length === 1 ? children[0]! : { kind: "and", children };
 }
 
@@ -199,17 +235,19 @@ export function parseSchemaWhere(
   const obj = assertSafePlainObject("where", where);
   if (Object.keys(obj).length === 0) return { kind: "true" };
   const knownCols = extractKnownColumns(knownSchema);
-  return parseSchemaWhereNode(obj, knownCols, 0);
+  return parseSchemaWhereNode(obj, knownCols, 0, createBudget());
 }
 
 function parseSchemaWhereNode(
   where: Record<string, unknown>,
   knownCols: Set<string>,
   depth: number,
+  budget: ParseBudget,
 ): QueryNode {
   if (depth > MAX_QUERY_DEPTH) {
     throw new KvdbQueryError(`Maximum query nesting depth of ${MAX_QUERY_DEPTH} exceeded`);
   }
+  consumeBudget(budget);
   const entries = Object.entries(where);
   if (entries.length > MAX_QUERY_WIDTH) {
     throw new KvdbQueryError(`where exceeds maximum width of ${MAX_QUERY_WIDTH} keys`);
@@ -221,39 +259,39 @@ function parseSchemaWhereNode(
     }
     switch (key) {
       case "$and":
-        parts.push({ kind: "and", children: parseSchemaBranchList(key, value, knownCols, depth + 1) });
+        parts.push({ kind: "and", children: parseSchemaBranchList(key, value, knownCols, depth + 1, budget) });
         break;
       case "$or":
-        parts.push({ kind: "or", children: parseSchemaBranchList(key, value, knownCols, depth + 1) });
+        parts.push({ kind: "or", children: parseSchemaBranchList(key, value, knownCols, depth + 1, budget) });
         break;
       case "$nor":
-        parts.push({ kind: "nor", children: parseSchemaBranchList(key, value, knownCols, depth + 1) });
+        parts.push({ kind: "nor", children: parseSchemaBranchList(key, value, knownCols, depth + 1, budget) });
         break;
       case "$not":
-        parts.push({ kind: "not", child: parseSchemaWhereNode(asObject(key, value), knownCols, depth + 1) });
+        parts.push({ kind: "not", child: parseSchemaWhereNode(asObject(key, value), knownCols, depth + 1, budget) });
         break;
       case "keys":
       case "columns": {
         if (knownCols.has(key)) {
-          parts.push(parseColumnField(key, value, depth));
-        } else if (typeof value === "object" && value !== null && !Array.isArray(value) && !isOperatorObject(value)) {
-          const colNodes = Object.entries(value as Record<string, unknown>).map(([colKey, colVal]) =>
-            parseColumnField(colKey, colVal, depth),
+          parts.push(parseColumnFieldInternal(key, value, depth, budget));
+        } else if (isPlainObject(value) && !isOperatorObject(value)) {
+          const colNodes = Object.entries(value).map(([colKey, colVal]) =>
+            parseColumnFieldInternal(colKey, colVal, depth + 1, budget),
           );
           if (colNodes.length) parts.push(colNodes.length === 1 ? colNodes[0]! : { kind: "and", children: colNodes });
         } else {
-          parts.push(parseField({ ...parsePath(key), sourceKind: "value" }, value, depth));
+          parts.push(parseField({ ...parsePath(key), sourceKind: "value" }, value, depth, budget));
         }
         break;
       }
       case "value": {
-        if (typeof value === "object" && value !== null && !Array.isArray(value) && !isOperatorObject(value)) {
-          const valNodes = Object.entries(value as Record<string, unknown>).map(([valKey, valVal]) =>
-            parseField({ ...parsePath(valKey), sourceKind: "value" }, valVal, depth),
+        if (isPlainObject(value) && !isOperatorObject(value)) {
+          const valNodes = Object.entries(value).map(([valKey, valVal]) =>
+            parseField({ ...parsePath(valKey), sourceKind: "value" }, valVal, depth + 1, budget),
           );
           if (valNodes.length) parts.push(valNodes.length === 1 ? valNodes[0]! : { kind: "and", children: valNodes });
         } else {
-          parts.push(parseField({ ...parsePath(key), sourceKind: "value" }, value, depth));
+          parts.push(parseField({ ...parsePath(key), sourceKind: "value" }, value, depth, budget));
         }
         break;
       }
@@ -263,9 +301,9 @@ function parseSchemaWhereNode(
         }
         const root = key.split(".")[0]!;
         if (knownCols.has(root)) {
-          parts.push(parseColumnField(key, value, depth));
+          parts.push(parseColumnFieldInternal(key, value, depth, budget));
         } else {
-          parts.push(parseField({ ...parsePath(key), sourceKind: "value" }, value, depth));
+          parts.push(parseField({ ...parsePath(key), sourceKind: "value" }, value, depth, budget));
         }
         break;
       }
@@ -279,15 +317,31 @@ function parseSchemaBranchList(
   value: unknown,
   knownCols: Set<string>,
   depth: number,
+  budget: ParseBudget,
 ): QueryNode[] {
   if (!Array.isArray(value)) throw new KvdbQueryError(`${op} expects an array`);
   if (value.length > MAX_QUERY_WIDTH) {
     throw new KvdbQueryError(`${op} exceeds maximum of ${MAX_QUERY_WIDTH} branches`);
   }
-  return value.map((branch) => parseSchemaWhereNode(asObject(op, branch), knownCols, depth));
+  return value.map((branch) => parseSchemaWhereNode(asObject(op, branch), knownCols, depth, budget));
 }
 
 export function parseColumnField(key: string, value: unknown, depth = 0): QueryNode {
+  return parseColumnFieldInternal(key, value, depth, createBudget());
+}
+
+function parseColumnFieldInternal(
+  key: string,
+  value: unknown,
+  depth: number,
+  budget: ParseBudget,
+): QueryNode {
+  if (typeof key !== "string") {
+    throw new KvdbQueryError("Column field path must be a string");
+  }
+  if (depth > MAX_QUERY_DEPTH) {
+    throw new KvdbQueryError(`Maximum query nesting depth of ${MAX_QUERY_DEPTH} exceeded`);
+  }
   if (key.length === 0) {
     throw new KvdbQueryError("Empty column field path");
   }
@@ -299,55 +353,45 @@ export function parseColumnField(key: string, value: unknown, depth = 0): QueryN
   if (!COLUMN_IDENTIFIER.test(colName)) {
     throw new KvdbQueryError(`Invalid column name in field path "${key}"`);
   }
-  const subSegments: PathSegment[] = parts.slice(1).map((part) => {
-    if (part.length === 0) {
-      throw new KvdbQueryError(`Empty segment in path "${key}"`);
-    }
-    if (DANGEROUS_PATH_SEGMENTS.has(part)) {
-      throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
-    }
-    if (/^\d+$/.test(part)) {
-      const index = Number(part);
-      if (!Number.isSafeInteger(index)) {
-        throw new KvdbQueryError(`Array index too large in path "${key}"`);
-      }
-      return { index };
-    }
-    if (!VALID_PATH_SEGMENT.test(part)) {
-      throw new KvdbQueryError(`Invalid characters in field path segment "${part}"`);
-    }
-    return { key: part };
-  });
+  const subSegments: PathSegment[] = parts
+    .slice(1)
+    .map((part) => validatePathSegment(part, key, "path"));
   const path: FieldPath = {
     source: colName,
     sourceKind: "column",
     segments: subSegments,
   };
-  return parseField(path, value, depth);
+  return parseField(path, value, depth, budget);
 }
 
-function parseEntry(key: string, value: unknown, depth: number): QueryNode {
+function parseEntry(key: string, value: unknown, depth: number, budget: ParseBudget): QueryNode {
   switch (key) {
     case "$and":
-      return { kind: "and", children: parseBranchList(key, value, depth + 1) };
+      return { kind: "and", children: parseBranchList(key, value, depth + 1, budget) };
     case "$or":
-      return { kind: "or", children: parseBranchList(key, value, depth + 1) };
+      return { kind: "or", children: parseBranchList(key, value, depth + 1, budget) };
     case "$nor":
-      return { kind: "nor", children: parseBranchList(key, value, depth + 1) };
+      return { kind: "nor", children: parseBranchList(key, value, depth + 1, budget) };
     case "$not":
-      return { kind: "not", child: parseWhere(asObject(key, value), depth + 1) };
+      return { kind: "not", child: parseWhereInternal(asObject(key, value), depth + 1, budget) };
     default:
       if (key.startsWith("$")) {
         throw new KvdbQueryError(`Unknown top-level operator "${key}"`);
       }
-      return parseField(parsePath(key), value, depth);
+      return parseField(parsePath(key), value, depth, budget);
   }
 }
 
-function parseField(path: FieldPath, value: unknown, depth = 0): QueryNode {
+function parseField(
+  path: FieldPath,
+  value: unknown,
+  depth = 0,
+  budget: ParseBudget = createBudget(),
+): QueryNode {
   if (depth > MAX_QUERY_DEPTH) {
     throw new KvdbQueryError(`Maximum query nesting depth of ${MAX_QUERY_DEPTH} exceeded`);
   }
+  consumeBudget(budget);
   // A plain value (not an operator object) is an equality match.
   if (!isOperatorObject(value)) {
     assertSafeJsonOperand(value, path.source);
@@ -356,6 +400,7 @@ function parseField(path: FieldPath, value: unknown, depth = 0): QueryNode {
 
   const conditions: QueryNode[] = [];
   for (const [op, operand] of Object.entries(value as Record<string, unknown>)) {
+    consumeBudget(budget);
     if (COMPARE_OPS.has(op)) {
       if (op === "$in" || op === "$nin" || op === "$all") {
         if (!Array.isArray(operand)) {
@@ -386,7 +431,7 @@ function parseField(path: FieldPath, value: unknown, depth = 0): QueryNode {
       conditions.push({
         kind: "elemMatch",
         path,
-        child: parseWhere(asObject(op, operand), depth + 1),
+        child: parseWhereInternal(asObject(op, operand), depth + 1, budget),
       });
     } else {
       throw new KvdbQueryError(`Unknown operator "${op}" at "${path.source}"`);
@@ -397,26 +442,28 @@ function parseField(path: FieldPath, value: unknown, depth = 0): QueryNode {
 
 /** An object whose keys are all operators ($-prefixed). A plain object value is $eq. */
 function isOperatorObject(value: unknown): boolean {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  if (!isPlainObject(value)) return false;
   const keys = Object.keys(value);
   return keys.length > 0 && keys.every((k) => k.startsWith("$"));
 }
 
-function parseBranchList(op: string, value: unknown, depth: number): QueryNode[] {
+function parseBranchList(
+  op: string,
+  value: unknown,
+  depth: number,
+  budget: ParseBudget,
+): QueryNode[] {
   if (!Array.isArray(value)) {
     throw new KvdbQueryError(`${op} expects an array`);
   }
   if (value.length > MAX_QUERY_WIDTH) {
     throw new KvdbQueryError(`${op} exceeds maximum of ${MAX_QUERY_WIDTH} branches`);
   }
-  return value.map((branch) => parseWhere(asObject(op, branch), depth));
+  return value.map((branch) => parseWhereInternal(asObject(op, branch), depth, budget));
 }
 
 function asObject(op: string, value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new KvdbQueryError(`${op} expects an object`);
-  }
-  return value as Record<string, unknown>;
+  return assertSafePlainObject(op, value);
 }
 
 /** Parse sort specs from the user query into AST SortSpecs. */
@@ -427,6 +474,9 @@ export function parseSort(
   if (sort === undefined) return undefined;
   if (!Array.isArray(sort)) {
     throw new KvdbQueryError("sort expects an array");
+  }
+  if (sort.length > MAX_SORT_FIELDS) {
+    throw new KvdbQueryError(`sort exceeds maximum of ${MAX_SORT_FIELDS} fields`);
   }
   const knownCols = extractKnownColumns(knownSchema);
   return sort.map((spec) => {
@@ -454,25 +504,9 @@ export function parseSort(
       path = {
         source: parts[0]!,
         sourceKind: "column",
-        segments: parts.slice(1).map((part) => {
-          if (part.length === 0) {
-            throw new KvdbQueryError(`Empty segment in sort path "${spec.path}"`);
-          }
-          if (DANGEROUS_PATH_SEGMENTS.has(part)) {
-            throw new KvdbQueryError(`Invalid path segment "${part}": prototype pollution prevention`);
-          }
-          if (/^\d+$/.test(part)) {
-            const index = Number(part);
-            if (!Number.isSafeInteger(index)) {
-              throw new KvdbQueryError(`Array index too large in sort path "${spec.path}"`);
-            }
-            return { index };
-          }
-          if (!VALID_PATH_SEGMENT.test(part)) {
-            throw new KvdbQueryError(`Invalid characters in sort path segment "${part}"`);
-          }
-          return { key: part };
-        }),
+        segments: parts
+          .slice(1)
+          .map((part) => validatePathSegment(part, spec.path, "sort path")),
       };
     } else {
       path = parsePath(spec.path);

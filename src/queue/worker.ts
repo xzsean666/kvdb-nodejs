@@ -13,6 +13,7 @@ export interface WorkerEvents<Payload = unknown, Result = unknown> {
   completed: (job: Job<Payload, Result>, result: Result) => void;
   failed: (job: Job<Payload, Result>, error: Error) => void;
   error: (error: Error) => void;
+  leaseLost: (job: Job<Payload, Result>) => void;
   drained: () => void;
   paused: () => void;
   resumed: () => void;
@@ -27,6 +28,7 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
 
   private isRunning = false;
   private isPaused = false;
+  private hadWork = false;
   private activeJobs = new Map<string, { job: Job<Payload, Result>; heartbeatTimer?: NodeJS.Timeout }>();
   private activePromises = new Set<Promise<void>>();
   private dispatchPromise?: Promise<void>;
@@ -40,9 +42,21 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
     options: WorkerOptions = {},
   ) {
     super();
-    this.concurrency = Math.max(1, options.concurrency ?? 1);
-    this.pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 1000);
-    this.visibilityTimeoutMs = Math.max(1000, options.visibilityTimeoutMs ?? 30_000);
+    const rawConcurrency = options.concurrency ?? 1;
+    this.concurrency =
+      typeof rawConcurrency === "number" && Number.isFinite(rawConcurrency)
+        ? Math.max(1, Math.floor(rawConcurrency))
+        : 1;
+    const rawPollInterval = options.pollIntervalMs ?? 1000;
+    this.pollIntervalMs =
+      typeof rawPollInterval === "number" && Number.isFinite(rawPollInterval)
+        ? Math.max(50, Math.floor(rawPollInterval))
+        : 1000;
+    const rawVisibility = options.visibilityTimeoutMs ?? 30_000;
+    this.visibilityTimeoutMs =
+      typeof rawVisibility === "number" && Number.isFinite(rawVisibility)
+        ? Math.max(1000, Math.floor(rawVisibility))
+        : 30_000;
     this.autoHeartbeat = options.autoHeartbeat ?? true;
   }
 
@@ -143,13 +157,15 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
   }
 
   private sleep(ms: number): Promise<void> {
+    const safeMs =
+      typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : this.pollIntervalMs;
     return new Promise<void>((resolve) => {
       this.pollResolve = resolve;
       this.pollTimeout = setTimeout(() => {
         this.pollTimeout = undefined;
         this.pollResolve = undefined;
         resolve();
-      }, ms);
+      }, safeMs);
       this.pollTimeout.unref?.();
     });
   }
@@ -203,10 +219,12 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
         }
 
         poppedAny = true;
+        this.hadWork = true;
         this.spawnJob(job);
       }
 
-      if (!poppedAny && !popErrored && this.activeJobs.size === 0) {
+      if (!poppedAny && !popErrored && this.activeJobs.size === 0 && this.hadWork) {
+        this.hadWork = false;
         this.emit("drained");
       }
 
@@ -223,16 +241,25 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
 
     if (this.autoHeartbeat && job.lockToken) {
       const interval = Math.max(500, Math.floor(this.visibilityTimeoutMs / 2));
+      let heartbeatInFlight = false;
       jobEntry.heartbeatTimer = setInterval(() => {
+        if (heartbeatInFlight || !jobEntry.heartbeatTimer) return;
+        heartbeatInFlight = true;
         void this.queue
           .heartbeat(job.id, job.lockToken!, this.visibilityTimeoutMs)
           .then((ok) => {
-            if (!ok && jobEntry.heartbeatTimer) {
-              clearInterval(jobEntry.heartbeatTimer);
-              jobEntry.heartbeatTimer = undefined;
+            if (!ok) {
+              if (jobEntry.heartbeatTimer) {
+                clearInterval(jobEntry.heartbeatTimer);
+                jobEntry.heartbeatTimer = undefined;
+              }
+              this.emit("leaseLost", job);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            heartbeatInFlight = false;
+          });
       }, interval);
       jobEntry.heartbeatTimer.unref?.();
     }

@@ -45,6 +45,33 @@ const JOB_NOT_FOUND = Symbol("kvdb.queue.jobNotFound");
 const JOB_ALREADY_CLAIMED = Symbol("kvdb.queue.alreadyClaimed");
 const LEASE_RELEASE_SKIP = Symbol("kvdb.queue.leaseReleaseSkip");
 const HEARTBEAT_INVALID = Symbol("kvdb.queue.heartbeatInvalid");
+const SCHED_SKIP = Symbol("kvdb.queue.schedSkip");
+
+interface StoredSchedule<Payload> extends ScheduledJob<Payload> {
+  lastTriggeredJobId?: string;
+  scheduleToken?: string;
+}
+
+function validateJobOptions(options: JobOptions): void {
+  if (
+    options.delayMs !== undefined &&
+    (typeof options.delayMs !== "number" || !Number.isFinite(options.delayMs) || options.delayMs < 0)
+  ) {
+    throw new KvdbConfigError(`Job delayMs must be a non-negative finite number, got ${options.delayMs}`);
+  }
+  if (
+    options.priority !== undefined &&
+    (typeof options.priority !== "number" || !Number.isFinite(options.priority))
+  ) {
+    throw new KvdbConfigError(`Job priority must be a finite number, got ${options.priority}`);
+  }
+  if (
+    options.maxAttempts !== undefined &&
+    (!Number.isSafeInteger(options.maxAttempts) || options.maxAttempts < 1)
+  ) {
+    throw new KvdbConfigError(`Job maxAttempts must be a safe integer >= 1, got ${options.maxAttempts}`);
+  }
+}
 
 export const QUEUE_TABLE_SCHEMA: TableSchema<QueueColumns> = {
   primaryKey: { name: "id", type: "string" },
@@ -61,15 +88,33 @@ export class Queue<Payload = unknown, Result = unknown> {
   private readonly defaultMaxAttempts: number;
   private readonly defaultBackoff: BackoffOptions;
   private readonly table: Table<JobData<Payload, Result>, QueueColumns>;
+  private readonly encodedQueueName: string;
+  private _scheduleTable?: Table<StoredSchedule<Payload>>;
 
   constructor(
     readonly name: string,
     private readonly db: KVDB,
     options: QueueOptions = {},
   ) {
-    this.defaultVisibilityTimeoutMs = options.defaultVisibilityTimeoutMs ?? 30_000;
-    this.defaultMaxAttempts = options.defaultMaxAttempts ?? 3;
+    if (typeof name !== "string" || name.trim().length === 0) {
+      throw new KvdbConfigError("Queue name must be a non-empty string");
+    }
+    const visibility = options.defaultVisibilityTimeoutMs ?? 30_000;
+    if (typeof visibility !== "number" || !Number.isFinite(visibility) || visibility <= 0) {
+      throw new KvdbConfigError(
+        `Queue defaultVisibilityTimeoutMs must be a positive finite number, got ${visibility}`,
+      );
+    }
+    const maxAttempts = options.defaultMaxAttempts ?? 3;
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+      throw new KvdbConfigError(
+        `Queue defaultMaxAttempts must be a safe integer >= 1, got ${maxAttempts}`,
+      );
+    }
+    this.defaultVisibilityTimeoutMs = visibility;
+    this.defaultMaxAttempts = maxAttempts;
     this.defaultBackoff = options.defaultBackoff ?? { type: "exponential", delayMs: 1000 };
+    this.encodedQueueName = encodeURIComponent(name);
 
     this.table = this.db.table<JobData<Payload, Result>, QueueColumns>(
       `_kvdb_queue_${name}`,
@@ -82,10 +127,30 @@ export class Queue<Payload = unknown, Result = unknown> {
     );
   }
 
+  private getScheduleTable(): Table<StoredSchedule<Payload>> {
+    if (!this._scheduleTable) {
+      this._scheduleTable = this.db.table<StoredSchedule<Payload>>("_kvdb_schedules", {
+        autoBatch: false,
+        cache: false,
+        internal: true,
+      });
+    }
+    return this._scheduleTable;
+  }
+
+  private scheduleKey(scheduleName: string): string {
+    return `${this.encodedQueueName}::${encodeURIComponent(scheduleName)}`;
+  }
+
+  private scheduleJobPrefix(scheduleName: string): string {
+    return `sched:${this.encodedQueueName}::${encodeURIComponent(scheduleName)}:`;
+  }
+
   /**
    * Push a job into the queue.
    */
   async push(payload: Payload, options: JobOptions = {}): Promise<Job<Payload, Result>> {
+    validateJobOptions(options);
     const now = Date.now();
     const id = options.jobId ?? randomUUID();
     const priority = options.priority ?? 0;
@@ -163,37 +228,17 @@ export class Queue<Payload = unknown, Result = unknown> {
     const now = Date.now();
     const candidates = items.map((item) => {
       const opts = item.options ?? {};
+      validateJobOptions(opts);
       const id = opts.jobId ?? randomUUID();
       return { item, opts, id, explicitId: opts.jobId !== undefined };
     });
 
-    const explicitIds = Array.from(
-      new Set(candidates.filter((c) => c.explicitId).map((c) => c.id)),
-    );
-    const existingByKey = new Map<string, Job<Payload, Result>>();
-    if (explicitIds.length > 0) {
-      const existingRecords = await this.table.findRecords({
-        where: { id: { $in: explicitIds } },
-      });
-      for (const rec of existingRecords) {
-        const st = rec.columns.state;
-        if (st === "waiting" || st === "delayed" || st === "active") {
-          existingByKey.set(String(rec.key), this.toJob(rec));
-        }
-      }
-    }
-
     const toWrite: Array<{ key: string; value: JobData<Payload, Result>; keys: QueueColumns }> = [];
-    const results: Job<Payload, Result>[] = [];
+    const results: Job<Payload, Result>[] = new Array(candidates.length);
+    const explicitBatchResults = new Map<string, Job<Payload, Result>>();
 
-    for (const { item, opts, id, explicitId } of candidates) {
-      if (explicitId) {
-        const existing = existingByKey.get(id);
-        if (existing) {
-          results.push(existing);
-          continue;
-        }
-      }
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const { item, opts, id, explicitId } = candidates[idx]!;
 
       const priority = opts.priority ?? 0;
       const delayMs = opts.delayMs ?? 0;
@@ -221,6 +266,48 @@ export class Queue<Payload = unknown, Result = unknown> {
         updatedAt: now,
       };
 
+      if (explicitId) {
+        const dupInBatch = explicitBatchResults.get(id);
+        if (dupInBatch) {
+          results[idx] = dupInBatch;
+          continue;
+        }
+        let existingJob: Job<Payload, Result> | undefined;
+        await this.table.updateRecord(id, (current) => {
+          if (
+            current &&
+            (current.columns.state === "waiting" ||
+              current.columns.state === "delayed" ||
+              current.columns.state === "active")
+          ) {
+            existingJob = this.toJob({
+              key: id,
+              value: current.value,
+              columns: current.columns,
+            });
+            return {
+              value: current.value,
+              columns: current.columns,
+            };
+          }
+          return { value: data, columns };
+        });
+        const finalJob: Job<Payload, Result> = existingJob ?? {
+          id,
+          state,
+          priority,
+          runAt,
+          attempts: 0,
+          maxAttempts,
+          createdAt: now,
+          updatedAt: now,
+          payload: item.payload,
+        };
+        explicitBatchResults.set(id, finalJob);
+        results[idx] = finalJob;
+        continue;
+      }
+
       const job: Job<Payload, Result> = {
         id,
         state,
@@ -234,10 +321,7 @@ export class Queue<Payload = unknown, Result = unknown> {
       };
 
       toWrite.push({ key: id, value: data, keys: columns });
-      results.push(job);
-      if (explicitId) {
-        existingByKey.set(id, job);
-      }
+      results[idx] = job;
     }
 
     if (toWrite.length > 0) {
@@ -354,43 +438,77 @@ export class Queue<Payload = unknown, Result = unknown> {
    */
   async ack(jobId: string, lockToken: string, result?: Result): Promise<boolean> {
     const now = Date.now();
-    let shouldDelete = false;
-    let found = true;
+    const ackToken = randomUUID();
+    const driver = await this.table.getDriver();
 
-    await this.table.updateRecord(jobId, (current) => {
-      if (!current) {
-        found = false;
-        throw JOB_NOT_FOUND;
-      }
-      if (current.columns.lockToken !== lockToken) {
-        throw new KvdbQueueError(`Cannot ack job "${jobId}": lock token mismatch or lease expired`);
-      }
-      shouldDelete = Boolean(current.value.removeOnComplete);
-      return {
-        value: {
-          ...current.value,
-          result,
-          error: undefined,
-          stack: undefined,
-        },
-        columns: {
-          state: "completed",
-          lockToken: null,
-          lockExpiresAt: null,
-          updatedAt: now,
-        },
-      };
-    }).catch((err: unknown) => {
-      if (err === JOB_NOT_FOUND) {
-        found = false;
-        return;
-      }
-      throw err;
-    });
+    const applyAck = async (): Promise<{ found: boolean; shouldDelete: boolean }> => {
+      let shouldDelete = false;
+      let found = true;
 
+      await this.table
+        .updateRecord(jobId, (current) => {
+          if (!current) {
+            found = false;
+            throw JOB_NOT_FOUND;
+          }
+          if (current.columns.lockToken !== lockToken) {
+            throw new KvdbQueueError(`Cannot ack job "${jobId}": lock token mismatch or lease expired`);
+          }
+          shouldDelete = Boolean(current.value.removeOnComplete);
+          const nextValue: JobData<Payload, Result> & { _ackToken?: string } = {
+            ...current.value,
+            result,
+            error: undefined,
+            stack: undefined,
+          };
+          if (shouldDelete) {
+            nextValue._ackToken = ackToken;
+          }
+          return {
+            value: nextValue,
+            columns: {
+              state: "completed",
+              lockToken: null,
+              lockExpiresAt: null,
+              updatedAt: now,
+            },
+          };
+        })
+        .catch((err: unknown) => {
+          if (err === JOB_NOT_FOUND) {
+            found = false;
+            return;
+          }
+          throw err;
+        });
+
+      return { found, shouldDelete };
+    };
+
+    if (driver.transaction) {
+      return this.db.transaction(async () => {
+        const { found, shouldDelete } = await applyAck();
+        if (!found) return false;
+        if (shouldDelete) {
+          return this.table.delete(jobId);
+        }
+        return true;
+      });
+    }
+
+    const { found, shouldDelete } = await applyAck();
     if (!found) return false;
 
     if (shouldDelete) {
+      // Re-verify ownership before deleting so a concurrently re-pushed jobId is never removed
+      const latest = await this.table.getRecord(jobId);
+      if (
+        !latest ||
+        latest.columns.state !== "completed" ||
+        (latest.value as JobData<Payload, Result> & { _ackToken?: string })._ackToken !== ackToken
+      ) {
+        return true;
+      }
       return this.table.delete(jobId);
     }
     return true;
@@ -593,13 +711,19 @@ export class Queue<Payload = unknown, Result = unknown> {
     });
 
     if (jobId) {
-      const record = await this.table.getRecord(jobId);
-      if (record && record.columns.state === "failed") {
-        const next = buildRetryReset(record.value, record.columns);
-        await this.table.update(jobId, () => next.value, { keys: next.keys });
+      try {
+        await this.table.updateRecord(jobId, (current) => {
+          if (!current || current.columns.state !== "failed") {
+            throw JOB_ALREADY_CLAIMED;
+          }
+          const next = buildRetryReset(current.value, current.columns);
+          return { value: next.value, columns: next.keys };
+        });
         return 1;
+      } catch (err) {
+        if (err === JOB_ALREADY_CLAIMED) return 0;
+        throw err;
       }
-      return 0;
     }
 
     const limit = options.limit ?? 500;
@@ -662,7 +786,7 @@ export class Queue<Payload = unknown, Result = unknown> {
       if (toClean.length === 0) break;
       const deleted = await this.table.deleteMany(toClean.map((r) => r.key));
       totalDeleted += deleted;
-      if (toClean.length < limit || options.limit !== undefined) {
+      if (deleted === 0 || toClean.length < limit || options.limit !== undefined) {
         break;
       }
     }
@@ -680,6 +804,10 @@ export class Queue<Payload = unknown, Result = unknown> {
     payload: Payload,
     options: ScheduleOptions = {},
   ): Promise<ScheduledJob<Payload>> {
+    if (typeof name !== "string" || name.trim().length === 0) {
+      throw new KvdbConfigError("Schedule name must be a non-empty string");
+    }
+    validateJobOptions(options);
     const now = Date.now();
     let cron: string | undefined;
     let everyMs: number | undefined;
@@ -691,8 +819,8 @@ export class Queue<Payload = unknown, Result = unknown> {
       everyMs = cronOrInterval.everyMs;
     }
 
-    if (!cron && (!everyMs || everyMs <= 0)) {
-      throw new KvdbConfigError("Schedule requires a valid cron expression or positive everyMs interval");
+    if (!cron && (typeof everyMs !== "number" || !Number.isFinite(everyMs) || everyMs <= 0)) {
+      throw new KvdbConfigError("Schedule requires a valid cron expression or positive finite everyMs interval");
     }
 
     let nextRunAt: number;
@@ -702,7 +830,31 @@ export class Queue<Payload = unknown, Result = unknown> {
       nextRunAt = now + everyMs!;
     }
 
-    const scheduledJob: ScheduledJob<Payload> = {
+    const scheduleToken = randomUUID();
+    const scheduledJob: StoredSchedule<Payload> = {
+      name,
+      queue: this.name,
+      cron,
+      everyMs,
+      payload,
+      options,
+      nextRunAt,
+      createdAt: now,
+      scheduleToken,
+    };
+
+    const scheduleTable = this.getScheduleTable();
+    await scheduleTable.set(this.scheduleKey(name), scheduledJob);
+
+    // Enqueue the delayed job with deterministic jobId to prevent duplicates
+    const jobId = `${this.scheduleJobPrefix(name)}${nextRunAt}`;
+    await this.push(payload, {
+      ...options,
+      jobId,
+      delayMs: Math.max(0, nextRunAt - now),
+    });
+
+    return {
       name,
       queue: this.name,
       cron,
@@ -712,45 +864,31 @@ export class Queue<Payload = unknown, Result = unknown> {
       nextRunAt,
       createdAt: now,
     };
-
-    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", {
-      autoBatch: false,
-      cache: false,
-      internal: true,
-    });
-    await scheduleTable.set(`${this.name}:${name}`, scheduledJob);
-
-    // Enqueue the delayed job with deterministic jobId to prevent duplicates
-    const jobId = `sched:${this.name}:${name}:${nextRunAt}`;
-    await this.push(payload, {
-      ...options,
-      jobId,
-      delayMs: Math.max(0, nextRunAt - now),
-    });
-
-    return scheduledJob;
   }
 
   /**
    * Remove a recurring schedule.
    */
   async unschedule(name: string): Promise<boolean> {
-    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", {
-      autoBatch: false,
-      cache: false,
-      internal: true,
-    });
-    const deleted = await scheduleTable.delete(`${this.name}:${name}`);
+    const scheduleTable = this.getScheduleTable();
+    const deleted = await scheduleTable.delete(this.scheduleKey(name));
     try {
-      const schedPrefix = `sched:${this.name}:${name}:`;
-      const candidates = await this.table.findRecords({
+      const schedPrefix = this.scheduleJobPrefix(name);
+      const CANCEL_CHUNK_SIZE = 200;
+      const chunk: Array<string | number> = [];
+      for await (const rec of this.table.findRecordsCursor({
         where: { state: { $in: ["delayed", "waiting"] } },
-      });
-      const toCancel = candidates
-        .filter((r) => String(r.key).startsWith(schedPrefix))
-        .map((r) => r.key);
-      if (toCancel.length > 0) {
-        await this.table.deleteMany(toCancel);
+        select: ["_id"],
+      })) {
+        if (String(rec.key).startsWith(schedPrefix)) {
+          chunk.push(rec.key);
+          if (chunk.length >= CANCEL_CHUNK_SIZE) {
+            await this.table.deleteMany(chunk.splice(0, chunk.length));
+          }
+        }
+      }
+      if (chunk.length > 0) {
+        await this.table.deleteMany(chunk);
       }
     } catch {
       // Best-effort cancellation of future queued occurrences
@@ -762,65 +900,72 @@ export class Queue<Payload = unknown, Result = unknown> {
    * List all registered schedules for this queue.
    */
   async listScheduled(): Promise<ScheduledJob<Payload>[]> {
-    const scheduleTable = this.db.table<ScheduledJob<Payload>>("_kvdb_schedules", {
-      autoBatch: false,
-      cache: false,
-      internal: true,
-    });
-    const records = await scheduleTable.getByPrefix(`${this.name}:`);
+    const scheduleTable = this.getScheduleTable();
+    const records = await scheduleTable.getByPrefix(`${this.encodedQueueName}::`);
     return records
       .filter((r) => r.value && r.value.queue === this.name)
-      .map((r) => r.value);
+      .map((r) => {
+        const { lastTriggeredJobId: _last, scheduleToken: _tok, ...publicSched } = r.value;
+        return publicSched;
+      });
   }
 
   private async triggerNextSchedule(jobId: string): Promise<void> {
-    const prefix = `sched:${this.name}:`;
-    if (!jobId.startsWith(prefix)) return;
+    const queuePrefix = `sched:${this.encodedQueueName}::`;
+    if (!jobId.startsWith(queuePrefix)) return;
     const lastColon = jobId.lastIndexOf(":");
-    const scheduleName = lastColon > prefix.length ? jobId.slice(prefix.length, lastColon) : "";
+    if (lastColon <= queuePrefix.length) return;
+    let scheduleName: string;
+    try {
+      scheduleName = decodeURIComponent(jobId.slice(queuePrefix.length, lastColon));
+    } catch {
+      return;
+    }
     if (!scheduleName) return;
 
+    const schedKey = this.scheduleKey(scheduleName);
+    const scheduleTable = this.getScheduleTable();
+    let claimedSched: StoredSchedule<Payload> | undefined;
     try {
-      const scheduleTable = this.db.table<ScheduledJob<Payload> & { lastTriggeredJobId?: string }>(
-        "_kvdb_schedules",
-        {
-          autoBatch: false,
-          cache: false,
-          internal: true,
-        },
-      );
-      let claimedSched: ScheduledJob<Payload> | undefined;
-      await scheduleTable
-        .update(`${this.name}:${scheduleName}`, (curr) => {
-          if (!curr || curr.lastTriggeredJobId === jobId) {
-            throw new Error("__KVDB_SCHED_SKIP__");
-          }
-          claimedSched = curr;
-          return { ...curr, lastTriggeredJobId: jobId };
-        })
-        .catch(() => {
-          claimedSched = undefined;
-        });
-      if (!claimedSched) return;
+      await scheduleTable.update(schedKey, (curr) => {
+        if (!curr || curr.lastTriggeredJobId === jobId) {
+          throw SCHED_SKIP;
+        }
+        claimedSched = curr;
+        return { ...curr, lastTriggeredJobId: jobId };
+      });
+    } catch (err) {
+      if (err === SCHED_SKIP) return;
+      // Non-fatal during pop/dead-letter, but rethrow unexpected DB errors cleanly?
+      // Keep pop() resilient if the schedule table itself is temporarily unavailable.
+      return;
+    }
+    if (!claimedSched) return;
 
-      const now = Date.now();
-      let nextRunAt = 0;
-      if (claimedSched.cron) {
-        nextRunAt = getNextCronTime(claimedSched.cron, now);
-      } else if (claimedSched.everyMs) {
-        nextRunAt = now + claimedSched.everyMs;
-      }
+    const now = Date.now();
+    let nextRunAt = 0;
+    if (claimedSched.cron) {
+      nextRunAt = getNextCronTime(claimedSched.cron, now);
+    } else if (
+      typeof claimedSched.everyMs === "number" &&
+      Number.isFinite(claimedSched.everyMs) &&
+      claimedSched.everyMs > 0
+    ) {
+      nextRunAt = now + claimedSched.everyMs;
+    }
 
-      if (nextRunAt > 0) {
-        const nextJobId = `sched:${this.name}:${scheduleName}:${nextRunAt}`;
-        await this.push(claimedSched.payload, {
-          ...claimedSched.options,
-          jobId: nextJobId,
-          delayMs: Math.max(0, nextRunAt - now),
-        });
+    if (nextRunAt > 0) {
+      // Guard against resurrection if unschedule() or a replacement schedule() ran concurrently
+      const stillActive = await scheduleTable.get(schedKey);
+      if (!stillActive || stillActive.scheduleToken !== claimedSched.scheduleToken) {
+        return;
       }
-    } catch {
-      // Best-effort schedule trigger
+      const nextJobId = `${this.scheduleJobPrefix(scheduleName)}${nextRunAt}`;
+      await this.push(claimedSched.payload, {
+        ...claimedSched.options,
+        jobId: nextJobId,
+        delayMs: Math.max(0, nextRunAt - now),
+      });
     }
   }
 

@@ -36,6 +36,7 @@ import {
   escapeSqlLike as escapeLike,
   safeIndexName as sharedSafeIndexName,
   schemaTableName as sharedSchemaTableName,
+  simpleHash,
 } from "../shared/schema-helpers.js";
 import {
   MysqlSchemaTable,
@@ -79,15 +80,31 @@ async function loadMysql(): Promise<any> {
   return mysqlModule;
 }
 
+const MYSQL_CAPABILITIES: DriverCapabilities = {
+  nativeTtl: false,
+  jsonQuery: "mysql-json",
+  managesOwnPool: true,
+  supportsTransactions: true,
+  supportsPrefixScan: true,
+};
+
+function isTableMissingError(err: unknown): boolean {
+  const e = err as { code?: string; errno?: number } | null | undefined;
+  return e?.code === "ER_NO_SUCH_TABLE" || e?.errno === 1146;
+}
+
+function safeLockName(name: string): string {
+  const prefix = "kvdb_schema_";
+  const raw = `${prefix}${name}`;
+  if (raw.length <= 64) return raw;
+  const hash = simpleHash(name);
+  const maxNameLen = 64 - prefix.length - 1 - hash.length;
+  return `${prefix}${name.slice(0, Math.max(0, maxNameLen))}_${hash}`;
+}
+
 export class MysqlDriverFactory implements DriverFactory {
   readonly provider: ProviderName = "mysql";
-  readonly capabilities: DriverCapabilities = {
-    nativeTtl: false,
-    jsonQuery: "mysql-json",
-    managesOwnPool: true,
-    supportsTransactions: true,
-    supportsPrefixScan: true,
-  };
+  readonly capabilities: DriverCapabilities = MYSQL_CAPABILITIES;
 
   constructor(private readonly options: MysqlDriverOptions) {
     if (options.table !== undefined && !IDENTIFIER.test(options.table)) {
@@ -135,7 +152,7 @@ export class MysqlDriverFactory implements DriverFactory {
           \`expires_at\` BIGINT NULL,
           \`created_at\` BIGINT NOT NULL,
           \`updated_at\` BIGINT NOT NULL,
-          INDEX \`${safeIndexName(`idx_${table}_expires`)}\` (\`expires_at\`)
+          INDEX \`${sharedSafeIndexName(`idx_${table}_expires`, 64)}\` (\`expires_at\`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
       `);
 
@@ -155,13 +172,7 @@ export class MysqlDriverFactory implements DriverFactory {
 
 export class MysqlDriver implements Driver {
   readonly provider: ProviderName = "mysql";
-  readonly capabilities: DriverCapabilities = {
-    nativeTtl: false,
-    jsonQuery: "mysql-json",
-    managesOwnPool: true,
-    supportsTransactions: true,
-    supportsPrefixScan: true,
-  };
+  readonly capabilities: DriverCapabilities = MYSQL_CAPABILITIES;
   private readonly dialect = new MysqlDialect("value");
   private readonly txContext = new AsyncLocalStorage<PoolConnection>();
   private readonly nestedTxChains = new WeakMap<PoolConnection, Promise<void>>();
@@ -183,20 +194,36 @@ export class MysqlDriver implements Driver {
   }
 
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    return this.runWithTxConn(() => fn(), true);
+  }
+
+  private async runWithSavepoint<T>(
+    conn: PoolConnection,
+    fn: (conn: PoolConnection) => Promise<T>,
+  ): Promise<T> {
+    const sp = `kvdb_sp_${++this.savepointSeq}`;
+    await conn.query(`SAVEPOINT ${sp}`);
+    try {
+      const res = await fn(conn);
+      await conn.query(`RELEASE SAVEPOINT ${sp}`);
+      return res;
+    } catch (err) {
+      await conn.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+      await conn.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
+      throw err;
+    }
+  }
+
+  private async runWithTxConn<T>(
+    fn: (conn: PoolConnection) => Promise<T>,
+    serializeNested = false,
+  ): Promise<T> {
     const existing = this.txContext.getStore();
     if (existing) {
-      const runNested = async (): Promise<T> => {
-        const sp = `kvdb_sp_${++this.savepointSeq}`;
-        await existing.query(`SAVEPOINT ${sp}`);
-        try {
-          const res = await fn();
-          await existing.query(`RELEASE SAVEPOINT ${sp}`);
-          return res;
-        } catch (err) {
-          await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-          throw err;
-        }
-      };
+      if (!serializeNested) {
+        return this.runWithSavepoint(existing, fn);
+      }
+      const runNested = () => this.runWithSavepoint(existing, fn);
       const prevChain = this.nestedTxChains.get(existing) ?? Promise.resolve();
       const nextChain = prevChain.then(runNested, runNested);
       this.nestedTxChains.set(
@@ -211,35 +238,7 @@ export class MysqlDriver implements Driver {
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
-      const res = await this.txContext.run(conn, fn);
-      await conn.commit();
-      return res;
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      throw err;
-    } finally {
-      conn.release();
-    }
-  }
-
-  private async runWithTxConn<T>(fn: (conn: PoolConnection) => Promise<T>): Promise<T> {
-    const existing = this.txContext.getStore();
-    if (existing) {
-      const sp = `kvdb_sp_${++this.savepointSeq}`;
-      await existing.query(`SAVEPOINT ${sp}`);
-      try {
-        const res = await fn(existing);
-        await existing.query(`RELEASE SAVEPOINT ${sp}`);
-        return res;
-      } catch (err) {
-        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-        throw err;
-      }
-    }
-    const conn = await this.pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      const res = await fn(conn);
+      const res = await this.txContext.run(conn, () => fn(conn));
       await conn.commit();
       return res;
     } catch (err) {
@@ -331,9 +330,14 @@ export class MysqlDriver implements Driver {
   async setMany(entries: KVEntry[]): Promise<void> {
     if (entries.length === 0) return;
     const now = Date.now();
+    // Deduplicate by key (last write wins) before splitting into expired vs live
+    const deduped = new Map<string, KVEntry>();
+    for (const entry of entries) {
+      deduped.set(entry.key, entry);
+    }
     const expiredKeys: string[] = [];
     const liveEntries: KVEntry[] = [];
-    for (const entry of entries) {
+    for (const entry of deduped.values()) {
       if (entry.ttlMs !== undefined && (Number.isNaN(entry.ttlMs) || entry.ttlMs <= 0)) {
         expiredKeys.push(entry.key);
       } else {
@@ -707,19 +711,19 @@ export class MysqlDriver implements Driver {
       for (const r of regRows) {
         const logicalName = r.logical_name as string | undefined;
         if (!logicalName) continue;
-        const phys = schemaTableName(logicalName);
+        const phys = sharedSchemaTableName(logicalName, 36);
         try {
           const [res] = await this.pool.query<ResultSetHeader>(
             `DELETE FROM \`${phys}\` WHERE \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
             [now],
           );
           total += res.affectedRows;
-        } catch {
-          // Ignore if table was dropped
+        } catch (err) {
+          if (!isTableMissingError(err)) throw err;
         }
       }
-    } catch {
-      // Registry table may not exist yet
+    } catch (err) {
+      if (!isTableMissingError(err)) throw err;
     }
 
     return total;
@@ -729,7 +733,7 @@ export class MysqlDriver implements Driver {
     name: string,
     schema?: TableSchema<Columns> | MultiKeySchema<Columns>,
   ): Promise<SchemaTableDriver<unknown, Columns> | undefined> {
-    const lockName = `kvdb_schema_${name}`.slice(0, 64);
+    const lockName = safeLockName(name);
     const conn = await this.pool.getConnection();
     let lockHeld = false;
     try {
@@ -763,7 +767,7 @@ export class MysqlDriver implements Driver {
       if (!resolved) return undefined;
       validateMultiKeySchema(resolved);
       const norm = normalizeTableSchema(resolved);
-      const physical = schemaTableName(name);
+      const physical = sharedSchemaTableName(name, 36);
 
       if (!existing) {
         const pkSql = `\`${norm.primaryKey.name}\` ${norm.primaryKey.type === "integer" ? "BIGINT PRIMARY KEY" : "VARCHAR(255) PRIMARY KEY"}`;
@@ -772,7 +776,7 @@ export class MysqlDriver implements Driver {
           .join(",\n");
 
         const tsDefs = norm.timestamps !== false ? ',\n          `created_at` BIGINT NOT NULL,\n          `updated_at` BIGINT NOT NULL' : '';
-        const expIdx = safeIndexName(`idx_${physical}_expires`);
+        const expIdx = sharedSafeIndexName(`idx_${physical}_expires`, 64);
         await conn.query(`
           CREATE TABLE IF NOT EXISTS \`${physical}\` (
             ${pkSql},
@@ -783,25 +787,26 @@ export class MysqlDriver implements Driver {
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
         `);
 
-        await conn.query(
-          `INSERT IGNORE INTO \`kvdb_schema_registry\` (\`logical_name\`, \`schema_json\`) VALUES (?, ?)`,
-          [name, JSON.stringify(resolved)],
-        );
-
         for (const [column, def] of Object.entries(norm.keys)) {
           if (def.index) {
             const idxOpts = typeof def.index === "object" ? def.index : {};
             const rawIdxName = idxOpts.name ?? `${physical}_${column}_idx`;
-            const idxName = safeIndexName(rawIdxName);
-            await this.createIndexIfNotExists(physical, idxName, [column], Boolean(idxOpts.unique));
+            const idxName = sharedSafeIndexName(rawIdxName, 64);
+            await this.createIndexIfNotExists(conn, physical, idxName, [column], Boolean(idxOpts.unique));
           }
         }
 
         for (const index of norm.indexes) {
           const rawIdxName = index.name ?? `${physical}_${index.keys.join("_")}_idx`;
-          const idxName = safeIndexName(rawIdxName);
-          await this.createIndexIfNotExists(physical, idxName, index.keys, Boolean(index.unique));
+          const idxName = sharedSafeIndexName(rawIdxName, 64);
+          await this.createIndexIfNotExists(conn, physical, idxName, index.keys, Boolean(index.unique));
         }
+
+        // Register only after table and all indexes exist so failed DDL never registers an incomplete table.
+        await conn.query(
+          `INSERT IGNORE INTO \`kvdb_schema_registry\` (\`logical_name\`, \`schema_json\`) VALUES (?, ?)`,
+          [name, JSON.stringify(resolved)],
+        );
       }
 
       return new MysqlSchemaTable(this.pool, physical, name, resolved, this.useRowAlias, this.txContext);
@@ -814,12 +819,12 @@ export class MysqlDriver implements Driver {
   }
 
   async dropSchemaTable(name: string): Promise<void> {
-    const physical = schemaTableName(name);
+    const physical = sharedSchemaTableName(name, 36);
     await this.pool.query(`DROP TABLE IF EXISTS \`${physical}\``);
     try {
       await this.pool.query(`DELETE FROM \`kvdb_schema_registry\` WHERE \`logical_name\` = ?`, [name]);
-    } catch {
-      // Ignore
+    } catch (err) {
+      if (!isTableMissingError(err)) throw err;
     }
   }
 
@@ -834,6 +839,7 @@ export class MysqlDriver implements Driver {
   }
 
   private async createIndexIfNotExists(
+    exec: Pick<Pool, "query">,
     table: string,
     idxName: string,
     columns: string[],
@@ -841,24 +847,16 @@ export class MysqlDriver implements Driver {
   ): Promise<void> {
     try {
       const colList = columns.map((c) => `\`${c}\``).join(", ");
-      await this.pool.query(
+      await exec.query(
         `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${table}\` (${colList})`,
       );
     } catch (err: any) {
       // Ignore if index already exists
-      if (!String(err?.message).includes("Duplicate key name")) {
+      if (err?.errno !== 1061 && !String(err?.message).includes("Duplicate key name")) {
         throw err;
       }
     }
   }
-}
-
-function schemaTableName(name: string): string {
-  return sharedSchemaTableName(name, 36);
-}
-
-function safeIndexName(raw: string): string {
-  return sharedSafeIndexName(raw, 64);
 }
 
 /** MySQL 8.0.20+ supports `AS new_row` row aliases (avoiding Warning 1287 on VALUES()); MariaDB does not. */

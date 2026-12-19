@@ -6,15 +6,35 @@ import { serializeFast } from "../core/serializer.js";
 import { KvdbQueryError } from "../core/errors.js";
 
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_SELECT_PATHS = 65;
+const MAX_SELECT_PATHS = 64;
+const MAX_ARRAY_INDEX = 10_000;
 
 /** Parse and validate an array of dotted field paths for query projection (`select`). */
 export function parseSelectPaths(select?: string[]): FieldPath[] | undefined {
   if (!select || select.length === 0) return undefined;
-  if (select.length > MAX_SELECT_PATHS) {
-    throw new KvdbQueryError(`Too many select paths (${select.length}); maximum allowed is 64`);
+  const isSoftDeleteAppend =
+    select.length === MAX_SELECT_PATHS + 1 &&
+    select[MAX_SELECT_PATHS] === "_deletedAt" &&
+    !select.slice(0, MAX_SELECT_PATHS).includes("_deletedAt");
+  if (select.length > MAX_SELECT_PATHS && !isSoftDeleteAppend) {
+    throw new KvdbQueryError(
+      `Too many select paths (${select.length}); maximum allowed is ${MAX_SELECT_PATHS}`,
+    );
   }
-  return select.map((field) => parsePath(field));
+  return select.map((field) => {
+    const path = parsePath(field);
+    for (const seg of path.segments) {
+      if (
+        "index" in seg &&
+        (!Number.isSafeInteger(seg.index) || seg.index < 0 || seg.index > MAX_ARRAY_INDEX)
+      ) {
+        throw new KvdbQueryError(
+          `Array index ${seg.index} out of allowed projection range [0, ${MAX_ARRAY_INDEX}] in select path "${field}"`,
+        );
+      }
+    }
+    return path;
+  });
 }
 
 function cloneProjectedContainer(value: unknown): unknown {
@@ -45,6 +65,14 @@ export function setProjectedValue(
     } else {
       const nextSeg = path.segments[i + 1]!;
       if (!("key" in nextSeg)) {
+        // Guard against negative or huge sparse array indices
+        if (
+          !Number.isSafeInteger(nextSeg.index) ||
+          nextSeg.index < 0 ||
+          nextSeg.index > MAX_ARRAY_INDEX
+        ) {
+          break;
+        }
         // Array element projection: place at requested index or preserve existing array slot
         if (!Array.isArray(dst[k])) {
           dst[k] = [];
@@ -123,17 +151,31 @@ export function reconstructProjectedValueJson(
   rawProjection: unknown,
   selectPaths: FieldPath[],
 ): string {
-  const arr =
-    typeof rawProjection === "string"
-      ? (JSON.parse(rawProjection) as unknown[])
-      : (rawProjection as unknown[]);
+  let arr: unknown;
+  if (typeof rawProjection === "string") {
+    try {
+      arr = JSON.parse(rawProjection);
+    } catch {
+      throw new KvdbQueryError("Invalid JSON in projected query row");
+    }
+  } else {
+    arr = rawProjection;
+  }
   if (!Array.isArray(arr) || arr.length < 2) {
     return "{}";
   }
   const isObject = Boolean(arr[0]);
   if (!isObject) {
     const rawNonObj = arr[1];
-    return typeof rawNonObj === "string" ? rawNonObj : serializeFast(rawNonObj);
+    if (typeof rawNonObj === "string") {
+      try {
+        JSON.parse(rawNonObj);
+        return rawNonObj;
+      } catch {
+        return serializeFast(rawNonObj);
+      }
+    }
+    return serializeFast(rawNonObj);
   }
   const out: Record<string, unknown> = {};
   for (let i = 0; i < selectPaths.length; i++) {

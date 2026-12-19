@@ -142,6 +142,7 @@ export class MetricsCollector {
 
   private emit(event: MetricEvent): void {
     if (
+      event.type !== "lock" &&
       this.slowQueryHandler &&
       this.slowQueryThresholdMs !== undefined &&
       event.durationMs >= this.slowQueryThresholdMs

@@ -9,7 +9,13 @@
 import type { CompareOp, FieldPath, QueryNode, SortSpec, SortValueType } from "./ast.js";
 import type { JsonValue } from "../types/json.js";
 import { KvdbQueryError } from "../core/errors.js";
-import { escapeSqlLike } from "../drivers/shared/schema-helpers.js";
+
+/** Escape LIKE wildcards (`escapeChar`, `%`, `_`) so text matches literally with `ESCAPE '<escapeChar>'`. */
+export function escapeSqlLike(prefix: string, escapeChar = "\\"): string {
+  const escapedChar = escapeChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`[${escapedChar}%_]`, "g");
+  return prefix.replace(pattern, (char) => `${escapeChar}${char}`);
+}
 
 export interface SqlFragment {
   sql: string;
@@ -132,35 +138,47 @@ function compileCompare(
     const groups = new Map<string, JsonValue[]>();
     for (const item of nonNull) {
       const t = typeof item;
+      if (t !== "string" && t !== "number" && t !== "boolean") {
+        throw new KvdbQueryError(
+          `${op} does not support object or array operands on SQL backends at "${path.source}"`,
+        );
+      }
       const list = groups.get(t);
       if (list) list.push(item);
       else groups.set(t, [item]);
     }
+    const hasMultipleGroups = groups.size > 1;
     if (op === "$in") {
       const parts: string[] = [];
       if (hasNull) {
         parts.push(`${dialect.scalarAt(path)} IS NULL`);
       }
-      for (const group of groups.values()) {
+      for (const [groupType, group] of groups.entries()) {
         const left = dialect.scalarAt(path, group[0]);
         const placeholders = group.map((item) => bind(dialect, params, item)).join(", ");
-        parts.push(`${left} IN (${placeholders})`);
+        const expr =
+          groupType === "string" && dialect.isString && hasMultipleGroups
+            ? `(${dialect.isString(path)} AND ${left} IN (${placeholders}))`
+            : `${left} IN (${placeholders})`;
+        parts.push(expr);
       }
       return parts.length === 1 ? parts[0]! : `(${parts.join(" OR ")})`;
     }
-    // Mongo $nin matches absent/null fields unless null itself is in the excluded list
+    // Mongo $nin matches absent/null fields unless null itself is in the excluded list.
+    // Within each typed branch, a NULL typed-cast means the value is a different non-null
+    // JSON type (not excluded by this branch); top-level IS NOT NULL already excludes null/missing.
     const parts: string[] = [];
     if (hasNull) {
       parts.push(`${dialect.scalarAt(path)} IS NOT NULL`);
     }
-    for (const group of groups.values()) {
+    for (const [groupType, group] of groups.entries()) {
       const left = dialect.scalarAt(path, group[0]);
       const placeholders = group.map((item) => bind(dialect, params, item)).join(", ");
-      parts.push(
-        hasNull
-          ? `(${left} IS NOT NULL AND ${left} NOT IN (${placeholders}))`
-          : `(${left} IS NULL OR ${left} NOT IN (${placeholders}))`,
-      );
+      const notStringGuard =
+        groupType === "string" && dialect.isString && hasMultipleGroups
+          ? `NOT (${dialect.isString(path)}) OR `
+          : "";
+      parts.push(`(${left} IS NULL OR ${notStringGuard}${left} NOT IN (${placeholders}))`);
     }
     return parts.length === 1 ? parts[0]! : `(${parts.join(" AND ")})`;
   }
@@ -170,6 +188,11 @@ function compileCompare(
   if (op === "$ne") {
     if (value === null || value === undefined) {
       return `${left} IS NOT NULL`;
+    }
+    if (typeof value === "object") {
+      throw new KvdbQueryError(
+        `$ne does not support object or array operands on SQL backends at "${path.source}"`,
+      );
     }
     // Mongo $ne also matches when the field is absent/null.
     return `(${left} IS NULL OR ${left} <> ${bind(dialect, params, value)})`;

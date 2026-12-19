@@ -12,9 +12,11 @@ import type { JsonValue } from "../../types/json.js";
 
 export class MysqlDialect implements SqlDialect {
   private readonly column: string;
+  private readonly columnTypes?: ReadonlyMap<string, string>;
 
-  constructor(column: string = "value") {
+  constructor(column: string = "value", columnTypes?: ReadonlyMap<string, string>) {
     this.column = column === "value" ? "`value`" : quoteIdentifier(column);
+    this.columnTypes = columnTypes;
   }
 
   scalarAt(path: FieldPath, valueHint?: JsonValue): string {
@@ -58,7 +60,14 @@ export class MysqlDialect implements SqlDialect {
 
   isString(path: FieldPath): string {
     if (path.sourceKind === "column" && path.segments.length === 0) {
-      return `${quoteIdentifier(path.source)} IS NOT NULL`;
+      const col = quoteIdentifier(path.source);
+      const colType = this.columnTypes?.get(path.source);
+      if (colType !== undefined) {
+        if (colType === "string") return `${col} IS NOT NULL`;
+        if (colType === "json") return `JSON_TYPE(CAST(${col} AS JSON)) = 'STRING'`;
+        return "1 = 0";
+      }
+      return `${col} IS NOT NULL`;
     }
     const sourceCol = path.sourceKind === "column" ? quoteIdentifier(path.source) : this.column;
     return `JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jsonPath(path)}')) = 'STRING'`;
