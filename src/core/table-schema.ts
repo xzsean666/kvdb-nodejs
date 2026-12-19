@@ -392,6 +392,7 @@ export function resolveSchemaKeysForSet(
   value: unknown,
   explicitKeys?: Record<string, unknown>,
   autoSync: boolean = true,
+  fallbackValue?: unknown,
 ): Record<string, unknown> | undefined {
   if (!autoSync) return explicitKeys;
   const extractors = getKeyExtractors(schema);
@@ -405,7 +406,10 @@ export function resolveSchemaKeysForSet(
     if (explicitKeys && Object.hasOwn(explicitKeys, ext.name)) {
       continue;
     }
-    const extracted = readExtractPath(value, ext.segments);
+    let extracted = readExtractPath(value, ext.segments);
+    if (extracted === undefined && fallbackValue !== undefined && fallbackValue !== value) {
+      extracted = readExtractPath(fallbackValue, ext.segments);
+    }
     if (extracted !== undefined) {
       out[ext.name] = extracted;
       hasAny = true;

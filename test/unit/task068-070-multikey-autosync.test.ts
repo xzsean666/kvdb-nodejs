@@ -200,4 +200,65 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
       KvdbConflictError,
     );
   });
+
+  it("preserves plaintext auto-extracted search keys when a beforeWrite hook encrypts/wraps payload and guards NaN options", async () => {
+    const schema = defineSchema({
+      keys: {
+        role: { type: "string", index: true },
+      },
+    });
+
+    const db = KVDB.open({
+      driver: "sqlite",
+      url: ":memory:",
+      plugins: [
+        {
+          name: "encrypt-wrap",
+          setup(ctx) {
+            ctx.on("beforeWrite", (payload) => ({
+              ...payload,
+              value: { __enc: Buffer.from(JSON.stringify(payload.value)).toString("base64") } as any,
+            }));
+            ctx.on("afterRead", (payload) => {
+              if (
+                payload.value &&
+                typeof payload.value === "object" &&
+                "__enc" in (payload.value as any)
+              ) {
+                return {
+                  ...payload,
+                  value: JSON.parse(
+                    Buffer.from(String((payload.value as any).__enc), "base64").toString("utf8"),
+                  ),
+                };
+              }
+              return payload;
+            });
+          },
+        },
+      ],
+    });
+    dbs.push(db);
+
+    const secrets = db.schemaTable<{ role: string; secret: string }>("secrets", schema);
+    await secrets.set("s1", { role: "admin", secret: "top-secret" });
+    await secrets.setMany([{ key: "s2", value: { role: "member", secret: "hidden" } }]);
+
+    const found = await secrets.findOne({ where: { role: "admin" } });
+    expect(found?.key).toBe("s1");
+    expect(found?.value).toEqual({ role: "admin", secret: "top-secret" });
+
+    // NaN concurrency / batchSize must fall back cleanly instead of stalling or dropping work
+    const plainDb = KVDB.open(":memory:");
+    dbs.push(plainDb);
+    const plain = plainDb.schemaTable<{ role: string; secret: string }>("plain_nan", schema);
+    await plain.set("p1", { role: "user", secret: "v1" });
+    const res = await plain.updateMany(
+      [{ key: "p1", patch: { secret: "rotated" } }],
+      { concurrency: Number.NaN },
+    );
+    expect(res[0]?.secret).toBe("rotated");
+    expect(await plain.updateWhere({ role: "user" }, (c) => ({ ...c, secret: "batch-ok" }), { batchSize: Number.NaN })).toBe(1);
+    expect((await plain.get("p1"))?.secret).toBe("batch-ok");
+  });
 });

@@ -482,7 +482,7 @@ export class Table<
       const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
       const autoSync = options.autoSyncKeys !== false;
       const resolvedKeys = this.deps.schema
-        ? resolveSchemaKeysForSet(this.deps.schema, before.value, explicitKeys, autoSync)
+        ? resolveSchemaKeysForSet(this.deps.schema, before.value, explicitKeys, autoSync, value)
         : explicitKeys;
       if (this.deps.schema) {
         validateColumnValues(this.deps.schema, resolvedKeys);
@@ -511,6 +511,7 @@ export class Table<
         before.value,
         explicitKeys,
         options.autoSyncKeys !== false,
+        value,
       );
       const columns = validateColumnValues(schema.schema, resolvedKeys);
       await schema.setRecord(key, serializeFast(before.value), columns, before.ttlMs);
@@ -1291,13 +1292,14 @@ export class Table<
     const schema = await this.schemaDriver();
     const isSchema = Boolean(schema);
     if (schema) {
-      const recordsToSet = effectiveItems.map((item) => {
+      const recordsToSet = effectiveItems.map((item, idx) => {
         const explicitKeys = (item.keys ?? item.columns) as Record<string, unknown> | undefined;
         const resolvedKeys = resolveSchemaKeysForSet(
           schema.schema,
           item.value,
           explicitKeys,
           item.autoSyncKeys !== false,
+          items[idx]!.value,
         );
         return {
           key: item.key,
@@ -1831,14 +1833,14 @@ export class Table<
    * Atomically set a key only if it does not currently exist (or is expired/soft-deleted).
    * Returns `true` if inserted, `false` if an existing entry already exists.
    */
-  async setIfAbsent(
+  private async trySetIfAbsent(
     key: string | number,
     value: Value,
     options: SetOptions<Columns> = {},
-  ): Promise<boolean> {
+  ): Promise<{ inserted: boolean; value?: Value }> {
     assertPrimitiveKey(key);
     try {
-      await this.update(
+      const written = await this.update(
         key,
         (curr) => {
           if (curr !== undefined) {
@@ -1848,13 +1850,26 @@ export class Table<
         },
         { ...options, upsert: true },
       );
-      return true;
+      return { inserted: true, value: written };
     } catch (err: any) {
       if (err?.message === "__KVDB_SET_IF_ABSENT_EXISTS__") {
-        return false;
+        return { inserted: false };
       }
       throw err;
     }
+  }
+
+  /**
+   * Atomically set a key only if it does not currently exist (or is expired/soft-deleted).
+   * Returns `true` if inserted, `false` if an existing entry already exists.
+   */
+  async setIfAbsent(
+    key: string | number,
+    value: Value,
+    options: SetOptions<Columns> = {},
+  ): Promise<boolean> {
+    const res = await this.trySetIfAbsent(key, value, options);
+    return res.inserted;
   }
 
   /**
@@ -1895,21 +1910,28 @@ export class Table<
     }
 
     const { key: _ignoredKey, ...setOpts } = options;
-    const inserted = await this.setIfAbsent(targetKey, value, setOpts);
-    if (!inserted) {
+    const outcome = await this.trySetIfAbsent(targetKey, value, setOpts);
+    if (!outcome.inserted) {
       throw new KvdbConflictError(
         `Key "${String(targetKey)}" already exists in table "${this.namespace}"`,
       );
     }
 
+    const finalVal = outcome.value as Value;
     const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
     const cols = activeSchema
       ? (validateColumnValues(
           activeSchema,
-          resolveSchemaKeysForSet(activeSchema, value, explicitKeys, options.autoSyncKeys !== false),
+          resolveSchemaKeysForSet(
+            activeSchema,
+            finalVal,
+            explicitKeys,
+            options.autoSyncKeys !== false,
+            value,
+          ),
         ) as Partial<Columns>)
       : ({} as Partial<Columns>);
-    return { key: targetKey, value, columns: cols };
+    return { key: targetKey, value: finalVal, columns: cols };
   }
 
   /**
@@ -1935,7 +1957,11 @@ export class Table<
     options: { concurrency?: number } = {},
   ): Promise<Value[]> {
     if (updates.length === 0) return [];
-    const concurrency = Math.max(1, Math.min(32, Math.floor(options.concurrency ?? 8)));
+    const rawConc =
+      options.concurrency !== undefined && Number.isFinite(options.concurrency)
+        ? Math.floor(options.concurrency)
+        : 8;
+    const concurrency = Math.max(1, Math.min(32, rawConc));
     const results: Value[] = new Array(updates.length);
     let nextIdx = 0;
 
@@ -1961,7 +1987,11 @@ export class Table<
     options: { limit?: number; batchSize?: number; columns?: Record<string, unknown>; includeDeleted?: boolean } = {},
   ): Promise<number> {
     const start = performance.now();
-    const batchSize = Math.max(1, Math.min(500, Math.floor(options.batchSize ?? 100)));
+    const rawBatch =
+      options.batchSize !== undefined && Number.isFinite(options.batchSize)
+        ? Math.floor(options.batchSize)
+        : 100;
+    const batchSize = Math.max(1, Math.min(500, rawBatch));
     let updatedCount = 0;
     const keys: string[] = [];
 
@@ -2010,7 +2040,11 @@ export class Table<
     options: { limit?: number; batchSize?: number; columns?: Record<string, unknown>; hard?: boolean } = {},
   ): Promise<number> {
     const start = performance.now();
-    const batchSize = Math.max(1, Math.min(500, Math.floor(options.batchSize ?? 200)));
+    const rawBatch =
+      options.batchSize !== undefined && Number.isFinite(options.batchSize)
+        ? Math.floor(options.batchSize)
+        : 200;
+    const batchSize = Math.max(1, Math.min(500, rawBatch));
     const targetKeys: string[] = [];
     const minimalSelect = !this.deps.hooks.has("afterRead")
       ? this.softDeleteEnabled
