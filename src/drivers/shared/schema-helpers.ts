@@ -27,12 +27,7 @@ export function safeIndexName(raw: string, maxLen = 63): string {
   return `idx_${hash}_${raw.slice(0, Math.max(16, maxLen - hash.length - 5))}`;
 }
 
-/** Escape LIKE wildcards (`escapeChar`, `%`, `_`) so prefixes match literally with `ESCAPE '<escapeChar>'`. */
-export function escapeSqlLike(prefix: string, escapeChar = "\\"): string {
-  const escapedChar = escapeChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`[${escapedChar}%_]`, "g");
-  return prefix.replace(pattern, (char) => `${escapeChar}${char}`);
-}
+export { escapeSqlLike } from "../../query/compiler.js";
 
 export function validateQueryColumns(node: QueryNode, schema: TableSchema): void {
   const norm = normalizeTableSchema(schema);

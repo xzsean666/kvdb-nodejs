@@ -381,20 +381,24 @@ export async function runIncrement<Value, Columns extends Record<string, unknown
 
   await host.update(
     key,
-    (curr: any) => {
+    (curr: Value) => {
       if (pathSegments && pathSegments.length > 0) {
-        const obj = curr && typeof curr === "object" && !Array.isArray(curr) ? { ...curr } : {};
-        let target = obj;
+        const obj: Record<string, unknown> =
+          curr && typeof curr === "object" && !Array.isArray(curr)
+            ? { ...(curr as Record<string, unknown>) }
+            : {};
+        let target: Record<string, unknown> = obj;
         for (let i = 0; i < pathSegments.length - 1; i++) {
           const seg = pathSegments[i]!;
           const existing = target[seg];
-          target[seg] =
+          const next: Record<string, unknown> =
             !existing || typeof existing !== "object"
               ? {}
               : Array.isArray(existing)
-                ? [...existing]
-                : { ...existing };
-          target = target[seg];
+                ? ([...existing] as unknown as Record<string, unknown>)
+                : { ...(existing as Record<string, unknown>) };
+          target[seg] = next;
+          target = next;
         }
         const lastSeg = pathSegments[pathSegments.length - 1]!;
         finalValue = toNum(target[lastSeg]) + amount;
@@ -404,7 +408,7 @@ export async function runIncrement<Value, Columns extends Record<string, unknown
       finalValue = (curr === undefined ? initial : toNum(curr)) + amount;
       return finalValue as unknown as Value;
     },
-    { upsert: true, ttlMs: options.ttlMs, default: (options.path ? {} : initial) as any },
+    { upsert: true, ttlMs: options.ttlMs, default: (options.path ? {} : initial) as unknown as Value },
   );
 
   return finalValue;

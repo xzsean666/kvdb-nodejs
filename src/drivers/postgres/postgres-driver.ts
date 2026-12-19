@@ -38,11 +38,11 @@ import type {
 } from "../../core/table-schema.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
-  buildSingleSortKeysetClause,
   escapeSqlLike as escapeLike,
   safeIndexName,
   schemaTableName,
 } from "../shared/schema-helpers.js";
+import { streamSqlCursor } from "../shared/sql-cursor.js";
 import { PostgresSchemaTable, pgType, pgDefault } from "./postgres-schema-table.js";
 
 
@@ -477,133 +477,35 @@ export class PostgresDriver implements Driver {
     options: FindOptions = {},
     keyPrefix?: string,
   ): AsyncGenerator<KVEntry> {
-    const compiled = compileWhere(where, this.dialect);
-    const baseParams: unknown[] = [...compiled.params];
-    const nowIndex = baseParams.push(Date.now());
     const selectPaths = parseSelectPaths(options.select);
     const valueSelect = selectPaths
       ? `${this.dialect.selectValueExpr(selectPaths)} AS "_proj"`
       : `"value"`;
-    let baseSql = `SELECT "key", ${valueSelect} FROM "${this.table}"
-       WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIndex}) AND (${compiled.sql})`;
-    if (keyPrefix) {
-      baseSql += ` AND "key" LIKE $${baseParams.push(`${escapeLike(keyPrefix, "|")}%`)} ESCAPE '|'`;
-    }
-    const hasCustomSort = Boolean(options.sort && options.sort.length > 0);
-    const batchSize = 500;
-    const startOffset = options.offset ?? 0;
-    const maxTotal = options.limit ?? Infinity;
-    let yielded = 0;
-
-    if (!hasCustomSort) {
-      let lastKey: string | undefined;
-      let firstBatch = true;
-      while (yielded < maxTotal) {
-        const fetchSize = Math.min(batchSize, maxTotal - yielded);
-        const params = [...baseParams];
-        let sql = baseSql;
-        if (lastKey !== undefined) {
-          sql += ` AND "key" > $${params.push(lastKey)}`;
-        }
-        sql += ` ORDER BY "key" ASC LIMIT $${params.push(fetchSize)}`;
-        if (firstBatch && startOffset > 0) {
-          sql += ` OFFSET $${params.push(startOffset)}`;
-        }
-        firstBatch = false;
-        const result = await this.queryable.query<{ key: string; value?: string; _proj?: unknown }>(sql, params);
-        if (result.rows.length === 0) break;
-        for (const row of result.rows) {
-          yield {
-            key: row.key,
-            value: selectPaths
-              ? reconstructProjectedValueJson(row._proj, selectPaths)
-              : (row.value as string),
-          };
-          lastKey = row.key;
-          yielded++;
-        }
-        if (result.rows.length < fetchSize) break;
-      }
-      return;
-    }
-
-    if (options.sort!.length === 1 && startOffset === 0) {
-      const spec = options.sort![0]!;
-      const target = this.dialect.sortTarget(spec.path, spec.type);
-      const sortExpr = target.expr;
-      const dirSql = spec.direction === "desc" ? "DESC" : "ASC";
-      const baseCursorSql = `SELECT "key", ${valueSelect}, (${sortExpr}) AS "_sort_val" FROM "${this.table}"
-       WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIndex}) AND (${compiled.sql})`;
-      const withPrefixSql = keyPrefix
-        ? `${baseCursorSql} AND "key" LIKE $${baseParams.length} ESCAPE '|'`
-        : baseCursorSql;
-      let hasCursor = false;
-      let lastSortVal: unknown;
-      let lastKey: string = "";
-
-      while (yielded < maxTotal) {
-        const fetchSize = Math.min(batchSize, maxTotal - yielded);
-        const params = [...baseParams];
-        let sql = withPrefixSql;
-        if (hasCursor) {
-          const pred = buildSingleSortKeysetClause({
-            dialect: "postgres",
-            sortExpr,
-            pkExpr: `"key"`,
-            direction: spec.direction,
-            lastSortVal,
-            lastPk: lastKey,
-            params,
-            wrapSortParam: target.wrapParam,
-            formatSortParam: target.formatParam,
-          });
-          sql += ` AND ${pred}`;
-        }
-        sql += ` ORDER BY (${sortExpr}) ${dirSql}, "key" ASC LIMIT $${params.push(fetchSize)}`;
-        const result = await this.queryable.query<{
-          key: string;
-          value?: string;
-          _proj?: unknown;
-          _sort_val?: unknown;
-        }>(sql, params);
-        if (result.rows.length === 0) break;
-        for (const row of result.rows) {
-          yield {
-            key: row.key,
-            value: selectPaths
-              ? reconstructProjectedValueJson(row._proj, selectPaths)
-              : (row.value as string),
-          };
-          lastSortVal = row._sort_val;
-          lastKey = row.key;
-          hasCursor = true;
-          yielded++;
-        }
-        if (result.rows.length < fetchSize) break;
-      }
-      return;
-    }
-
-    const orderBy = compileOrderBy(options.sort!, this.dialect);
-    let offset = startOffset;
-    while (yielded < maxTotal) {
-      const fetchSize = Math.min(batchSize, maxTotal - yielded);
-      const params = [...baseParams, fetchSize, offset];
-      const sql = `${baseSql} ORDER BY ${orderBy} LIMIT $${baseParams.length + 1} OFFSET $${baseParams.length + 2}`;
-      const result = await this.queryable.query<{ key: string; value?: string; _proj?: unknown }>(sql, params);
-      if (result.rows.length === 0) break;
-      for (const row of result.rows) {
-        yield {
-          key: row.key,
-          value: selectPaths
-            ? reconstructProjectedValueJson(row._proj, selectPaths)
-            : (row.value as string),
-        };
-        yielded++;
-      }
-      if (result.rows.length < fetchSize) break;
-      offset += result.rows.length;
-    }
+    yield* streamSqlCursor<Record<string, unknown>, KVEntry>({
+      dialectName: "postgres",
+      dialect: this.dialect,
+      selectCols: `"key", ${valueSelect}`,
+      tableRef: `"${this.table}"`,
+      pkExpr: `"key"`,
+      where,
+      options,
+      prefixFilter: keyPrefix
+        ? { columnExpr: `"key"`, likePattern: `${escapeLike(keyPrefix, "|")}%` }
+        : undefined,
+      likeEscapeClause: "ESCAPE '|'",
+      quoteIdent: (ident) => `"${ident}"`,
+      queryRows: async (sql, params) => {
+        const result = await this.queryable.query<Record<string, unknown>>(sql, params);
+        return result.rows;
+      },
+      extractPk: (row) => row.key as string,
+      mapRow: (row) => ({
+        key: row.key as string,
+        value: selectPaths
+          ? reconstructProjectedValueJson(row._proj, selectPaths)
+          : (row.value as string),
+      }),
+    });
   }
 
   async count(where: QueryNode, keyPrefix?: string): Promise<number> {

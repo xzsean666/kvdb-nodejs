@@ -116,13 +116,15 @@ export interface RedisDriverOptions {
   allowFlushDbWithoutPrefix?: boolean;
 }
 
-let ioredisConstructor: any;
+type RedisConstructor = new (url: string, options?: Record<string, unknown>) => Redis;
 
-async function loadRedisClass(): Promise<any> {
+let ioredisConstructor: RedisConstructor | undefined;
+
+async function loadRedisClass(): Promise<RedisConstructor> {
   if (!ioredisConstructor) {
     try {
       const mod = await import("ioredis");
-      ioredisConstructor = mod.default || mod;
+      ioredisConstructor = (mod.default || mod) as unknown as RedisConstructor;
     } catch {
       throw new KvdbConfigError(
         "The 'ioredis' package is required to use the Redis driver. Install it with: pnpm add ioredis",
@@ -148,7 +150,7 @@ export class RedisDriverFactory implements DriverFactory {
         maxRetriesPerRequest: 3,
         enableOfflineQueue: false,
         ...this.options.redisOptions,
-      }) as Redis;
+      });
       instance.on("error", () => {
         // Suppress unhandled error event on Redis client
       });
@@ -249,7 +251,11 @@ export class RedisDriver implements Driver {
     const out: (RawEntry | undefined)[] = [];
     for (let i = 0; i < physicalKeys.length; i += CHUNK_SIZE) {
       const chunk = physicalKeys.slice(i, i + CHUNK_SIZE);
-      const pipe = this.client.pipeline() as any;
+      const pipe = this.client.pipeline() as unknown as {
+        mget?: (keys: string[]) => unknown;
+        pttl: (key: string) => unknown;
+        exec: () => Promise<[Error | null, unknown][] | null>;
+      };
       let values: (string | null)[];
       let pttlOffset = 0;
       let results: [Error | null, unknown][] | null;

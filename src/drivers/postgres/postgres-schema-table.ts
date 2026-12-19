@@ -24,11 +24,11 @@ import type {
 } from "../../core/table-schema.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
-  buildSingleSortKeysetClause,
   formatSqlDefault,
   safeIndexName,
   validateQueryColumns,
 } from "../shared/schema-helpers.js";
+import { streamSqlCursor } from "../shared/sql-cursor.js";
 
 export type PgSchemaRowRecord = {
   key: string | number;
@@ -127,7 +127,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     const def = this.secondaryKeys[name]!;
     const resolvedVal = val === undefined ? (def.default !== undefined ? def.default : null) : val;
     if (resolvedVal === null) return null;
-    if (def.type === "json") return serialize(resolvedVal as any);
+    if (def.type === "json") return serialize(resolvedVal);
     return resolvedVal;
   }
 
@@ -340,7 +340,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
       keyValue === null || keyValue === undefined
         ? null
         : def.type === "json"
-          ? serialize(keyValue as any)
+          ? serialize(keyValue)
           : keyValue;
 
     const result = await this.queryable.query<Record<string, unknown>>(
@@ -509,10 +509,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
   ): AsyncGenerator<{ key: string | number; value: string; columns: Record<string, unknown> }> {
     validateQueryColumns(where, this.schema);
     const dialect = this.createDialect();
-    const compiled = compileWhere(where, dialect);
     const pk = this.pkName;
-    const baseParams: unknown[] = [...compiled.params];
-    const nowIdx = baseParams.push(Date.now());
     const selectPaths = parseSelectPaths(options.select);
     const selectCols = selectPaths
       ? [
@@ -521,119 +518,31 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
           `${dialect.selectValueExpr(selectPaths, "value")} AS "_proj"`,
         ].join(", ")
       : "*";
-    const baseSql = `SELECT ${selectCols} FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
-    const hasCustomSort = Boolean(options.sort && options.sort.length > 0);
-    const batchSize = 500;
-    const startOffset = options.offset ?? 0;
-    const maxTotal = options.limit ?? Infinity;
-    let yielded = 0;
-
-    if (!hasCustomSort) {
-      let lastKey: string | number | undefined;
-      let firstBatch = true;
-      while (yielded < maxTotal) {
-        const fetchSize = Math.min(batchSize, maxTotal - yielded);
-        const params = [...baseParams];
-        let sql = baseSql;
-        if (lastKey !== undefined) {
-          sql += ` AND "${pk}" > $${params.push(lastKey)}`;
-        }
-        sql += ` ORDER BY "${pk}" ASC LIMIT $${params.push(fetchSize)}`;
-        if (firstBatch && startOffset > 0) {
-          sql += ` OFFSET $${params.push(startOffset)}`;
-        }
-        firstBatch = false;
+    yield* streamSqlCursor<
+      Record<string, unknown>,
+      { key: string | number; value: string; columns: Record<string, unknown> }
+    >({
+      dialectName: "postgres",
+      dialect,
+      selectCols,
+      tableRef: `"${this.table}"`,
+      pkExpr: `"${pk}"`,
+      where,
+      options,
+      quoteIdent: (ident) => `"${ident}"`,
+      queryRows: async (sql, params) => {
         const result = await this.queryable.query<Record<string, unknown>>(sql, params);
-        if (result.rows.length === 0) break;
-        for (const row of result.rows) {
-          const parsedKey = this.parsePk(row[pk]);
-          yield {
-            key: parsedKey,
-            value: selectPaths
-              ? reconstructProjectedValueJson(row._proj, selectPaths)
-              : (row.value as string),
-            columns: this.parseColumns(row),
-          };
-          lastKey = typeof row[pk] === "bigint" ? row[pk].toString() : (row[pk] as string | number);
-          yielded++;
-        }
-        if (result.rows.length < fetchSize) break;
-      }
-      return;
-    }
-
-    if (options.sort!.length === 1 && startOffset === 0) {
-      const spec = options.sort![0]!;
-      const target = dialect.sortTarget(spec.path, spec.type);
-      const sortExpr = target.expr;
-      const dirSql = spec.direction === "desc" ? "DESC" : "ASC";
-      const cursorSelect = `${selectCols}, (${sortExpr}) AS "_sort_val"`;
-      const baseCursorSql = `SELECT ${cursorSelect} FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $${nowIdx}) AND (${compiled.sql})`;
-      let hasCursor = false;
-      let lastSortVal: unknown;
-      let lastKey: string | number = "";
-
-      while (yielded < maxTotal) {
-        const fetchSize = Math.min(batchSize, maxTotal - yielded);
-        const params = [...baseParams];
-        let sql = baseCursorSql;
-        if (hasCursor) {
-          const pred = buildSingleSortKeysetClause({
-            dialect: "postgres",
-            sortExpr,
-            pkExpr: `"${pk}"`,
-            direction: spec.direction,
-            lastSortVal,
-            lastPk: lastKey,
-            params,
-            wrapSortParam: target.wrapParam,
-            formatSortParam: target.formatParam,
-          });
-          sql += ` AND ${pred}`;
-        }
-        sql += ` ORDER BY (${sortExpr}) ${dirSql}, "${pk}" ASC LIMIT $${params.push(fetchSize)}`;
-        const result = await this.queryable.query<Record<string, unknown>>(sql, params);
-        if (result.rows.length === 0) break;
-        for (const row of result.rows) {
-          const parsedKey = this.parsePk(row[pk]);
-          yield {
-            key: parsedKey,
-            value: selectPaths
-              ? reconstructProjectedValueJson(row._proj, selectPaths)
-              : (row.value as string),
-            columns: this.parseColumns(row),
-          };
-          lastSortVal = row._sort_val;
-          lastKey = typeof row[pk] === "bigint" ? row[pk].toString() : (row[pk] as string | number);
-          hasCursor = true;
-          yielded++;
-        }
-        if (result.rows.length < fetchSize) break;
-      }
-      return;
-    }
-
-    const orderBy = compileOrderBy(options.sort!, dialect);
-    let offset = startOffset;
-    while (yielded < maxTotal) {
-      const fetchSize = Math.min(batchSize, maxTotal - yielded);
-      const params = [...baseParams, fetchSize, offset];
-      const sql = `${baseSql} ORDER BY ${orderBy} LIMIT $${baseParams.length + 1} OFFSET $${baseParams.length + 2}`;
-      const result = await this.queryable.query<Record<string, unknown>>(sql, params);
-      if (result.rows.length === 0) break;
-      for (const row of result.rows) {
-        yield {
-          key: this.parsePk(row[pk]),
-          value: selectPaths
-            ? reconstructProjectedValueJson(row._proj, selectPaths)
-            : (row.value as string),
-          columns: this.parseColumns(row),
-        };
-        yielded++;
-      }
-      if (result.rows.length < fetchSize) break;
-      offset += result.rows.length;
-    }
+        return result.rows;
+      },
+      extractPk: (row) => (typeof row[pk] === "bigint" ? row[pk].toString() : (row[pk] as string | number)),
+      mapRow: (row) => ({
+        key: this.parsePk(row[pk]),
+        value: selectPaths
+          ? reconstructProjectedValueJson(row._proj, selectPaths)
+          : (row.value as string),
+        columns: this.parseColumns(row),
+      }),
+    });
   }
 
   async count(where: QueryNode): Promise<number> {

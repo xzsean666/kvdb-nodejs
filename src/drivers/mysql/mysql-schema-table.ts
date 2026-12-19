@@ -24,11 +24,13 @@ import { compareKeysDeterministic } from "../../core/batcher.js";
 import { serialize, deserialize, stableStringify } from "../../core/serializer.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
-  buildSingleSortKeysetClause,
   formatSqlDefault,
   safeIndexName as sharedSafeIndexName,
   validateQueryColumns,
 } from "../shared/schema-helpers.js";
+import { streamSqlCursor } from "../shared/sql-cursor.js";
+
+type MysqlErrorLike = { code?: string; errno?: number; message?: string };
 
 export type MysqlSchemaRowRecord = {
   key: string | number;
@@ -432,10 +434,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
   }> {
     validateQueryColumns(where, this.schema);
     const dialect = this.buildDialect();
-    const compiled = compileWhere(where, dialect);
     const pk = this.pkName;
-    const baseParams: unknown[] = [Date.now(), ...compiled.params];
-    const baseWhere = `(\`expires_at\` IS NULL OR \`expires_at\` > ?) AND (${compiled.sql})`;
     const selectPaths = parseSelectPaths(options.select);
     const selectCols = selectPaths
       ? [
@@ -444,123 +443,31 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
           `${dialect.selectValueExpr(selectPaths, "value")} AS \`_proj\``,
         ].join(", ")
       : "*";
-
-    const hasCustomSort = Boolean(options.sort && options.sort.length > 0);
-    const batchSize = 500;
-    const startOffset = options.offset ?? 0;
-    const maxTotal = options.limit ?? Infinity;
-    let yielded = 0;
-
-    if (!hasCustomSort) {
-      let lastKey: string | number | undefined;
-      let firstBatch = true;
-      while (yielded < maxTotal) {
-        const fetchSize = Math.min(batchSize, maxTotal - yielded);
-        const params = [...baseParams];
-        let sql = `SELECT ${selectCols} FROM \`${this.table}\` WHERE ${baseWhere}`;
-        if (lastKey !== undefined) {
-          sql += ` AND \`${pk}\` > ?`;
-          params.push(lastKey);
-        }
-        sql += ` ORDER BY \`${pk}\` ASC LIMIT ?`;
-        params.push(fetchSize);
-        if (firstBatch && startOffset > 0) {
-          sql += ` OFFSET ?`;
-          params.push(startOffset);
-        }
-        firstBatch = false;
+    yield* streamSqlCursor<
+      RowDataPacket,
+      { key: string | number; value: string; columns: Record<string, unknown> }
+    >({
+      dialectName: "mysql",
+      dialect,
+      selectCols,
+      tableRef: `\`${this.table}\``,
+      pkExpr: `\`${pk}\``,
+      where,
+      options,
+      quoteIdent: (ident) => `\`${ident}\``,
+      queryRows: async (sql, params) => {
         const [rows] = await this.queryable.query<RowDataPacket[]>(sql, params);
-        if (rows.length === 0) break;
-        for (const row of rows) {
-          const parsedKey = this.parsePk(row[pk]);
-          yield {
-            key: parsedKey,
-            value: selectPaths
-              ? reconstructProjectedValueJson(row._proj, selectPaths)
-              : (row.value as string),
-            columns: this.parseColumns(row as Record<string, unknown>),
-          };
-          lastKey = parsedKey;
-          yielded++;
-        }
-        if (rows.length < fetchSize) break;
-      }
-      return;
-    }
-
-    if (options.sort!.length === 1 && startOffset === 0) {
-      const spec = options.sort![0]!;
-      const target = dialect.sortTarget(spec.path, spec.type);
-      const sortExpr = target.expr;
-      const dirSql = spec.direction === "desc" ? "DESC" : "ASC";
-      let hasCursor = false;
-      let lastSortVal: unknown;
-      let lastKey: string | number = "";
-
-      while (yielded < maxTotal) {
-        const fetchSize = Math.min(batchSize, maxTotal - yielded);
-        const params = [...baseParams];
-        let sql = `SELECT ${selectCols}, (${sortExpr}) AS \`_sort_val\` FROM \`${this.table}\` WHERE ${baseWhere}`;
-        if (hasCursor) {
-          sql += ` AND ${buildSingleSortKeysetClause({
-            dialect: "mysql",
-            sortExpr,
-            pkExpr: `\`${pk}\``,
-            direction: spec.direction,
-            lastSortVal,
-            lastPk: lastKey,
-            params,
-            wrapSortParam: target.wrapParam,
-            formatSortParam: target.formatParam,
-          })}`;
-        }
-        sql += ` ORDER BY (${sortExpr}) ${dirSql}, \`${pk}\` ASC LIMIT ?`;
-        params.push(fetchSize);
-        const [rows] = await this.queryable.query<RowDataPacket[]>(sql, params);
-        if (rows.length === 0) break;
-        for (const row of rows) {
-          const parsedKey = this.parsePk(row[pk]);
-          yield {
-            key: parsedKey,
-            value: selectPaths
-              ? reconstructProjectedValueJson(row._proj, selectPaths)
-              : (row.value as string),
-            columns: this.parseColumns(row as Record<string, unknown>),
-          };
-          lastSortVal = row._sort_val;
-          lastKey = parsedKey;
-          hasCursor = true;
-          yielded++;
-        }
-        if (rows.length < fetchSize) break;
-      }
-      return;
-    }
-
-    const orderBy = compileOrderBy(options.sort!, dialect);
-    let offset = startOffset;
-    while (yielded < maxTotal) {
-      const fetchSize = Math.min(batchSize, maxTotal - yielded);
-      const sql = `SELECT ${selectCols} FROM \`${this.table}\` WHERE ${baseWhere} ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
-      const [rows] = await this.queryable.query<RowDataPacket[]>(sql, [
-        ...baseParams,
-        fetchSize,
-        offset,
-      ]);
-      if (rows.length === 0) break;
-      for (const row of rows) {
-        yield {
-          key: this.parsePk(row[pk]),
-          value: selectPaths
-            ? reconstructProjectedValueJson(row._proj, selectPaths)
-            : (row.value as string),
-          columns: this.parseColumns(row as Record<string, unknown>),
-        };
-        yielded++;
-      }
-      if (rows.length < fetchSize) break;
-      offset += rows.length;
-    }
+        return rows;
+      },
+      extractPk: (row) => this.parsePk(row[pk]),
+      mapRow: (row) => ({
+        key: this.parsePk(row[pk]),
+        value: selectPaths
+          ? reconstructProjectedValueJson(row._proj, selectPaths)
+          : (row.value as string),
+        columns: this.parseColumns(row as Record<string, unknown>),
+      }),
+    });
   }
 
   async count(where: QueryNode): Promise<number> {
@@ -571,7 +478,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
 
     const sql = `SELECT COUNT(*) AS count FROM \`${this.table}\` WHERE (\`expires_at\` IS NULL OR \`expires_at\` > ?) AND (${compiled.sql})`;
     const [rows] = await this.queryable.query<RowDataPacket[]>(sql, params);
-    return Number((rows[0] as any)?.count ?? 0);
+    return Number((rows[0] as { count?: unknown } | undefined)?.count ?? 0);
   }
 
   async countByColumn(columnName: string): Promise<Record<string, number>> {
@@ -700,12 +607,13 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
           );
         });
         return;
-      } catch (err: any) {
+      } catch (err: unknown) {
+        const mysqlErr = err as MysqlErrorLike | null | undefined;
         const isRetryableConflict =
-          err?.errno === 1062 ||
-          err?.errno === 1213 ||
-          err?.code === "ER_DUP_ENTRY" ||
-          err?.code === "ER_LOCK_DEADLOCK";
+          mysqlErr?.errno === 1062 ||
+          mysqlErr?.errno === 1213 ||
+          mysqlErr?.code === "ER_DUP_ENTRY" ||
+          mysqlErr?.code === "ER_LOCK_DEADLOCK";
         if (isRetryableConflict && !this.txContext?.getStore() && attempt + 1 < MAX_INSERT_RACE_ATTEMPTS) {
           await new Promise((resolve) => setTimeout(resolve, 1 + Math.floor(Math.random() * 5)));
           continue;
@@ -728,9 +636,10 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     const colSql = `\`${name}\` ${mysqlType(definition.type)}${definition.nullable === false && !deferNotNull ? " NOT NULL" : ""}${definition.default !== undefined && definition.type !== "json" ? ` DEFAULT ${mysqlDefault(definition.default)}` : ""}`;
     try {
       await this.queryable.query(`ALTER TABLE \`${this.table}\` ADD COLUMN ${colSql}`);
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const mysqlErr = err as MysqlErrorLike | null | undefined;
       // Idempotent retry: MySQL DDL auto-commits, so a prior partial addKey() may have added the column
-      if (err?.errno !== 1060 && err?.code !== "ER_DUP_FIELDNAME") {
+      if (mysqlErr?.errno !== 1060 && mysqlErr?.code !== "ER_DUP_FIELDNAME") {
         throw err;
       }
     }
@@ -758,8 +667,13 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
         await this.queryable.query(
           `CREATE ${idxOpts.unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${this.table}\` (\`${name}\`)`,
         );
-      } catch (err: any) {
-        if (err?.errno !== 1061 && err?.code !== "ER_DUP_KEYNAME" && !String(err?.message).includes("Duplicate key name")) {
+      } catch (err: unknown) {
+        const mysqlErr = err as MysqlErrorLike | null | undefined;
+        if (
+          mysqlErr?.errno !== 1061 &&
+          mysqlErr?.code !== "ER_DUP_KEYNAME" &&
+          !String(mysqlErr?.message).includes("Duplicate key name")
+        ) {
           throw err;
         }
       }
@@ -804,7 +718,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     const finalVal = val === undefined ? (def.default ?? null) : val;
     if (finalVal === null) return null;
     if (def.type === "json") {
-      return serialize(finalVal as any);
+      return serialize(finalVal);
     }
     if (def.type === "boolean") {
       return finalVal ? 1 : 0;

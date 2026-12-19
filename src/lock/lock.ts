@@ -83,8 +83,9 @@ export class LockManager {
             { upsert: true, ttlMs },
           );
           acquired = true;
-        } catch (err: any) {
-          if (err?.message !== "__KVDB_LOCKED__") {
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : undefined;
+          if (msg !== "__KVDB_LOCKED__") {
             const isContention =
               err instanceof KvdbConnectionError && err.message.includes("write contention");
             if (!isContention) {

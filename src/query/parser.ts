@@ -13,6 +13,7 @@
 //
 // Dotted paths address nested objects; a purely-numeric segment is an array index.
 
+import type { TableSchema, MultiKeySchema } from "../core/table-schema.js";
 import type {
   CompareOp,
   FieldPath,
@@ -210,8 +211,6 @@ function parseWhereInternal(
   const children = entries.map(([key, value]) => parseEntry(key, value, depth, budget));
   return children.length === 1 ? children[0]! : { kind: "and", children };
 }
-
-import type { TableSchema, MultiKeySchema } from "../core/table-schema.js";
 
 function extractKnownColumns(schema?: TableSchema | MultiKeySchema | Set<string>): Set<string> {
   if (!schema) return new Set();

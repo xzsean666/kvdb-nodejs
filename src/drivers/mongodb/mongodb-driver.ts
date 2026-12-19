@@ -10,7 +10,7 @@
 // mongodb is an optional peer dependency, imported lazily in connect().
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { MongoClient, Db, Collection, ClientSession } from "mongodb";
+import type { MongoClient, Db, Collection, ClientSession, UpdateFilter } from "mongodb";
 import type {
   Driver,
   DriverFactory,
@@ -217,22 +217,23 @@ export class MongoDriver implements Driver {
         expiresAt: expiresAtFromTtl(next.ttlMs, now) ?? null,
       };
       if (doc === null) {
-        if (typeof (this.collection as any).insertOne === "function") {
+        if (typeof (this.collection as { insertOne?: unknown }).insertOne === "function") {
           try {
             const payload = { _id: key, ...set, _v: 1 } as KvDocument;
             if (sOpts) await this.collection.insertOne(payload, sOpts);
             else await this.collection.insertOne(payload);
             return;
-          } catch (err: any) {
-            if (err?.code === 11000 && !sOpts) {
+          } catch (err: unknown) {
+            if ((err as { code?: unknown } | null)?.code === 11000 && !sOpts) {
               continue; // Lost insert race; retry CAS loop against inserted document
             }
             throw err;
           }
         }
+        const upsertUpdate: UpdateFilter<KvDocument> = { $set: set, $inc: { _v: 1 } };
         await this.collection.updateOne(
           { _id: key },
-          { $set: set, $inc: { _v: 1 } } as any,
+          upsertUpdate,
           sOpts ? { upsert: true, ...sOpts } : { upsert: true },
         );
         return;
@@ -247,7 +248,7 @@ export class MongoDriver implements Driver {
       } else {
         casFilter._v = { $exists: false };
       }
-      const casUpdate = { $set: set, $inc: { _v: 1 } } as any;
+      const casUpdate: UpdateFilter<KvDocument> = { $set: set, $inc: { _v: 1 } };
       const result = sOpts
         ? await this.collection.updateOne(casFilter, casUpdate, sOpts)
         : await this.collection.updateOne(casFilter, casUpdate);

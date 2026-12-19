@@ -1,6 +1,6 @@
 // SQLite physical Multi-Key / SchemaTableDriver implementation (node:sqlite).
 
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import type { SchemaTableDriver, UpdateResult } from "../types.js";
 import type { MaybePromise } from "../../types/json.js";
 import type { QueryNode, FindOptions } from "../../query/ast.js";
@@ -78,7 +78,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     clearSqliteStatementCache(this.fullBatchStatements);
     clearSqliteStatementCache(this.batchStatements);
     this.closeOwnStatements();
-    (this as any).statements = undefined;
+    this.statements = undefined as unknown as typeof this.statements;
   }
 
   private getBatchStatement(kind: "get" | "delete" | "exists", size: number): StatementSync {
@@ -151,8 +151,8 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     columns: Record<string, unknown>,
     ttlMs: number | undefined,
     now: number,
-  ): Record<string, unknown> {
-    const params: Record<string, unknown> = {
+  ): Record<string, SQLInputValue> {
+    const params: Record<string, SQLInputValue> = {
       [this.pkName]: key,
       value,
       expires_at: expiresAtFromTtl(ttlMs, now) ?? null,
@@ -173,9 +173,9 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       } else if (def.type === "boolean") {
         params[name] = val ? 1 : 0;
       } else if (def.type === "json") {
-        params[name] = serialize(val as any);
+        params[name] = serialize(val);
       } else {
-        params[name] = val;
+        params[name] = val as SQLInputValue;
       }
     }
     return params;
@@ -193,7 +193,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
         return;
       }
       const params = this.buildRowParams(key, value, columns, ttlMs, Date.now());
-      this.statements.upsert.run(params as any);
+      this.statements.upsert.run(params);
     });
   }
 
@@ -219,7 +219,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       for (let i = 0; i < keys.length; i += SQLITE_BATCH_CHUNK_SIZE) {
         const chunk = keys.slice(i, i + SQLITE_BATCH_CHUNK_SIZE);
         const stmt = this.getBatchStatement("get", chunk.length);
-        const rows = stmt.all(...(chunk as any[])) as Record<string, unknown>[];
+        const rows = stmt.all(...chunk) as Record<string, unknown>[];
         for (const row of rows) {
           const mapped = this.mapSchemaRow(row);
           if (mapped.expiresAt !== undefined && mapped.expiresAt <= now) {
@@ -233,7 +233,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
         for (let i = 0; i < expiredKeys.length; i += SQLITE_BATCH_CHUNK_SIZE) {
           const chunk = expiredKeys.slice(i, i + SQLITE_BATCH_CHUNK_SIZE);
           const delStmt = this.getBatchStatement("delete", chunk.length);
-          delStmt.run(...(chunk as any[]));
+          delStmt.run(...chunk);
         }
       }
       return keys.map((k) => byKey.get(k));
@@ -259,16 +259,16 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       if (!def) {
         throw new KvdbConfigError(`Unknown key: ${keyName}`);
       }
-      const param =
+      const param: SQLInputValue =
         keyValue === null || keyValue === undefined
           ? null
           : def.type === "json"
-            ? serialize(keyValue as any)
+            ? serialize(keyValue)
             : def.type === "boolean"
               ? keyValue
                 ? 1
                 : 0
-              : keyValue;
+              : (keyValue as SQLInputValue);
 
       let stmt = this.statements.getBy.get(keyName);
       if (!stmt) {
@@ -278,7 +278,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
         this.statements.getBy.set(keyName, stmt);
       }
 
-      const row = stmt.get(param as any, Date.now()) as Record<string, unknown> | undefined;
+      const row = stmt.get(param, Date.now()) as Record<string, unknown> | undefined;
       if (!row) return undefined;
       return this.mapSchemaRow(row);
     });
@@ -313,7 +313,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
               ? current.columns
               : {};
         const params = this.buildRowParams(key, result.value, cols, result.ttlMs, now);
-        this.statements.upsert.run(params as any);
+        this.statements.upsert.run(params);
       }, "IMMEDIATE");
     });
   }
@@ -339,7 +339,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
             continue;
           }
           const params = this.buildRowParams(item.key, item.value, item.columns, item.ttlMs, now);
-          this.statements.upsert.run(params as any);
+          this.statements.upsert.run(params);
         }
       }, "IMMEDIATE");
     });
@@ -353,7 +353,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       for (let i = 0; i < keys.length; i += SQLITE_BATCH_CHUNK_SIZE) {
         const chunk = keys.slice(i, i + SQLITE_BATCH_CHUNK_SIZE);
         const stmt = this.getBatchStatement("exists", chunk.length);
-        const rows = stmt.all(...(chunk as any[]), now) as Array<{ k: string | number }>;
+        const rows = stmt.all(...chunk, now) as Array<{ k: string | number }>;
         for (const row of rows) existing.add(row.k);
       }
       return existing;
@@ -368,7 +368,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
         for (let i = 0; i < keys.length; i += SQLITE_BATCH_CHUNK_SIZE) {
           const chunk = keys.slice(i, i + SQLITE_BATCH_CHUNK_SIZE);
           const stmt = this.getBatchStatement("delete", chunk.length);
-          count += Number(stmt.run(...(chunk as any[])).changes);
+          count += Number(stmt.run(...chunk).changes);
         }
         return count;
       }, "IMMEDIATE");
@@ -384,11 +384,11 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   private buildFindSql(
     where: QueryNode,
     options: FindOptions = {},
-  ): { sql: string; params: unknown[]; selectPaths?: ReturnType<typeof parseSelectPaths> } {
+  ): { sql: string; params: SQLInputValue[]; selectPaths?: ReturnType<typeof parseSelectPaths> } {
     validateQueryColumns(where, this.schema);
     const dialect = new SqliteDialect("value", this.table);
     const compiled = compileWhere(where, dialect);
-    const params: unknown[] = [Date.now(), ...compiled.params];
+    const params: SQLInputValue[] = [Date.now(), ...(compiled.params as SQLInputValue[])];
     const selectPaths = parseSelectPaths(options.select);
     let selectCols = "*";
     if (selectPaths) {
@@ -451,7 +451,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     return this.withTxIsolation(() => {
       const { sql, params, selectPaths } = this.buildFindSql(where, options);
       const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
-      const rows = stmt.all(...(params as any[])) as Record<string, unknown>[];
+      const rows = stmt.all(...params) as Record<string, unknown>[];
       return rows.map((row) => {
         const mapped = this.mapSchemaRow(row, selectPaths);
         return { key: mapped.key, value: mapped.value, columns: mapped.columns };
@@ -469,7 +469,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     const yieldEvery = options.yieldEvery && options.yieldEvery > 0 ? options.yieldEvery : 0;
     let count = 0;
     try {
-      for (const row of stmt.iterate(...(params as any[])) as Iterable<Record<string, unknown>>) {
+      for (const row of stmt.iterate(...params) as Iterable<Record<string, unknown>>) {
         const mapped = this.mapSchemaRow(row, selectPaths);
         yield { key: mapped.key, value: mapped.value, columns: mapped.columns };
         count++;
@@ -487,13 +487,13 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       validateQueryColumns(where, this.schema);
       const dialect = new SqliteDialect("value", this.table);
       const compiled = compileWhere(where, dialect);
-      const params: unknown[] = [Date.now(), ...compiled.params];
+      const params: SQLInputValue[] = [Date.now(), ...(compiled.params as SQLInputValue[])];
       const sql = `SELECT COUNT(*) AS c FROM ${quoteIdent(
         this.table,
       )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) AND (${compiled.sql})`;
 
       const stmt = getCachedSqliteStatement(this.queryStatements, this.database, sql);
-      const row = stmt.get(...(params as any[])) as { c: number };
+      const row = stmt.get(...params) as { c: number };
       return row.c;
     });
   }

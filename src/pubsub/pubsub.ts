@@ -18,8 +18,7 @@ const CLOCK_SKEW_MS = 2_000; // Sliding lookback window to tolerate cross-node c
 const MAX_SEEN_IDS = 10_000; // Bounded dedup cache cap
 
 interface SubscriberEntry {
-  handler: MessageHandler<any>;
-  busListener: (payload: any, msg: PubSubMessage<any>) => void;
+  handler: MessageHandler<unknown>;
 }
 
 export class PubSubManager {
@@ -61,16 +60,19 @@ export class PubSubManager {
     this.seqCounter = (this.seqCounter + 1) % 1_000_000;
     const id = `${String(now).padStart(15, "0")}_${String(this.seqCounter).padStart(6, "0")}_${randomUUID().slice(0, 8)}`;
 
-    const message: PubSubMessage<T> & { _sender?: string } = {
+    const localMessage: PubSubMessage<T> = {
       channel,
       payload,
       timestamp: now,
       id,
+    };
+    const wireMessage: PubSubMessage<T> & { _sender?: string } = {
+      ...localMessage,
       _sender: this.instanceId,
     };
 
-    // 1. Instant in-process delivery
-    this.localBus.emit(`channel:${channel}`, payload, message);
+    // 1. Instant in-process delivery (without leaking internal `_sender`)
+    this.localBus.emit(`channel:${channel}`, payload, localMessage);
 
     // 2. Cross-instance delivery: prefer native driver pub/sub (e.g., Redis PUBLISH), else event table.
     // Best-effort: local delivery already succeeded and transport errors do not reject publish().
@@ -78,16 +80,15 @@ export class PubSubManager {
     try {
       const driver = await this.eventTable.getDriver();
       if (driver.nativePublish) {
-        await driver.nativePublish(channel, JSON.stringify(message));
+        await driver.nativePublish(channel, JSON.stringify(wireMessage));
       } else {
-        await this.eventTable.set(id, message as any, { ttlMs: MESSAGE_TTL_MS });
+        await this.eventTable.set(id, wireMessage as unknown as PubSubMessage, { ttlMs: MESSAGE_TTL_MS });
       }
     } catch {
       // Best-effort cross-instance publish
     }
 
-    const localCount = this.channelSubscribers.get(channel)?.size ?? 0;
-    return localCount;
+    return this.channelSubscribers.get(channel)?.size ?? 0;
   }
 
   /**
@@ -101,12 +102,14 @@ export class PubSubManager {
       throw new Error("PubSubManager has been closed");
     }
 
-    const busListener = (payload: T, msg: PubSubMessage<T>) => {
+    const busListener = (payload: unknown, msg: PubSubMessage<unknown>) => {
       try {
-        void Promise.resolve(handler(payload, msg)).catch(() => {});
+        void Promise.resolve(handler(payload as T, msg as PubSubMessage<T>)).catch(() => {});
       } catch {}
     };
-    const entry: SubscriberEntry = { handler, busListener };
+    const entry: SubscriberEntry = {
+      handler: (payload, msg) => handler(payload as T, msg as PubSubMessage<T>),
+    };
 
     let subs = this.channelSubscribers.get(channel);
     if (!subs) {
@@ -198,7 +201,7 @@ export class PubSubManager {
           const unsub = await driver.nativeSubscribe!(channel, (rawJson) => {
             if (this.isClosed) return;
             try {
-              const msg = deserialize<PubSubMessage<any> & { _sender?: string }>(rawJson);
+              const msg = deserialize<PubSubMessage<unknown> & { _sender?: string }>(rawJson);
               if (!msg || typeof msg !== "object" || msg._sender === this.instanceId) return;
               const handlers = this.channelSubscribers.get(channel);
               if (handlers && handlers.size > 0) {
@@ -327,7 +330,7 @@ export class PubSubManager {
 
         let progressed = false;
         for (const rec of records) {
-          const msg = rec.value as (PubSubMessage<any> & { _sender?: string }) | undefined;
+          const msg = rec.value as (PubSubMessage<unknown> & { _sender?: string }) | undefined;
           if (!msg || typeof msg.timestamp !== "number" || typeof msg.id !== "string") continue;
 
           pageTs = msg.timestamp;

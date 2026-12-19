@@ -5,7 +5,6 @@ import type { KVDB } from "../core/kvdb.js";
 import type { Table } from "../core/table.js";
 import type { TableSchema, PhysicalRecord } from "../core/table-schema.js";
 import { KvdbQueueError, KvdbConfigError } from "../core/errors.js";
-import { getNextCronTime } from "../schedule/cron-parser.js";
 import type { CronOrInterval, ScheduledJob, ScheduleOptions } from "../schedule/types.js";
 import type {
   Job,
@@ -16,6 +15,8 @@ import type {
   QueueStats,
   BackoffOptions,
 } from "./types.js";
+import * as queueSchedule from "./queue-schedule.js";
+import * as queueAdmin from "./queue-admin.js";
 
 export interface QueueColumns extends Record<string, unknown> {
   state: JobState;
@@ -45,12 +46,6 @@ const JOB_NOT_FOUND = Symbol("kvdb.queue.jobNotFound");
 const JOB_ALREADY_CLAIMED = Symbol("kvdb.queue.alreadyClaimed");
 const LEASE_RELEASE_SKIP = Symbol("kvdb.queue.leaseReleaseSkip");
 const HEARTBEAT_INVALID = Symbol("kvdb.queue.heartbeatInvalid");
-const SCHED_SKIP = Symbol("kvdb.queue.schedSkip");
-
-interface StoredSchedule<Payload> extends ScheduledJob<Payload> {
-  lastTriggeredJobId?: string;
-  scheduleToken?: string;
-}
 
 function validateJobOptions(options: JobOptions): void {
   if (
@@ -89,7 +84,8 @@ export class Queue<Payload = unknown, Result = unknown> {
   private readonly defaultBackoff: BackoffOptions;
   private readonly table: Table<JobData<Payload, Result>, QueueColumns>;
   private readonly encodedQueueName: string;
-  private _scheduleTable?: Table<StoredSchedule<Payload>>;
+  private readonly host: queueSchedule.QueueScheduleHost<Payload, Result> &
+    queueAdmin.QueueAdminHost<Payload, Result>;
 
   constructor(
     readonly name: string,
@@ -125,25 +121,16 @@ export class Queue<Payload = unknown, Result = unknown> {
         internal: true,
       },
     );
-  }
 
-  private getScheduleTable(): Table<StoredSchedule<Payload>> {
-    if (!this._scheduleTable) {
-      this._scheduleTable = this.db.table<StoredSchedule<Payload>>("_kvdb_schedules", {
-        autoBatch: false,
-        cache: false,
-        internal: true,
-      });
-    }
-    return this._scheduleTable;
-  }
-
-  private scheduleKey(scheduleName: string): string {
-    return `${this.encodedQueueName}::${encodeURIComponent(scheduleName)}`;
-  }
-
-  private scheduleJobPrefix(scheduleName: string): string {
-    return `sched:${this.encodedQueueName}::${encodeURIComponent(scheduleName)}:`;
+    this.host = {
+      name: this.name,
+      encodedQueueName: this.encodedQueueName,
+      db: this.db,
+      table: this.table,
+      validateJobOptions,
+      push: (payload, opts) => this.push(payload, opts),
+      toJob: (record) => this.toJob(record),
+    };
   }
 
   /**
@@ -151,71 +138,17 @@ export class Queue<Payload = unknown, Result = unknown> {
    */
   async push(payload: Payload, options: JobOptions = {}): Promise<Job<Payload, Result>> {
     validateJobOptions(options);
-    const now = Date.now();
     const id = options.jobId ?? randomUUID();
-    const priority = options.priority ?? 0;
-    const delayMs = options.delayMs ?? 0;
-    const runAt = now + delayMs;
-    const state: JobState = delayMs > 0 ? "delayed" : "waiting";
-    const maxAttempts = options.maxAttempts ?? this.defaultMaxAttempts;
-    const backoff = options.backoff ?? this.defaultBackoff;
-
-    const data: JobData<Payload, Result> = {
-      id,
-      payload,
-      backoff,
-      removeOnComplete: options.removeOnComplete,
-    };
-
-    const columns: QueueColumns = {
-      state,
-      priority,
-      runAt,
-      attempts: 0,
-      maxAttempts,
-      lockToken: null,
-      lockExpiresAt: null,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const { data, columns, job } = this.buildJobRecord(id, payload, options, Date.now());
 
     if (options.jobId !== undefined) {
-      let existingJob: Job<Payload, Result> | undefined;
-      await this.table.updateRecord(id, (current) => {
-        if (
-          current &&
-          (current.columns.state === "waiting" ||
-            current.columns.state === "delayed" ||
-            current.columns.state === "active")
-        ) {
-          existingJob = this.toJob({
-            key: id,
-            value: current.value,
-            columns: current.columns,
-          });
-          return {
-            value: current.value,
-            columns: current.columns,
-          };
-        }
-        return { value: data, columns };
-      });
-      if (existingJob) return existingJob;
+      const existing = await this.upsertExplicitJob(id, data, columns);
+      if (existing) return existing;
     } else {
       await this.table.set(id, data, { keys: columns });
     }
 
-    return {
-      id,
-      state,
-      priority,
-      runAt,
-      attempts: 0,
-      maxAttempts,
-      createdAt: now,
-      updatedAt: now,
-      payload,
-    };
+    return job;
   }
 
   /**
@@ -229,8 +162,7 @@ export class Queue<Payload = unknown, Result = unknown> {
     const candidates = items.map((item) => {
       const opts = item.options ?? {};
       validateJobOptions(opts);
-      const id = opts.jobId ?? randomUUID();
-      return { item, opts, id, explicitId: opts.jobId !== undefined };
+      return { item, opts, id: opts.jobId ?? randomUUID(), explicitId: opts.jobId !== undefined };
     });
 
     const toWrite: Array<{ key: string; value: JobData<Payload, Result>; keys: QueueColumns }> = [];
@@ -239,89 +171,22 @@ export class Queue<Payload = unknown, Result = unknown> {
 
     for (let idx = 0; idx < candidates.length; idx++) {
       const { item, opts, id, explicitId } = candidates[idx]!;
-
-      const priority = opts.priority ?? 0;
-      const delayMs = opts.delayMs ?? 0;
-      const runAt = now + delayMs;
-      const state: JobState = delayMs > 0 ? "delayed" : "waiting";
-      const maxAttempts = opts.maxAttempts ?? this.defaultMaxAttempts;
-      const backoff = opts.backoff ?? this.defaultBackoff;
-
-      const data: JobData<Payload, Result> = {
-        id,
-        payload: item.payload,
-        backoff,
-        removeOnComplete: opts.removeOnComplete,
-      };
-
-      const columns: QueueColumns = {
-        state,
-        priority,
-        runAt,
-        attempts: 0,
-        maxAttempts,
-        lockToken: null,
-        lockExpiresAt: null,
-        createdAt: now,
-        updatedAt: now,
-      };
-
       if (explicitId) {
         const dupInBatch = explicitBatchResults.get(id);
         if (dupInBatch) {
           results[idx] = dupInBatch;
           continue;
         }
-        let existingJob: Job<Payload, Result> | undefined;
-        await this.table.updateRecord(id, (current) => {
-          if (
-            current &&
-            (current.columns.state === "waiting" ||
-              current.columns.state === "delayed" ||
-              current.columns.state === "active")
-          ) {
-            existingJob = this.toJob({
-              key: id,
-              value: current.value,
-              columns: current.columns,
-            });
-            return {
-              value: current.value,
-              columns: current.columns,
-            };
-          }
-          return { value: data, columns };
-        });
-        const finalJob: Job<Payload, Result> = existingJob ?? {
-          id,
-          state,
-          priority,
-          runAt,
-          attempts: 0,
-          maxAttempts,
-          createdAt: now,
-          updatedAt: now,
-          payload: item.payload,
-        };
+      }
+      const { data, columns, job } = this.buildJobRecord(id, item.payload, opts, now);
+      if (explicitId) {
+        const finalJob = (await this.upsertExplicitJob(id, data, columns)) ?? job;
         explicitBatchResults.set(id, finalJob);
         results[idx] = finalJob;
-        continue;
+      } else {
+        toWrite.push({ key: id, value: data, keys: columns });
+        results[idx] = job;
       }
-
-      const job: Job<Payload, Result> = {
-        id,
-        state,
-        priority,
-        runAt,
-        attempts: 0,
-        maxAttempts,
-        createdAt: now,
-        updatedAt: now,
-        payload: item.payload,
-      };
-
-      toWrite.push({ key: id, value: data, keys: columns });
-      results[idx] = job;
     }
 
     if (toWrite.length > 0) {
@@ -338,7 +203,6 @@ export class Queue<Payload = unknown, Result = unknown> {
     const visibilityMs = options.visibilityTimeoutMs ?? this.defaultVisibilityTimeoutMs;
     const now = Date.now();
 
-    // Query candidates ready for execution
     const candidates = await this.table.findRecords({
       where: {
         $or: [
@@ -362,20 +226,12 @@ export class Queue<Payload = unknown, Result = unknown> {
 
       try {
         const updated = await this.table.updateRecord(jobId, (current) => {
-          if (!current) {
-            throw JOB_NOT_FOUND;
-          }
+          if (!current) throw JOB_NOT_FOUND;
           const updateNow = Date.now();
-          const lockExpiresAt = updateNow + visibilityMs;
           const rec = current.columns;
           const isExpiredLease =
             rec.state === "active" && typeof rec.lockExpiresAt === "number" && rec.lockExpiresAt <= updateNow;
-          const isClaimable =
-            rec.state === "waiting" ||
-            rec.state === "delayed" ||
-            isExpiredLease;
-
-          if (!isClaimable) {
+          if (rec.state !== "waiting" && rec.state !== "delayed" && !isExpiredLease) {
             throw JOB_ALREADY_CLAIMED;
           }
 
@@ -384,16 +240,8 @@ export class Queue<Payload = unknown, Result = unknown> {
           if (isExpiredLease && currentAttempts >= maxAttempts) {
             deadLettered = true;
             return {
-              value: {
-                ...current.value,
-                error: "Job exceeded maxAttempts after lease expiration",
-              },
-              columns: {
-                state: "failed",
-                lockToken: null,
-                lockExpiresAt: null,
-                updatedAt: updateNow,
-              },
+              value: { ...current.value, error: "Job exceeded maxAttempts after lease expiration" },
+              columns: { state: "failed", lockToken: null, lockExpiresAt: null, updatedAt: updateNow },
             };
           }
 
@@ -402,30 +250,20 @@ export class Queue<Payload = unknown, Result = unknown> {
             columns: {
               state: "active",
               lockToken,
-              lockExpiresAt,
+              lockExpiresAt: updateNow + visibilityMs,
               attempts: currentAttempts + 1,
               updatedAt: updateNow,
             },
           };
         });
 
-        if (deadLettered) {
-          await this.triggerNextSchedule(jobId);
-          continue;
-        }
+        // Proactively schedule next recurring occurrence on claim or dead-letter
+        await queueSchedule.triggerNextSchedule(this.host, jobId);
+        if (deadLettered) continue;
 
-        // Proactively schedule next recurring occurrence on claim so a crashed worker cannot break the cron chain
-        await this.triggerNextSchedule(jobId);
-
-        return this.toJob({
-          key: jobId,
-          value: updated.value,
-          columns: updated.columns,
-        });
+        return this.toJob({ key: jobId, value: updated.value, columns: updated.columns });
       } catch (err) {
-        if (err === JOB_NOT_FOUND || err === JOB_ALREADY_CLAIMED) {
-          continue;
-        }
+        if (err === JOB_NOT_FOUND || err === JOB_ALREADY_CLAIMED) continue;
         throw err;
       }
     }
@@ -443,14 +281,9 @@ export class Queue<Payload = unknown, Result = unknown> {
 
     const applyAck = async (): Promise<{ found: boolean; shouldDelete: boolean }> => {
       let shouldDelete = false;
-      let found = true;
-
-      await this.table
-        .updateRecord(jobId, (current) => {
-          if (!current) {
-            found = false;
-            throw JOB_NOT_FOUND;
-          }
+      try {
+        await this.table.updateRecord(jobId, (current) => {
+          if (!current) throw JOB_NOT_FOUND;
           if (current.columns.lockToken !== lockToken) {
             throw new KvdbQueueError(`Cannot ack job "${jobId}": lock token mismatch or lease expired`);
           }
@@ -460,39 +293,25 @@ export class Queue<Payload = unknown, Result = unknown> {
             result,
             error: undefined,
             stack: undefined,
+            ...(shouldDelete ? { _ackToken: ackToken } : {}),
           };
-          if (shouldDelete) {
-            nextValue._ackToken = ackToken;
-          }
           return {
             value: nextValue,
-            columns: {
-              state: "completed",
-              lockToken: null,
-              lockExpiresAt: null,
-              updatedAt: now,
-            },
+            columns: { state: "completed", lockToken: null, lockExpiresAt: null, updatedAt: now },
           };
-        })
-        .catch((err: unknown) => {
-          if (err === JOB_NOT_FOUND) {
-            found = false;
-            return;
-          }
-          throw err;
         });
-
-      return { found, shouldDelete };
+        return { found: true, shouldDelete };
+      } catch (err) {
+        if (err === JOB_NOT_FOUND) return { found: false, shouldDelete: false };
+        throw err;
+      }
     };
 
     if (driver.transaction) {
       return this.db.transaction(async () => {
         const { found, shouldDelete } = await applyAck();
         if (!found) return false;
-        if (shouldDelete) {
-          return this.table.delete(jobId);
-        }
-        return true;
+        return shouldDelete ? this.table.delete(jobId) : true;
       });
     }
 
@@ -549,65 +368,38 @@ export class Queue<Payload = unknown, Result = unknown> {
     const now = Date.now();
     const errMessage = error instanceof Error ? error.message : (error ?? "Job execution failed");
     const errStack = error instanceof Error ? error.stack : undefined;
-    let found = true;
     let willRetry = false;
+    try {
+      await this.table.updateRecord(jobId, (current) => {
+        if (!current) throw JOB_NOT_FOUND;
+        if (current.columns.lockToken !== lockToken) {
+          throw new KvdbQueueError(`Cannot nack job "${jobId}": lock token mismatch or lease expired`);
+        }
 
-    await this.table.updateRecord(jobId, (current) => {
-      if (!current) {
-        found = false;
-        throw JOB_NOT_FOUND;
-      }
-      if (current.columns.lockToken !== lockToken) {
-        throw new KvdbQueueError(`Cannot nack job "${jobId}": lock token mismatch or lease expired`);
-      }
+        const attempts = current.columns.attempts ?? 1;
+        const maxAttempts = current.columns.maxAttempts ?? this.defaultMaxAttempts;
+        const value = { ...current.value, error: errMessage, stack: errStack };
 
-      const attempts = current.columns.attempts ?? 1;
-      const maxAttempts = current.columns.maxAttempts ?? this.defaultMaxAttempts;
+        if (attempts >= maxAttempts) {
+          willRetry = false;
+          return {
+            value,
+            columns: { state: "failed", lockToken: null, lockExpiresAt: null, updatedAt: now },
+          };
+        }
 
-      if (attempts >= maxAttempts) {
-        willRetry = false;
+        willRetry = true;
+        const delay = calculateBackoff(current.value.backoff ?? this.defaultBackoff, attempts);
         return {
-          value: {
-            ...current.value,
-            error: errMessage,
-            stack: errStack,
-          },
-          columns: {
-            state: "failed",
-            lockToken: null,
-            lockExpiresAt: null,
-            updatedAt: now,
-          },
+          value,
+          columns: { state: "delayed", runAt: now + delay, lockToken: null, lockExpiresAt: null, updatedAt: now },
         };
-      }
-
-      willRetry = true;
-      const backoff = current.value.backoff ?? this.defaultBackoff;
-      const delay = calculateBackoff(backoff, attempts);
-      return {
-        value: {
-          ...current.value,
-          error: errMessage,
-          stack: errStack,
-        },
-        columns: {
-          state: "delayed",
-          runAt: now + delay,
-          lockToken: null,
-          lockExpiresAt: null,
-          updatedAt: now,
-        },
-      };
-    }).catch((err: unknown) => {
-      if (err === JOB_NOT_FOUND) {
-        found = false;
-        return;
-      }
+      });
+      return willRetry;
+    } catch (err) {
+      if (err === JOB_NOT_FOUND) return false;
       throw err;
-    });
-
-    if (!found) return false;
-    return willRetry;
+    }
   }
 
   /**
@@ -628,345 +420,102 @@ export class Queue<Payload = unknown, Result = unknown> {
         }
         return {
           value: current.value,
-          columns: {
-            lockExpiresAt: now + duration,
-            updatedAt: now,
-          },
+          columns: { lockExpiresAt: now + duration, updatedAt: now },
         };
       });
       return true;
     } catch (err) {
-      if (err === HEARTBEAT_INVALID) {
-        return false;
-      }
+      if (err === HEARTBEAT_INVALID) return false;
       throw err;
     }
   }
 
-  /**
-   * Get a job by ID.
-   */
-  async getJob(jobId: string): Promise<Job<Payload, Result> | undefined> {
-    const record = await this.table.getRecord(jobId);
-    return record ? this.toJob(record) : undefined;
+  /** Get a job by ID. */
+  getJob(jobId: string): Promise<Job<Payload, Result> | undefined> {
+    return queueAdmin.getJob(this.host, jobId);
   }
 
-  /**
-   * Get queue statistics by state using high-performance native database count aggregation.
-   */
-  async getStats(_options: { limit?: number } = {}): Promise<QueueStats> {
-    const states: JobState[] = ["waiting", "active", "delayed", "completed", "failed"];
-    const stats: QueueStats = {
-      waiting: 0,
-      active: 0,
-      delayed: 0,
-      completed: 0,
-      failed: 0,
-      total: 0,
-    };
-
-    const grouped = await this.table.countByColumn("state");
-    if (grouped) {
-      for (const s of states) {
-        const c = grouped[s] ?? 0;
-        stats[s] = c;
-        stats.total += c;
-      }
-      return stats;
-    }
-
-    const counts = await Promise.all(
-      states.map((s) => this.table.count({ where: { state: s } })),
-    );
-
-    for (let i = 0; i < states.length; i++) {
-      const s = states[i]!;
-      const c = counts[i]!;
-      stats[s] = c;
-      stats.total += c;
-    }
-
-    return stats;
+  /** Get queue statistics by state using high-performance native database count aggregation. */
+  getStats(options: { limit?: number } = {}): Promise<QueueStats> {
+    return queueAdmin.getStats(this.host, options);
   }
 
-  /**
-   * Re-queue failed jobs back to waiting.
-   */
-  async retryFailed(jobId?: string, options: { limit?: number } = {}): Promise<number> {
-    const now = Date.now();
-    const buildRetryReset = (
-      currentValue: JobData<Payload, Result>,
-      currentColumns: Partial<QueueColumns>,
-    ) => ({
-      value: { ...currentValue, error: undefined, stack: undefined },
-      keys: {
-        ...currentColumns,
-        state: "waiting" as JobState,
-        runAt: now,
-        attempts: 0,
-        lockToken: null,
-        lockExpiresAt: null,
-        updatedAt: now,
-      },
-    });
-
-    if (jobId) {
-      try {
-        await this.table.updateRecord(jobId, (current) => {
-          if (!current || current.columns.state !== "failed") {
-            throw JOB_ALREADY_CLAIMED;
-          }
-          const next = buildRetryReset(current.value, current.columns);
-          return { value: next.value, columns: next.keys };
-        });
-        return 1;
-      } catch (err) {
-        if (err === JOB_ALREADY_CLAIMED) return 0;
-        throw err;
-      }
-    }
-
-    const limit = options.limit ?? 500;
-    const failedRecords = await this.table.findRecords({
-      where: { state: "failed" },
-      select: ["_id"],
-      limit,
-    });
-    if (failedRecords.length === 0) return 0;
-
-    let retried = 0;
-    const BATCH_SIZE = 50;
-    for (let i = 0; i < failedRecords.length; i += BATCH_SIZE) {
-      const slice = failedRecords.slice(i, i + BATCH_SIZE);
-      const outcomes = await Promise.all(
-        slice.map(async (r) => {
-          try {
-            await this.table.updateRecord(String(r.key), (current) => {
-              if (!current || current.columns.state !== "failed") {
-                throw JOB_ALREADY_CLAIMED;
-              }
-              const next = buildRetryReset(current.value, current.columns);
-              return { value: next.value, columns: next.keys };
-            });
-            return 1;
-          } catch (err) {
-            if (err === JOB_ALREADY_CLAIMED) return 0;
-            throw err;
-          }
-        }),
-      );
-      for (const n of outcomes) retried += n;
-    }
-
-    return retried;
+  /** Re-queue failed jobs back to waiting. */
+  retryFailed(jobId?: string, options: { limit?: number } = {}): Promise<number> {
+    return queueAdmin.retryFailed(this.host, jobId, options);
   }
 
-  /**
-   * Clean old completed or failed jobs with batch chunking protection.
-   */
-  async clean(options: { olderThanMs?: number; states?: JobState[]; limit?: number } = {}): Promise<number> {
-    const olderThanMs = options.olderThanMs ?? 86_400_000; // default 24h
-    const targetStates = options.states ?? ["completed", "failed"];
-    const cutoff = Date.now() - olderThanMs;
-    const limit = options.limit ?? 1000;
-
-    let totalDeleted = 0;
-    while (true) {
-      const toClean = await this.table.findRecords({
-        where: {
-          $and: [
-            { state: { $in: targetStates } },
-            { updatedAt: { $lte: cutoff } },
-          ],
-        },
-        select: ["_id"],
-        limit,
-      });
-
-      if (toClean.length === 0) break;
-      const deleted = await this.table.deleteMany(toClean.map((r) => r.key));
-      totalDeleted += deleted;
-      if (deleted === 0 || toClean.length < limit || options.limit !== undefined) {
-        break;
-      }
-    }
-
-    return totalDeleted;
+  /** Clean old completed or failed jobs with batch chunking protection. */
+  clean(options: { olderThanMs?: number; states?: JobState[]; limit?: number } = {}): Promise<number> {
+    return queueAdmin.clean(this.host, options);
   }
 
-  /**
-   * Register a distributed recurring schedule (standard 5-field Cron or interval).
-   * Automatically enqueues the next delayed run into the queue.
-   */
-  async schedule(
+  /** Register a distributed recurring schedule (standard 5-field Cron or interval). */
+  schedule(
     name: string,
     cronOrInterval: CronOrInterval,
     payload: Payload,
     options: ScheduleOptions = {},
   ): Promise<ScheduledJob<Payload>> {
-    if (typeof name !== "string" || name.trim().length === 0) {
-      throw new KvdbConfigError("Schedule name must be a non-empty string");
-    }
-    validateJobOptions(options);
-    const now = Date.now();
-    let cron: string | undefined;
-    let everyMs: number | undefined;
+    return queueSchedule.schedule(this.host, name, cronOrInterval, payload, options);
+  }
 
-    if (typeof cronOrInterval === "string") {
-      cron = cronOrInterval;
-    } else {
-      cron = cronOrInterval.cron;
-      everyMs = cronOrInterval.everyMs;
-    }
+  /** Remove a recurring schedule. */
+  unschedule(name: string): Promise<boolean> {
+    return queueSchedule.unschedule(this.host, name);
+  }
 
-    if (!cron && (typeof everyMs !== "number" || !Number.isFinite(everyMs) || everyMs <= 0)) {
-      throw new KvdbConfigError("Schedule requires a valid cron expression or positive finite everyMs interval");
-    }
+  /** List all registered schedules for this queue. */
+  listScheduled(): Promise<ScheduledJob<Payload>[]> {
+    return queueSchedule.listScheduled(this.host);
+  }
 
-    let nextRunAt: number;
-    if (cron) {
-      nextRunAt = getNextCronTime(cron, now);
-    } else {
-      nextRunAt = now + everyMs!;
-    }
-
-    const scheduleToken = randomUUID();
-    const scheduledJob: StoredSchedule<Payload> = {
-      name,
-      queue: this.name,
-      cron,
-      everyMs,
-      payload,
-      options,
-      nextRunAt,
+  private buildJobRecord(
+    id: string,
+    payload: Payload,
+    options: JobOptions,
+    now: number,
+  ): { data: JobData<Payload, Result>; columns: QueueColumns; job: Job<Payload, Result> } {
+    const delayMs = options.delayMs ?? 0;
+    const base = {
+      state: (delayMs > 0 ? "delayed" : "waiting") as JobState,
+      priority: options.priority ?? 0,
+      runAt: now + delayMs,
+      attempts: 0,
+      maxAttempts: options.maxAttempts ?? this.defaultMaxAttempts,
       createdAt: now,
-      scheduleToken,
+      updatedAt: now,
     };
+    const data: JobData<Payload, Result> = {
+      id,
+      payload,
+      backoff: options.backoff ?? this.defaultBackoff,
+      removeOnComplete: options.removeOnComplete,
+    };
+    const columns: QueueColumns = { ...base, lockToken: null, lockExpiresAt: null };
+    const job: Job<Payload, Result> = { id, ...base, payload };
+    return { data, columns, job };
+  }
 
-    const scheduleTable = this.getScheduleTable();
-    await scheduleTable.set(this.scheduleKey(name), scheduledJob);
-
-    // Enqueue the delayed job with deterministic jobId to prevent duplicates
-    const jobId = `${this.scheduleJobPrefix(name)}${nextRunAt}`;
-    await this.push(payload, {
-      ...options,
-      jobId,
-      delayMs: Math.max(0, nextRunAt - now),
+  private async upsertExplicitJob(
+    id: string,
+    data: JobData<Payload, Result>,
+    columns: QueueColumns,
+  ): Promise<Job<Payload, Result> | undefined> {
+    let existingJob: Job<Payload, Result> | undefined;
+    await this.table.updateRecord(id, (current) => {
+      if (
+        current &&
+        (current.columns.state === "waiting" ||
+          current.columns.state === "delayed" ||
+          current.columns.state === "active")
+      ) {
+        existingJob = this.toJob({ key: id, value: current.value, columns: current.columns });
+        return { value: current.value, columns: current.columns };
+      }
+      return { value: data, columns };
     });
-
-    return {
-      name,
-      queue: this.name,
-      cron,
-      everyMs,
-      payload,
-      options,
-      nextRunAt,
-      createdAt: now,
-    };
-  }
-
-  /**
-   * Remove a recurring schedule.
-   */
-  async unschedule(name: string): Promise<boolean> {
-    const scheduleTable = this.getScheduleTable();
-    const deleted = await scheduleTable.delete(this.scheduleKey(name));
-    try {
-      const schedPrefix = this.scheduleJobPrefix(name);
-      const CANCEL_CHUNK_SIZE = 200;
-      const chunk: Array<string | number> = [];
-      for await (const rec of this.table.findRecordsCursor({
-        where: { state: { $in: ["delayed", "waiting"] } },
-        select: ["_id"],
-      })) {
-        if (String(rec.key).startsWith(schedPrefix)) {
-          chunk.push(rec.key);
-          if (chunk.length >= CANCEL_CHUNK_SIZE) {
-            await this.table.deleteMany(chunk.splice(0, chunk.length));
-          }
-        }
-      }
-      if (chunk.length > 0) {
-        await this.table.deleteMany(chunk);
-      }
-    } catch {
-      // Best-effort cancellation of future queued occurrences
-    }
-    return deleted;
-  }
-
-  /**
-   * List all registered schedules for this queue.
-   */
-  async listScheduled(): Promise<ScheduledJob<Payload>[]> {
-    const scheduleTable = this.getScheduleTable();
-    const records = await scheduleTable.getByPrefix(`${this.encodedQueueName}::`);
-    return records
-      .filter((r) => r.value && r.value.queue === this.name)
-      .map((r) => {
-        const { lastTriggeredJobId: _last, scheduleToken: _tok, ...publicSched } = r.value;
-        return publicSched;
-      });
-  }
-
-  private async triggerNextSchedule(jobId: string): Promise<void> {
-    const queuePrefix = `sched:${this.encodedQueueName}::`;
-    if (!jobId.startsWith(queuePrefix)) return;
-    const lastColon = jobId.lastIndexOf(":");
-    if (lastColon <= queuePrefix.length) return;
-    let scheduleName: string;
-    try {
-      scheduleName = decodeURIComponent(jobId.slice(queuePrefix.length, lastColon));
-    } catch {
-      return;
-    }
-    if (!scheduleName) return;
-
-    const schedKey = this.scheduleKey(scheduleName);
-    const scheduleTable = this.getScheduleTable();
-    let claimedSched: StoredSchedule<Payload> | undefined;
-    try {
-      await scheduleTable.update(schedKey, (curr) => {
-        if (!curr || curr.lastTriggeredJobId === jobId) {
-          throw SCHED_SKIP;
-        }
-        claimedSched = curr;
-        return { ...curr, lastTriggeredJobId: jobId };
-      });
-    } catch (err) {
-      if (err === SCHED_SKIP) return;
-      // Non-fatal during pop/dead-letter, but rethrow unexpected DB errors cleanly?
-      // Keep pop() resilient if the schedule table itself is temporarily unavailable.
-      return;
-    }
-    if (!claimedSched) return;
-
-    const now = Date.now();
-    let nextRunAt = 0;
-    if (claimedSched.cron) {
-      nextRunAt = getNextCronTime(claimedSched.cron, now);
-    } else if (
-      typeof claimedSched.everyMs === "number" &&
-      Number.isFinite(claimedSched.everyMs) &&
-      claimedSched.everyMs > 0
-    ) {
-      nextRunAt = now + claimedSched.everyMs;
-    }
-
-    if (nextRunAt > 0) {
-      // Guard against resurrection if unschedule() or a replacement schedule() ran concurrently
-      const stillActive = await scheduleTable.get(schedKey);
-      if (!stillActive || stillActive.scheduleToken !== claimedSched.scheduleToken) {
-        return;
-      }
-      const nextJobId = `${this.scheduleJobPrefix(scheduleName)}${nextRunAt}`;
-      await this.push(claimedSched.payload, {
-        ...claimedSched.options,
-        jobId: nextJobId,
-        delayMs: Math.max(0, nextRunAt - now),
-      });
-    }
+    return existingJob;
   }
 
   private toJob(record: PhysicalRecord<QueueColumns, JobData<Payload, Result>>): Job<Payload, Result> {

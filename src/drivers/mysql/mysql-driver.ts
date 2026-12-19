@@ -32,12 +32,12 @@ import { expiresAtFromTtl } from "../../core/expiry.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
-  buildSingleSortKeysetClause,
   escapeSqlLike as escapeLike,
   safeIndexName as sharedSafeIndexName,
   schemaTableName as sharedSchemaTableName,
   simpleHash,
 } from "../shared/schema-helpers.js";
+import { streamSqlCursor } from "../shared/sql-cursor.js";
 import {
   MysqlSchemaTable,
   buildMysqlUpsertUpdate as buildUpsertUpdate,
@@ -65,9 +65,12 @@ export interface MysqlDriverOptions {
   indexes?: string[];
 }
 
-let mysqlModule: any;
+type MysqlModule = typeof import("mysql2/promise");
+type MysqlErrorLike = { code?: string; errno?: number; message?: string };
 
-async function loadMysql(): Promise<any> {
+let mysqlModule: MysqlModule | undefined;
+
+async function loadMysql(): Promise<MysqlModule> {
   if (!mysqlModule) {
     try {
       mysqlModule = await import("mysql2/promise");
@@ -89,7 +92,7 @@ const MYSQL_CAPABILITIES: DriverCapabilities = {
 };
 
 function isTableMissingError(err: unknown): boolean {
-  const e = err as { code?: string; errno?: number } | null | undefined;
+  const e = err as MysqlErrorLike | null | undefined;
   return e?.code === "ER_NO_SUCH_TABLE" || e?.errno === 1146;
 }
 
@@ -128,7 +131,7 @@ export class MysqlDriverFactory implements DriverFactory {
         connectionLimit: this.options.poolOptions?.connectionLimit ?? 10,
         queueLimit: this.options.poolOptions?.queueLimit ?? 0,
         connectTimeout: this.options.poolOptions?.connectTimeout,
-        ssl: this.options.poolOptions?.ssl,
+        ssl: this.options.poolOptions?.ssl as Parameters<MysqlModule["createPool"]>[0]["ssl"],
         charset: "utf8mb4",
       }) as Pool;
       ownsPool = true;
@@ -495,131 +498,35 @@ export class MysqlDriver implements Driver {
     options: FindOptions = {},
     keyPrefix?: string,
   ): AsyncGenerator<KVEntry> {
-    const compiled = compileWhere(where, this.dialect);
-    const baseClauses = [`(\`expires_at\` IS NULL OR \`expires_at\` > ?)`, `(${compiled.sql})`];
-    const baseParams: unknown[] = [Date.now(), ...compiled.params];
     const selectPaths = parseSelectPaths(options.select);
     const valueSelect = selectPaths
       ? `${this.dialect.selectValueExpr(selectPaths)} AS \`_proj\``
       : `\`value\``;
-    if (keyPrefix) {
-      baseClauses.push(`\`key\` LIKE ? ESCAPE '|'`);
-      baseParams.push(`${escapeLike(keyPrefix, "|")}%`);
-    }
-
-    const hasCustomSort = Boolean(options.sort && options.sort.length > 0);
-    const batchSize = 500;
-    const startOffset = options.offset ?? 0;
-    const maxTotal = options.limit ?? Infinity;
-    let yielded = 0;
-
-    if (!hasCustomSort) {
-      let lastKey: string | undefined;
-      let firstBatch = true;
-      while (yielded < maxTotal) {
-        const fetchSize = Math.min(batchSize, maxTotal - yielded);
-        const clauses = [...baseClauses];
-        const params = [...baseParams];
-        if (lastKey !== undefined) {
-          clauses.push("`key` > ?");
-          params.push(lastKey);
-        }
-        let sql = `SELECT \`key\`, ${valueSelect} FROM \`${this.table}\` WHERE ${clauses.join(" AND ")} ORDER BY \`key\` ASC LIMIT ?`;
-        params.push(fetchSize);
-        if (firstBatch && startOffset > 0) {
-          sql += " OFFSET ?";
-          params.push(startOffset);
-        }
-        firstBatch = false;
+    yield* streamSqlCursor<RowDataPacket, KVEntry>({
+      dialectName: "mysql",
+      dialect: this.dialect,
+      selectCols: `\`key\`, ${valueSelect}`,
+      tableRef: `\`${this.table}\``,
+      pkExpr: "`key`",
+      where,
+      options,
+      prefixFilter: keyPrefix
+        ? { columnExpr: "`key`", likePattern: `${escapeLike(keyPrefix, "|")}%` }
+        : undefined,
+      likeEscapeClause: "ESCAPE '|'",
+      quoteIdent: (ident) => `\`${ident}\``,
+      queryRows: async (sql, params) => {
         const [rows] = await this.queryable.query<RowDataPacket[]>(sql, params);
-        if (rows.length === 0) break;
-        for (const r of rows) {
-          yield {
-            key: r.key,
-            value: selectPaths
-              ? reconstructProjectedValueJson(r._proj, selectPaths)
-              : (r.value as string),
-          };
-          lastKey = r.key;
-          yielded++;
-        }
-        if (rows.length < fetchSize) break;
-      }
-      return;
-    }
-
-    if (options.sort!.length === 1 && startOffset === 0) {
-      const spec = options.sort![0]!;
-      const target = this.dialect.sortTarget(spec.path, spec.type);
-      const sortExpr = target.expr;
-      const dirSql = spec.direction === "desc" ? "DESC" : "ASC";
-      let hasCursor = false;
-      let lastSortVal: unknown;
-      let lastKey: string = "";
-
-      while (yielded < maxTotal) {
-        const fetchSize = Math.min(batchSize, maxTotal - yielded);
-        const clauses = [...baseClauses];
-        const params = [...baseParams];
-        if (hasCursor) {
-          clauses.push(
-            buildSingleSortKeysetClause({
-              dialect: "mysql",
-              sortExpr,
-              pkExpr: "`key`",
-              direction: spec.direction,
-              lastSortVal,
-              lastPk: lastKey,
-              params,
-              wrapSortParam: target.wrapParam,
-              formatSortParam: target.formatParam,
-            }),
-          );
-        }
-        const sql = `SELECT \`key\`, ${valueSelect}, (${sortExpr}) AS \`_sort_val\` FROM \`${this.table}\` WHERE ${clauses.join(" AND ")} ORDER BY (${sortExpr}) ${dirSql}, \`key\` ASC LIMIT ?`;
-        params.push(fetchSize);
-        const [rows] = await this.queryable.query<RowDataPacket[]>(sql, params);
-        if (rows.length === 0) break;
-        for (const r of rows) {
-          yield {
-            key: r.key,
-            value: selectPaths
-              ? reconstructProjectedValueJson(r._proj, selectPaths)
-              : (r.value as string),
-          };
-          lastSortVal = r._sort_val;
-          lastKey = r.key;
-          hasCursor = true;
-          yielded++;
-        }
-        if (rows.length < fetchSize) break;
-      }
-      return;
-    }
-
-    const orderBy = compileOrderBy(options.sort!, this.dialect);
-    let offset = startOffset;
-    while (yielded < maxTotal) {
-      const fetchSize = Math.min(batchSize, maxTotal - yielded);
-      const sql = `SELECT \`key\`, ${valueSelect} FROM \`${this.table}\` WHERE ${baseClauses.join(" AND ")} ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
-      const [rows] = await this.queryable.query<RowDataPacket[]>(sql, [
-        ...baseParams,
-        fetchSize,
-        offset,
-      ]);
-      if (rows.length === 0) break;
-      for (const r of rows) {
-        yield {
-          key: r.key,
-          value: selectPaths
-            ? reconstructProjectedValueJson(r._proj, selectPaths)
-            : (r.value as string),
-        };
-        yielded++;
-      }
-      if (rows.length < fetchSize) break;
-      offset += rows.length;
-    }
+        return rows;
+      },
+      extractPk: (row) => row.key as string,
+      mapRow: (row) => ({
+        key: row.key as string,
+        value: selectPaths
+          ? reconstructProjectedValueJson(row._proj, selectPaths)
+          : (row.value as string),
+      }),
+    });
   }
 
   async count(where: QueryNode, keyPrefix?: string): Promise<number> {
@@ -634,7 +541,7 @@ export class MysqlDriver implements Driver {
 
     const sql = `SELECT COUNT(*) AS count FROM \`${this.table}\` WHERE ${clauses.join(" AND ")}`;
     const [rows] = await this.queryable.query<RowDataPacket[]>(sql, params);
-    return Number((rows[0] as any)?.count ?? 0);
+    return Number((rows[0] as { count?: unknown } | undefined)?.count ?? 0);
   }
 
   async update(key: string, mutate: UpdateMutator): Promise<void> {
@@ -677,12 +584,13 @@ export class MysqlDriver implements Driver {
           );
         });
         return;
-      } catch (err: any) {
+      } catch (err: unknown) {
+        const mysqlErr = err as MysqlErrorLike | null | undefined;
         const isRetryableConflict =
-          err?.errno === 1062 ||
-          err?.errno === 1213 ||
-          err?.code === "ER_DUP_ENTRY" ||
-          err?.code === "ER_LOCK_DEADLOCK";
+          mysqlErr?.errno === 1062 ||
+          mysqlErr?.errno === 1213 ||
+          mysqlErr?.code === "ER_DUP_ENTRY" ||
+          mysqlErr?.code === "ER_LOCK_DEADLOCK";
         if (isRetryableConflict && !this.txContext.getStore() && attempt + 1 < MAX_INSERT_RACE_ATTEMPTS) {
           await new Promise((resolve) => setTimeout(resolve, 1 + Math.floor(Math.random() * 5)));
           continue;
@@ -741,7 +649,7 @@ export class MysqlDriver implements Driver {
         "SELECT GET_LOCK(?, 10) AS acquired",
         [lockName],
       );
-      lockHeld = Number((lockRows[0] as any)?.acquired ?? 0) === 1;
+      lockHeld = Number((lockRows[0] as { acquired?: unknown } | undefined)?.acquired ?? 0) === 1;
       if (!lockHeld) {
         throw new KvdbConnectionError(`Timed out waiting for MySQL schema lock "${lockName}"`);
       }
@@ -758,7 +666,9 @@ export class MysqlDriver implements Driver {
         [name],
       );
       const existing = existingRows[0];
-      const existingSchemaJson = existing ? (existing as Record<string, any>).schema_json : undefined;
+      const existingSchemaJson = existing
+        ? (existing as { schema_json?: string }).schema_json
+        : undefined;
       if (existingSchemaJson && schema && !schemasEqual(JSON.parse(existingSchemaJson) as TableSchema, schema)) {
         throw new KvdbConfigError(`Schema conflict for table ${name}`);
       }
@@ -850,9 +760,10 @@ export class MysqlDriver implements Driver {
       await exec.query(
         `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${idxName}\` ON \`${table}\` (${colList})`,
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const mysqlErr = err as MysqlErrorLike | null | undefined;
       // Ignore if index already exists
-      if (err?.errno !== 1061 && !String(err?.message).includes("Duplicate key name")) {
+      if (mysqlErr?.errno !== 1061 && !String(mysqlErr?.message).includes("Duplicate key name")) {
         throw err;
       }
     }

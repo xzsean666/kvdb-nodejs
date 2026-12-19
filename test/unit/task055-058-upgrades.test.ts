@@ -328,7 +328,7 @@ describe("TASK-055~058: Milestone 7 Upgrades (Sorting, Batching, Hooks, PubSub, 
     expect(l2GetManySpy).toHaveBeenCalledTimes(1);
     expect(cacheGetSpy).not.toHaveBeenCalled();
     // L1 was backfilled cleanly
-    expect((await l1.get((docs as any).cacheKey("d1", false))) !== undefined).toBe(true);
+    expect((await l1.get(docs.resolvePhysicalKey("d1"))) !== undefined).toBe(true);
 
     // softDelete count works accurately with _deletedAt projection
     await docs.delete("d2");

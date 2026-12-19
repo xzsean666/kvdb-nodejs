@@ -23,7 +23,7 @@ function validateBlobKey(key: string): void {
   }
 }
 
-function assertBlobSupported(table: Table<any>): void {
+function assertBlobSupported(table: { readonly softDeleteEnabled: boolean }): void {
   if (table.softDeleteEnabled) {
     throw new KvdbError(
       "CONFIG",
@@ -72,19 +72,13 @@ function computeRemainingTtl(expiresAt: number | undefined): number | undefined 
   return Math.max(1, expiresAt - Date.now());
 }
 
-function chunkTtlFor(optionsTtlMs: number | undefined, expiresAt: number | undefined): number | undefined {
-  if (expiresAt === undefined || !Number.isFinite(expiresAt)) return optionsTtlMs;
-  // Write chunks with full requested ttlMs so chunk expiry is always >= meta expiry (targetExpiresAt)
-  return optionsTtlMs;
-}
-
 export class BlobStorage {
   /**
    * Slice and write a large data payload into chunked storage with versioned chunks
    * so overwrites never tear concurrent reads and orphaned chunks are cleaned up.
    */
-  static async putBlob(
-    table: Table<any>,
+  static async putBlob<V, C extends Record<string, unknown>>(
+    table: Table<V, C>,
     key: string,
     data: Buffer | Uint8Array | string,
     options: BlobOptions = {},
@@ -147,8 +141,9 @@ export class BlobStorage {
         const slice = buffer.subarray(start, end);
         const cKey = chunkKey(key, i, version);
         writtenChunkKeys.push(cKey);
-        await table.set(cKey, slice.toString("base64"), {
-          ttlMs: chunkTtlFor(options.ttlMs, expiresAt),
+        // Write chunks with full requested ttlMs so chunk expiry is always >= meta expiry
+        await table.set(cKey, slice.toString("base64") as unknown as V, {
+          ttlMs: options.ttlMs,
           skipCache,
         });
       }
@@ -158,7 +153,7 @@ export class BlobStorage {
       await Promise.all(workers);
 
       metaWriteAttempted = true;
-      await table.set(`_blob:${key}:meta`, meta, {
+      await table.set(`_blob:${key}:meta`, meta as unknown as V, {
         ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
       });
     } catch (err) {
@@ -184,8 +179,8 @@ export class BlobStorage {
   /**
    * Stream a large payload into chunked storage without holding the entire Buffer in memory.
    */
-  static async putBlobStream(
-    table: Table<any>,
+  static async putBlobStream<V, C extends Record<string, unknown>>(
+    table: Table<V, C>,
     key: string,
     stream: AsyncIterable<Buffer | Uint8Array | string>,
     options: BlobOptions = {},
@@ -223,9 +218,10 @@ export class BlobStorage {
       }
       const cKey = chunkKey(key, chunkIdx++, version);
       writtenChunkKeys.push(cKey);
+      // Write chunks with full requested ttlMs so chunk expiry is always >= meta expiry
       const task = table
-        .set(cKey, slice.toString("base64"), {
-          ttlMs: chunkTtlFor(options.ttlMs, expiresAt),
+        .set(cKey, slice.toString("base64") as unknown as V, {
+          ttlMs: options.ttlMs,
           skipCache,
         })
         .catch((err) => {
@@ -299,7 +295,7 @@ export class BlobStorage {
         version,
       };
       metaWriteAttempted = true;
-      await table.set(`_blob:${key}:meta`, meta, {
+      await table.set(`_blob:${key}:meta`, meta as unknown as V, {
         ttlMs: computeRemainingTtl(expiresAt) ?? options.ttlMs,
       });
       await this.cleanupReplacedVersion(table, key, previousMeta, version);
@@ -323,8 +319,8 @@ export class BlobStorage {
   /**
    * Retrieve and reassemble all chunks into a complete Buffer.
    */
-  static async getBlob(
-    table: Table<any>,
+  static async getBlob<V, C extends Record<string, unknown>>(
+    table: Table<V, C>,
     key: string,
   ): Promise<Buffer | undefined> {
     assertBlobSupported(table);
@@ -363,8 +359,8 @@ export class BlobStorage {
   /**
    * Stream chunks of a stored blob sequentially without buffering the entire payload in memory.
    */
-  static async *getBlobStream(
-    table: Table<any>,
+  static async *getBlobStream<V, C extends Record<string, unknown>>(
+    table: Table<V, C>,
     key: string,
   ): AsyncGenerator<Buffer, void, unknown> {
     assertBlobSupported(table);
@@ -438,19 +434,19 @@ export class BlobStorage {
   /**
    * Read the metadata manifest of a blob.
    */
-  static async getBlobMeta(
-    table: Table<any>,
+  static async getBlobMeta<V, C extends Record<string, unknown>>(
+    table: Table<V, C>,
     key: string,
   ): Promise<BlobMeta | undefined> {
     validateBlobKey(key);
-    return (await table.get(`_blob:${key}:meta`)) as BlobMeta | undefined;
+    return (await table.get(`_blob:${key}:meta`)) as unknown as BlobMeta | undefined;
   }
 
   /**
    * Delete a blob, including all its chunk slices and metadata manifest.
    */
-  static async deleteBlob(
-    table: Table<any>,
+  static async deleteBlob<V, C extends Record<string, unknown>>(
+    table: Table<V, C>,
     key: string,
   ): Promise<boolean> {
     assertBlobSupported(table);
@@ -479,8 +475,8 @@ export class BlobStorage {
     return true;
   }
 
-  private static async cleanupReplacedVersion(
-    table: Table<any>,
+  private static async cleanupReplacedVersion<V, C extends Record<string, unknown>>(
+    table: Table<V, C>,
     key: string,
     previousMeta: BlobMeta | undefined,
     currentVersion: string,

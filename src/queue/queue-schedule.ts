@@ -1,0 +1,229 @@
+// Cron & interval scheduling helpers for Queue.
+
+import { randomUUID } from "node:crypto";
+import type { KVDB } from "../core/kvdb.js";
+import type { Table } from "../core/table.js";
+import { KvdbConfigError } from "../core/errors.js";
+import { getNextCronTime } from "../schedule/cron-parser.js";
+import type { CronOrInterval, ScheduledJob, ScheduleOptions } from "../schedule/types.js";
+import type { Job, JobData, JobOptions } from "./types.js";
+import type { QueueColumns } from "./queue.js";
+
+const SCHED_SKIP = Symbol("kvdb.queue.schedSkip");
+
+export interface StoredSchedule<Payload> extends ScheduledJob<Payload> {
+  lastTriggeredJobId?: string;
+  scheduleToken?: string;
+}
+
+export interface QueueScheduleHost<Payload, Result> {
+  readonly name: string;
+  readonly encodedQueueName: string;
+  readonly db: KVDB;
+  readonly table: Table<JobData<Payload, Result>, QueueColumns>;
+  scheduleTable?: Table<StoredSchedule<Payload>>;
+  validateJobOptions(options: JobOptions): void;
+  push(payload: Payload, options?: JobOptions): Promise<Job<Payload, Result>>;
+}
+
+export function scheduleKey(encodedQueueName: string, scheduleName: string): string {
+  return `${encodedQueueName}::${encodeURIComponent(scheduleName)}`;
+}
+
+export function scheduleJobPrefix(encodedQueueName: string, scheduleName: string): string {
+  return `sched:${encodedQueueName}::${encodeURIComponent(scheduleName)}:`;
+}
+
+export function getScheduleTable<Payload, Result>(
+  host: QueueScheduleHost<Payload, Result>,
+): Table<StoredSchedule<Payload>> {
+  if (!host.scheduleTable) {
+    host.scheduleTable = host.db.table<StoredSchedule<Payload>>("_kvdb_schedules", {
+      autoBatch: false,
+      cache: false,
+      internal: true,
+    });
+  }
+  return host.scheduleTable;
+}
+
+/**
+ * Register a distributed recurring schedule (standard 5-field Cron or interval).
+ * Automatically enqueues the next delayed run into the queue.
+ */
+export async function schedule<Payload, Result>(
+  host: QueueScheduleHost<Payload, Result>,
+  name: string,
+  cronOrInterval: CronOrInterval,
+  payload: Payload,
+  options: ScheduleOptions = {},
+): Promise<ScheduledJob<Payload>> {
+  if (typeof name !== "string" || name.trim().length === 0) {
+    throw new KvdbConfigError("Schedule name must be a non-empty string");
+  }
+  host.validateJobOptions(options);
+  const now = Date.now();
+  let cron: string | undefined;
+  let everyMs: number | undefined;
+
+  if (typeof cronOrInterval === "string") {
+    cron = cronOrInterval;
+  } else {
+    cron = cronOrInterval.cron;
+    everyMs = cronOrInterval.everyMs;
+  }
+
+  if (!cron && (typeof everyMs !== "number" || !Number.isFinite(everyMs) || everyMs <= 0)) {
+    throw new KvdbConfigError("Schedule requires a valid cron expression or positive finite everyMs interval");
+  }
+
+  const nextRunAt = cron ? getNextCronTime(cron, now) : now + everyMs!;
+
+  const scheduleToken = randomUUID();
+  const scheduledJob: StoredSchedule<Payload> = {
+    name,
+    queue: host.name,
+    cron,
+    everyMs,
+    payload,
+    options,
+    nextRunAt,
+    createdAt: now,
+    scheduleToken,
+  };
+
+  const scheduleTable = getScheduleTable(host);
+  await scheduleTable.set(scheduleKey(host.encodedQueueName, name), scheduledJob);
+
+  // Enqueue the delayed job with deterministic jobId to prevent duplicates
+  const jobId = `${scheduleJobPrefix(host.encodedQueueName, name)}${nextRunAt}`;
+  await host.push(payload, {
+    ...options,
+    jobId,
+    delayMs: Math.max(0, nextRunAt - now),
+  });
+
+  return {
+    name,
+    queue: host.name,
+    cron,
+    everyMs,
+    payload,
+    options,
+    nextRunAt,
+    createdAt: now,
+  };
+}
+
+/**
+ * Remove a recurring schedule.
+ */
+export async function unschedule<Payload, Result>(
+  host: QueueScheduleHost<Payload, Result>,
+  name: string,
+): Promise<boolean> {
+  const scheduleTable = getScheduleTable(host);
+  const deleted = await scheduleTable.delete(scheduleKey(host.encodedQueueName, name));
+  try {
+    const schedPrefix = scheduleJobPrefix(host.encodedQueueName, name);
+    const CANCEL_CHUNK_SIZE = 200;
+    const chunk: Array<string | number> = [];
+    for await (const rec of host.table.findRecordsCursor({
+      where: { state: { $in: ["delayed", "waiting"] } },
+      select: ["_id"],
+    })) {
+      if (String(rec.key).startsWith(schedPrefix)) {
+        chunk.push(rec.key);
+        if (chunk.length >= CANCEL_CHUNK_SIZE) {
+          await host.table.deleteMany(chunk.splice(0, chunk.length));
+        }
+      }
+    }
+    if (chunk.length > 0) {
+      await host.table.deleteMany(chunk);
+    }
+  } catch {
+    // Best-effort cancellation of future queued occurrences
+  }
+  return deleted;
+}
+
+/**
+ * List all registered schedules for this queue.
+ */
+export async function listScheduled<Payload, Result>(
+  host: QueueScheduleHost<Payload, Result>,
+): Promise<ScheduledJob<Payload>[]> {
+  const scheduleTable = getScheduleTable(host);
+  const records = await scheduleTable.getByPrefix(`${host.encodedQueueName}::`);
+  return records
+    .filter((r) => r.value && r.value.queue === host.name)
+    .map((r) => {
+      const { lastTriggeredJobId: _last, scheduleToken: _tok, ...publicSched } = r.value;
+      return publicSched;
+    });
+}
+
+/**
+ * Proactively enqueue the next occurrence of a recurring schedule when a job is claimed or dead-lettered.
+ */
+export async function triggerNextSchedule<Payload, Result>(
+  host: QueueScheduleHost<Payload, Result>,
+  jobId: string,
+): Promise<void> {
+  const queuePrefix = `sched:${host.encodedQueueName}::`;
+  if (!jobId.startsWith(queuePrefix)) return;
+  const lastColon = jobId.lastIndexOf(":");
+  if (lastColon <= queuePrefix.length) return;
+  let scheduleName: string;
+  try {
+    scheduleName = decodeURIComponent(jobId.slice(queuePrefix.length, lastColon));
+  } catch {
+    return;
+  }
+  if (!scheduleName) return;
+
+  const schedKey = scheduleKey(host.encodedQueueName, scheduleName);
+  const scheduleTable = getScheduleTable(host);
+  let claimedSched: StoredSchedule<Payload> | undefined;
+  try {
+    await scheduleTable.update(schedKey, (curr) => {
+      if (!curr || curr.lastTriggeredJobId === jobId) {
+        throw SCHED_SKIP;
+      }
+      claimedSched = curr;
+      return { ...curr, lastTriggeredJobId: jobId };
+    });
+  } catch (err) {
+    if (err === SCHED_SKIP) return;
+    // Keep pop() resilient if the schedule table itself is temporarily unavailable.
+    return;
+  }
+  if (!claimedSched) return;
+
+  const now = Date.now();
+  let nextRunAt = 0;
+  if (claimedSched.cron) {
+    nextRunAt = getNextCronTime(claimedSched.cron, now);
+  } else if (
+    typeof claimedSched.everyMs === "number" &&
+    Number.isFinite(claimedSched.everyMs) &&
+    claimedSched.everyMs > 0
+  ) {
+    nextRunAt = now + claimedSched.everyMs;
+  }
+
+  if (nextRunAt > 0) {
+    // Guard against resurrection if unschedule() or a replacement schedule() ran concurrently
+    const stillActive = await scheduleTable.get(schedKey);
+    if (!stillActive || stillActive.scheduleToken !== claimedSched.scheduleToken) {
+      return;
+    }
+    const nextJobId = `${scheduleJobPrefix(host.encodedQueueName, scheduleName)}${nextRunAt}`;
+    await host.push(claimedSched.payload, {
+      ...claimedSched.options,
+      jobId: nextJobId,
+      delayMs: Math.max(0, nextRunAt - now),
+    });
+  }
+}

@@ -67,12 +67,15 @@
 
 ---
 
-## 4. 后续可继续收口的 P2 债务与验证命令
+## 4. P2 架构瘦身与复审收口（已落地）
 
-### P2 建议（不阻塞当前发布）
-- 继续拆分 `src/core/table.ts`（~2,300 行）与 `src/queue/queue.ts`（~855 行）。
-- 抽取 `drivers/shared/` 中的通用 `findCursor` 三分支分页骨架与 PG/MySQL 公共 `SchemaTable` / `purgeExpired` 辅助函数。
-- 逐步收敛 `src/` 内剩余 `any`（尤其是 `mongo-schema-table.ts`）与静默 `.catch(() => {})`。
+- **模块认知拆分**（零运行时循环依赖）：
+  - `src/core/table.ts`：`2,323 → 715` 行（`-69.2%`），拆出 `src/core/table-read.ts`（731L）与 `src/core/table-write.ts`（~1,115L）。
+  - `src/queue/queue.ts`：`1,000 → 549` 行（`-45.1%`），拆出 `src/queue/queue-schedule.ts`（229L）与 `src/queue/queue-admin.ts`（164L）。
+  - `src/core/kvdb.ts`：`840 → 719` 行，拆出 `src/core/kvdb-factory.ts`（129L）。
+  - 公共 SQL 游标分页：`src/drivers/shared/sql-cursor.ts`，收口 PG/MySQL 4 份 `findCursor`（`-360` 行）。
+- **类型安全**：全仓 `src/` 的 `any` 从 **116 处降至 6 处**（`-94.8%`，其中 5 处为 `kvdb.ts` 泛型协变占位，1 处为 `batcher.ts` Promise resolver）。
+- **复审收口修复**：修复 `beforeWrite` 原地修改二级键同步、`runUpdate` pending TTL 保留、`runUpdateRecord` 软删除屏蔽、`runTrySetIfAbsent` `undefined` 校验、`Table.schemaDriver()` 不缓存瞬态网络错误、`_sort_val` 保留字与移除死选项 `pkRowField`、`escapeSqlLike` 去重、`$like` SQL 长度上限、`pubsub.ts` 本地订阅不再泄漏 `_sender`、`parser.ts` 顶部规范 import。
 
 ### 验证命令指南
 ```bash

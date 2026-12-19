@@ -12,6 +12,13 @@ const DEFAULT_RETRY_INTERVAL_MS = 100;
 const MAX_CUSTOM_TABLES = 100;
 const MAX_STORED_ERROR_LEN = 512;
 
+function getErrorMessage(err: unknown): unknown {
+  if (err && typeof err === "object" && "message" in err) {
+    return (err as { message?: unknown }).message;
+  }
+  return undefined;
+}
+
 export class IdempotencyManager {
   private readonly db: KVDB;
   private readonly defaultTableName: string;
@@ -110,8 +117,8 @@ export class IdempotencyManager {
           { upsert: true, ttlMs: pendingTtlMs },
         );
         claimed = true;
-      } catch (err: any) {
-        if (err?.message !== "__KVDB_IDEMPOTENT_BUSY__") {
+      } catch (err: unknown) {
+        if (getErrorMessage(err) !== "__KVDB_IDEMPOTENT_BUSY__") {
           const isContention =
             err instanceof KvdbConnectionError && err.message.includes("write contention");
           if (!isContention) {
@@ -153,13 +160,14 @@ export class IdempotencyManager {
         }
         try {
           result = await fn();
-        } catch (err: any) {
+        } catch (err: unknown) {
           finished = true;
           if (heartbeatTimer) {
             clearInterval(heartbeatTimer);
             heartbeatTimer = undefined;
           }
-          const rawErrMsg = err?.message ?? String(err);
+          const msgProp = getErrorMessage(err);
+          const rawErrMsg = msgProp !== undefined && msgProp !== null ? String(msgProp) : String(err);
           const errMsg = rawErrMsg.length > MAX_STORED_ERROR_LEN
             ? rawErrMsg.slice(0, MAX_STORED_ERROR_LEN)
             : rawErrMsg;
@@ -206,8 +214,8 @@ export class IdempotencyManager {
             },
             { ttlMs },
           )
-          .catch((err: any) => {
-            if (err?.message !== "__KVDB_CLAIM_LOST__") throw err;
+          .catch((err: unknown) => {
+            if (getErrorMessage(err) !== "__KVDB_CLAIM_LOST__") throw err;
           });
         return result;
       }

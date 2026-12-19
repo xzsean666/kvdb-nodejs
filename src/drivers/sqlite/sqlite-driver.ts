@@ -9,7 +9,7 @@
 // external native dependencies or C++ compilation.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import type {
   Driver,
   DriverFactory,
@@ -486,10 +486,10 @@ class SqliteDriver implements Driver {
     where: QueryNode,
     options: FindOptions = {},
     keyPrefix?: string,
-  ): { sql: string; params: unknown[]; selectPaths?: ReturnType<typeof parseSelectPaths> } {
+  ): { sql: string; params: SQLInputValue[]; selectPaths?: ReturnType<typeof parseSelectPaths> } {
     const compiled = compileWhere(where, this.dialect);
     const clauses = [`("expires_at" IS NULL OR "expires_at" > ?)`, `(${compiled.sql})`];
-    const params: unknown[] = [Date.now(), ...compiled.params];
+    const params: SQLInputValue[] = [Date.now(), ...(compiled.params as SQLInputValue[])];
     if (keyPrefix) {
       clauses.push(`"key" LIKE ? ESCAPE '\\'`);
       params.push(`${escapeLike(keyPrefix)}%`);
@@ -518,7 +518,7 @@ class SqliteDriver implements Driver {
     return this.withTxIsolation(() => {
       const { sql, params, selectPaths } = this.buildFindSql(where, options, keyPrefix);
       const stmt = getCachedStatement(this.queryStatements, this.database, sql);
-      const rows = stmt.all(...(params as any[])) as { key: string; value?: string; _proj?: string }[];
+      const rows = stmt.all(...params) as { key: string; value?: string; _proj?: string }[];
       return rows.map((row) => ({
         key: row.key,
         value: selectPaths
@@ -539,7 +539,7 @@ class SqliteDriver implements Driver {
     const yieldEvery = options.yieldEvery && options.yieldEvery > 0 ? options.yieldEvery : 0;
     let count = 0;
     try {
-      for (const row of stmt.iterate(...(params as any[])) as Iterable<{
+      for (const row of stmt.iterate(...params) as Iterable<{
         key: string;
         value?: string;
         _proj?: string;
@@ -564,7 +564,7 @@ class SqliteDriver implements Driver {
     return this.withTxIsolation(() => {
       const compiled = compileWhere(where, this.dialect);
       const clauses = [`("expires_at" IS NULL OR "expires_at" > ?)`, `(${compiled.sql})`];
-      const params: unknown[] = [Date.now(), ...compiled.params];
+      const params: SQLInputValue[] = [Date.now(), ...(compiled.params as SQLInputValue[])];
       if (keyPrefix) {
         clauses.push(`"key" LIKE ? ESCAPE '\\'`);
         params.push(`${escapeLike(keyPrefix)}%`);
@@ -572,7 +572,7 @@ class SqliteDriver implements Driver {
 
       const sql = `SELECT COUNT(*) AS c FROM ${quoteIdent(this.table)} WHERE ${clauses.join(" AND ")}`;
       const stmt = getCachedStatement(this.queryStatements, this.database, sql);
-      const row = stmt.get(...(params as any[])) as { c: number };
+      const row = stmt.get(...params) as { c: number };
       return row.c;
     });
   }
@@ -646,7 +646,7 @@ class SqliteDriver implements Driver {
                 ([column, definition]) =>
                   `${quoteIdent(column)} ${sqliteType(definition.type)}${
                     definition.nullable === false ? " NOT NULL" : ""
-                  }${definition.default !== undefined ? ` DEFAULT ${sqlDefault(definition.default)}` : ""}`,
+                  }${definition.default !== undefined ? ` DEFAULT ${formatSqlDefault(definition.default)}` : ""}`,
               )
               .join(",\n");
             const tsDefs =
@@ -780,7 +780,11 @@ class SqliteDriver implements Driver {
     });
   }
 
-  private readonly schemaTables = new Set<SqliteSchemaTable<any>>();
+  private readonly schemaTables = new Set<{
+    readonly logicalTableName: string;
+    readonly physicalTableName: string;
+    dispose(): void;
+  }>();
 
   raw(): DatabaseSync {
     return this.database;
@@ -826,15 +830,11 @@ class SqliteDriver implements Driver {
     closeStatement(this.statements?.delete);
     closeStatement(this.statements?.getByPrefix);
     closeStatement(this.statements?.deleteByPrefix);
-    (this as any).statements = undefined;
+    (this as unknown as { statements?: unknown }).statements = undefined;
     for (const tbl of this.schemaTables) {
       tbl.dispose();
     }
     this.schemaTables.clear();
     this.database.close();
   }
-}
-
-function sqlDefault(value: unknown): string {
-  return formatSqlDefault(value);
 }

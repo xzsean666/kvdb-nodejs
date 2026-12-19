@@ -98,7 +98,7 @@ export type InferKeysRecord<T extends Record<string, KeyDefinition>> = {
 };
 
 export type InferSchemaColumns<S> =
-  S extends MultiKeySchema<infer K, any> ? K :
+  S extends MultiKeySchema<infer K, PrimaryKeyType> ? K :
   S extends TableSchema<infer C> ? C :
   Record<string, unknown>;
 
@@ -119,7 +119,10 @@ export function defineSchema<
   InferKeysRecord<Keys>,
   PK extends PrimaryKeyDefinition<infer P> ? P : PrimaryKeyType
 > {
-  return definition as any;
+  return definition as unknown as MultiKeySchema<
+    InferKeysRecord<Keys>,
+    PK extends PrimaryKeyDefinition<infer P> ? P : PrimaryKeyType
+  >;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -127,6 +130,7 @@ const CORE_RESERVED = new Set([
   "value",
   "expires_at",
   "_id",
+  "_sort_val",
   "__proto__",
   "constructor",
   "prototype",

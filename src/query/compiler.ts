@@ -205,6 +205,9 @@ function compileCompare(
     const textLeft = dialect.scalarAt(path, "");
     const strGuard = dialect.isString ? `${dialect.isString(path)} AND ` : "";
     if (op === "$like") {
+      if (value.length > 1024) {
+        throw new KvdbQueryError(`$like pattern exceeds maximum length of 1024 characters at "${path.source}"`);
+      }
       return `(${strGuard}${textLeft} LIKE ${bind(dialect, params, value)})`;
     }
     const pattern =

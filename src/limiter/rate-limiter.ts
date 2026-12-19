@@ -92,8 +92,9 @@ export class RateLimiter {
           { upsert: true, ttlMs: windowMs * 2 },
         );
         return this.buildResult(attemptNow, attemptCurWindow, prevVal, curVal);
-      } catch (err: any) {
-        if (err?.message === "__KVDB_RATE_LIMITED__" && rejectedResult) {
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : undefined;
+        if (msg === "__KVDB_RATE_LIMITED__" && rejectedResult) {
           return rejectedResult;
         }
         const isContention =
