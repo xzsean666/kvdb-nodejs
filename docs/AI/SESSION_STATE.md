@@ -9,7 +9,7 @@
 
 - **当前 Goal**: v2.0.0 — 零历史包袱、数据安全优先、全组件生产可靠性加固（默认开启已加固的 `autoBatch` 且关键表支持 `autoBatch: false`、`close()` 不吞 flush 错误、`set(k, undefined)` 显式报错、外部 `Cache` 所有权隔离、懒加载 `node:sqlite`、全驱动死锁修复、扩展组件生产保障）
 - **当前 Task**: `TASK-001` ~ `TASK-073` + v2.0.0 全面审计与加固全部完成
-- **当前状态**: **DONE**（`package.json` 已升级至 `2.0.0`；`pnpm lint` 0 错误；`pnpm build` 无顶层 `node:sqlite`；`pnpm test` 52 passed / 6 skipped / 454 passed；27/27 示例通过）
+- **当前状态**: **DONE**（`package.json` 已升级至 `2.0.0`；`pnpm lint` 0 错误；`pnpm build` 无顶层 `node:sqlite`；`pnpm test` 本地实测 **54 passed / 6 skipped（60 个测试文件）、478 passed / 54 skipped（532 用例）**；27/27 示例通过）
 
 ---
 
@@ -69,7 +69,7 @@
 
 ## 4. v1.0.0 架构瘦身、统一契约与文档清理（`TASK-072` ~ `TASK-073`）
 
-- **模块认知拆分**（零运行时循环依赖，全仓 **0 个文件 ≥ 800 行**，最大 `redis-driver.ts` 766 行）：
+- **模块认知拆分**（零运行时循环依赖；注：v2.0.0 加固后共有 4 个文件略超 800 行：`mongo-schema-table.ts` 859L、`redis-driver.ts` 856L、`table.ts` 816L、`mysql-schema-table.ts` 808L）：
   - `src/core/table.ts`：`2,323 → 735` 行，拆出 `table-read.ts`（742L）、`table-write.ts`（699L）、`table-delete.ts`（377L）。
   - `src/queue/queue.ts`：`1,000 → 548` 行，拆出 `queue-schedule.ts`（229L）、`queue-admin.ts`（164L）。
   - `src/core/kvdb.ts`：`840 → 719` 行，拆出 `kvdb-factory.ts`（129L）。
@@ -103,7 +103,19 @@ pnpm test:compliance:all
   - 修正 `src/queue/*.ts` 与 `src/core/batcher.ts` 的任务文档引用路径。
 - **代码与类型细节收口**：
   - [batcher.ts](file:///ssd0/git/kvdb-nodejs/src/core/batcher.ts)：`PendingBatchItem.resolves` 从 `any` 收紧为 `boolean`。
-  - [sqlite-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-driver.ts) 与 [sqlite-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-schema-table.ts)：`statements` 改为可选并通过 `requireStatements()` 抛出显式 `KvdbConnectionError`，消除关闭/销毁处的 `as unknown as`；并将建表/建索引 DDL（`createSqliteSchemaTableDdl`）下沉至 `sqlite-schema-table.ts`，`sqlite-driver.ts` 降至 746 行，全仓保持 0 个文件 ≥ 800 行。
+  - [sqlite-driver.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-driver.ts) 与 [sqlite-schema-table.ts](file:///ssd0/git/kvdb-nodejs/src/drivers/sqlite/sqlite-schema-table.ts)：`statements` 改为可选并通过 `requireStatements()` 抛出显式 `KvdbConnectionError`，消除关闭/销毁处的 `as unknown as`；并将建表/建索引 DDL（`createSqliteSchemaTableDdl`）下沉至 `sqlite-schema-table.ts`，`sqlite-driver.ts` 降至 746 行（后续 v2.0.0 加固后为 760 行）。
   - [cache.ts](file:///ssd0/git/kvdb-nodejs/src/cache/cache.ts)：修复错位注释。
   - 为 `metrics.ts`、`sqlite-store.ts`、`cache.ts`、`pubsub.ts` 的 4 处空 `catch {}` 补充原因注释。
 - **测试命名领域化**：将 17 个 `test/unit/taskNNN-*.test.ts` 重命名为按功能域组织的清晰文件名，同步更新 [TASK_INDEX.md](file:///ssd0/git/kvdb-nodejs/docs/AI/TASK_INDEX.md) 与本文件。
+
+---
+
+## 6. 文档定位与元数据对齐（2026-12-19）
+
+- **定位修正**：明确 `kvdb-sdk` 核心目标是 **AI 友好、易用、零外部基础设施起步、生产可用且可靠**，不替代 Drizzle/Prisma/Kysely（强关系/JOIN）、BullMQ/Temporal（大规模分布式队列）或专业 Redis 集群。已同步至 [README.md](file:///ssd0/git/kvdb-nodejs/README.md)、[AGENTS.md](file:///ssd0/git/kvdb-nodejs/AGENTS.md)、[GOAL.md](file:///ssd0/git/kvdb-nodejs/docs/AI/GOAL.md)、[SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md)、[ARCHITECTURE.md](file:///ssd0/git/kvdb-nodejs/docs/ARCHITECTURE.md) 与 [SKILL.md](file:///ssd0/git/kvdb-nodejs/docs/AI/SKILL.md)。
+- **元数据与示例修正**：
+  - [package.json](file:///ssd0/git/kvdb-nodejs/package.json)：补齐 `author`、`homepage`、`repository`、`bugs` 字段。
+  - [README.md](file:///ssd0/git/kvdb-nodejs/README.md)：`RateLimiter` 示例改用 `result.retryAfterMs`（与 `RateLimitResult` 语义一致），修正测试文件数/用例数描述。
+  - [SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md)：更新 `v2.0.0` 当前版本说明与 `RateLimitResult` 示例（补齐 `retryAfterMs: 0`）。
+  - [AGENTS.md](file:///ssd0/git/kvdb-nodejs/AGENTS.md)：同步当前状态为 `v2.0.0` 与 5 驱动现状。
+  - 本文件：修正过期测试统计与文件行数描述。

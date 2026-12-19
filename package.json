@@ -4,6 +4,15 @@
   "description": "High-performance, multi-driver, extensible KV Database SDK for Node.js — unified data interface, JSON query, and an independent cache system.",
   "type": "module",
   "license": "MIT",
+  "author": "xzsean666",
+  "homepage": "https://github.com/xzsean666/kvdb-nodejs#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xzsean666/kvdb-nodejs.git"
+  },
+  "bugs": {
+    "url": "https://github.com/xzsean666/kvdb-nodejs/issues"
+  },
   "sideEffects": false,
   "engines": {
     "node": ">=22.13.0"

@@ -7,7 +7,9 @@
 
 ## 1. 项目定位与核心愿景
 
-**KVDB SDK** 是一个面向 Node.js 的**高性能、多驱动、可扩展**的 Key-Value 与真实物理 Schema Database SDK。
+**KVDB SDK** 是一个面向 Node.js 的 **AI 友好、易用、生产可用且可靠** 的多驱动 Key-Value 与轻量物理 Schema Database SDK。
+
+> 定位边界：**不试图替代成熟的专用基础设施**（强关系与多表 JOIN 用 Drizzle/Prisma/Kysely；大规模分布式队列用 BullMQ/Temporal；超高吞吐缓存与锁集群用专业 Redis 集群）。它瞄准的是“**零外部基础设施起步、认知负担低、默认安全可靠、可平滑切换 5 大后端**”的应用层甜蜜区。
 
 ### 核心定位
 
@@ -79,6 +81,7 @@
 - [x] 零配置 `KVDB.open`、`Symbol.asyncDispose`、`defineSchema`、高频 DX 原语与 Multi-Key `path` 自动同步 / `insert()`（`TASK-064` ~ `TASK-070`）
 - [x] 全面深度审计修复、认知拆分（`table-read`/`table-write`/`table-delete`/`queue-schedule`/`queue-admin`/`sql-cursor`/`sql-driver-utils`）、`any` 清零（116 → 6）、字符串哨兵清零（12 → 0）（`TASK-071` ~ `TASK-072`）
 - [x] **v1.0.0 大版本跨越**：彻底移除对外 `columns` 兼容别名，全面统一 `keys`，修复 MySQL 显式 JSON `null` 语义（`TASK-073`）
+- [x] **v2.0.0 安全优先与零历史包袱加固**：默认开启已加固的 `adaptive` `autoBatch` 与 `close()` 报错透传、`set(k, undefined)` 显式报错、外部 `Cache` 所有权隔离、懒加载 `node:sqlite`、全驱动死锁修复、扩展组件生产保障（详见 `CHANGELOG.md`）
 
 
 ---
@@ -91,6 +94,7 @@
 3. **严格向后兼容**：所有普通 KV 接口行为不受 Schema Table 升级影响；所有公开 API 变动有明确版本演进说明。
 
 ### 非目标 (Non-Goals)
+- 不试图替代成熟的专用方案：不做强关系 ORM / 多表 JOIN（请用 Drizzle/Prisma/Kysely），不做大规模分布式编排队列集群（请用 BullMQ/Temporal），不做专业分布式缓存集群。
 - 不自己造连接池轮子（透传各后端成熟连接池，如 `pg.Pool`、`MongoClient`）。
 - 不把底层降级为最低公分母（通过 `capabilities` 和 `raw()` 逃生通道保留各数据库独特能力）。
 - 不在数据写入路径进行隐式 DDL / 自动改表（所有结构变更走显式迁移）。

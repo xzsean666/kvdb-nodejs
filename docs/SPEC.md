@@ -2,6 +2,7 @@
 
 > 本文件定义**对外契约与行为规格**:API 形态、数据模型、语义、边界条件。
 > 它是实现(Step 4)的验收标准,也是合规测试套件的依据。
+> **定位说明**: `kvdb-sdk` 聚焦 **AI 友好、易用、零外部基础设施起步、生产可用且可靠**，不替代强关系 ORM（Drizzle/Prisma/Kysely）、大规模分布式任务队列（BullMQ/Temporal）或专业 Redis 集群。
 > 注意:以下代码块是**规格示意**,不是实现。
 
 ---
@@ -191,7 +192,7 @@ class UserService {
 
 ## 13. 设计边界与非目标
 
-- 5 大后端（SQLite 原生 `node:sqlite`、PostgreSQL、MySQL、MongoDB、Redis）已在 v1.0.0 全量支持并通过 Docker 实库合规验证。
+- 5 大后端（SQLite 原生 `node:sqlite`、PostgreSQL、MySQL、MongoDB、Redis）已全量支持并通过 Docker 实库合规验证（当前版本 `v2.0.0`）。
 - typed JSON path 的编译期校验。
 - 跨 namespace / 跨实例分布式事务。
 - 分布式缓存强一致性协议。
@@ -568,7 +569,7 @@ const limiter = db.rateLimiter({
 });
 
 const res = await limiter.consume(ip);
-// res: { allowed: true, remaining: 99, resetMs: 58200, current: 1, limit: 100 }
+// res: { allowed: true, remaining: 99, resetMs: 58200, retryAfterMs: 0, current: 1, limit: 100 }
 if (!res.allowed) {
   throw new KvdbRateLimitError("Too Many Requests");
 }

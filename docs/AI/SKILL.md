@@ -6,6 +6,8 @@ description: "Node.js (>=22.13/24/26) multi-driver KV + Multi-Key physical index
 # kvdb-sdk AI Skill & Verified Integration Guide
 
 > 所有 API 签名均已对照 `src/` 源码核实，专供 AI 编程助手与开发者快速、零幻觉地接入或维护 `kvdb-sdk`（当前版本 `2.0.0`）。
+>
+> **定位边界**：聚焦 **AI 友好、易用、零外部基础设施起步、生产可用且可靠**。强关系/多表 JOIN 场景请推荐 Drizzle/Prisma/Kysely；超大规模分布式队列/调度请推荐 BullMQ/Temporal；超高吞吐分布式缓存/网关限流请推荐专业 Redis 集群方案。
 
 ---
 

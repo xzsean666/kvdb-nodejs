@@ -1,8 +1,10 @@
 # kvdb-sdk
 
-A high-performance, multi-driver, extensible **KV Database SDK** for Node.js (>=22/24/26):
-a unified data interface across **SQLite / PostgreSQL / MongoDB / Redis / MySQL**, featuring JSON value storage with native JSON-field querying, dynamic multi-key secondary indexing, TTL expiration, prefix scans, micro-batch write coalescing, reliable task queues, distributed locks, rate limiters, idempotency guards, pub/sub change-watching, chunked blob streaming, APM metrics, an independent cache system, and TC39 standard decorator caching — fully typed in TypeScript.
+A **developer- and AI-friendly**, multi-driver **KV Database SDK** for Node.js (>=22/24/26):
+a unified, production-reliable data interface across **SQLite / PostgreSQL / MongoDB / Redis / MySQL**, featuring JSON value storage with native JSON-field querying, dynamic multi-key secondary indexing, TTL expiration, prefix scans, micro-batch write coalescing, reliable task queues, distributed locks, rate limiters, idempotency guards, pub/sub change-watching, chunked blob streaming, APM metrics, an independent cache system, and TC39 standard decorator caching — fully typed in TypeScript.
 
+> **Positioning:** `kvdb-sdk` is built for **AI-friendliness, ease of use, zero-infra startup, and production reliability** — **not** to replace mature specialized tools (use Drizzle/Prisma/Kysely for complex relational JOINs, BullMQ/Temporal for large-scale distributed queues, or dedicated Redis clusters for extreme-throughput workloads).
+>
 > **Project docs:** start with [`AGENTS.md`](./AGENTS.md), then
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md),
 > [`docs/SPEC.md`](./docs/SPEC.md), [`docs/BUILD.md`](./docs/BUILD.md),
@@ -127,7 +129,7 @@ Sub-millisecond sliding window traffic estimation with $O(1)$ memory complexity:
 const limiter = db.rateLimiter({ windowMs: 60_000, limit: 100 });
 const result = await limiter.consume("ip:192.168.1.1");
 if (!result.allowed) {
-  throw new Error(`Rate limit exceeded. Retry in ${result.resetMs}ms`);
+  throw new Error(`Rate limit exceeded. Retry in ${result.retryAfterMs}ms`);
 }
 ```
 
@@ -210,11 +212,24 @@ const keyvAdapter = createKeyvAdapter(users);
 
 ---
 
+## When to Use (and When Not To)
+
+- **Great fit:**
+  - MVPs, full-stack apps, internal tools, CLIs, and AI-agent services that want **zero-infra startup** (SQLite built into Node.js) with a clean path to PostgreSQL / MySQL / MongoDB / Redis.
+  - Key-value + JSON document workloads that need a few fast secondary indexes (`defineSchema` / Multi-Key) and lightweight built-in primitives (queue, lock, rate limit, idempotency, cache) without running extra middleware.
+  - AI-assisted codebases that benefit from explicit, predictable, strongly-typed contracts and small cognitive modules.
+- **Use a specialized tool instead:**
+  - Complex relational schemas, heavy multi-table JOINs, or analytical SQL → **Drizzle / Prisma / Kysely**.
+  - High-scale distributed job orchestration, DAG workflows, or dashboards → **BullMQ / Temporal**.
+  - Extreme-throughput, multi-region distributed caching or gateway rate limiting → **dedicated Redis cluster / API gateway**.
+
+---
+
 ## Quality & Status
 
 - **Node.js Compatibility**: Certified for Node.js 22.13+, 24, and 26 (native `node:sqlite` built-in with zero C++ compilation steps).
 - **Subpath Imports**: Tree-shakeable entrypoints for `kvdb-sdk`, `kvdb-sdk/cache`, `kvdb-sdk/sqlite`, `kvdb-sdk/postgres`, `kvdb-sdk/mysql`, `kvdb-sdk/mongodb`, `kvdb-sdk/redis`, `kvdb-sdk/queue`, and `kvdb-sdk/decorators`.
-- **Test Suite**: 56 test files covering core logic, multi-key engines, security/concurrency hardening, transactions, streaming cursors, DX primitives, and extensions (609 passing tests under the full 5-engine Docker compliance environment).
+- **Test Suite**: **60 test files** (52 unit, 5 compliance, 2 e2e, 1 integration) covering core logic, multi-key engines, security/concurrency hardening, transactions, streaming cursors, DX primitives, and extensions. Local run without Docker executes **54 passed / 6 skipped files (478 passed / 54 skipped tests)**; remote DB suites run in Docker/CI.
 - **Full-Database Compliance Suite**: Dockerized end-to-end tests covering SQLite, PostgreSQL, MongoDB, Redis, and MySQL (`scripts/run-docker-compliance.sh`).
 - **Examples**: 27 real-world runnable examples (`pnpm examples`).
 

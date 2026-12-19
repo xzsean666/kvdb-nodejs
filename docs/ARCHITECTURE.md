@@ -7,7 +7,7 @@
 
 ## 1. 架构总览
 
-KVDB SDK 采用分层与双契约设计：
+KVDB SDK 以 **AI 友好、易用、生产可用且可靠** 为核心目标（不替代强关系 ORM 或大规模分布式中间件），采用分层与双契约设计：
 - 上层对开发者暴露极简且类型安全的门面 API（`KVDB`、`Table`、`Cache`、`WriteBatcher`、TC39 装饰器）；
 - 下层将纯键值能力（`KVStore`）与高级查询/物理多键能力（`Driver`、`SchemaTableDriver`）严格隔离；
 - 通过统一 AST 实现类 Mongo 风格查询到多数据库原生表达式的精准下降。

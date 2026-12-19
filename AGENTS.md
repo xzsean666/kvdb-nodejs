@@ -10,8 +10,10 @@
 
 ## 0. 项目一句话定位
 
-KVDB SDK 是一个面向 Node.js 的**高性能、多驱动、可扩展**的 KV Database SDK:
-统一数据接口(SQLite / MongoDB / PostgreSQL,后续 Redis / MySQL)+ JSON 存储与查询 + 独立 Cache 系统 + 装饰器缓存,完整 TypeScript 支持。
+KVDB SDK 是一个面向 Node.js 的 **AI 友好、易用、生产可用且可靠** 的多驱动 KV Database SDK:
+统一数据接口(SQLite / PostgreSQL / MySQL / MongoDB / Redis)+ JSON 存储与查询 + 动态多键(Multi-Key)索引 + 独立 Cache 系统 + 装饰器缓存 + 轻量生产原语,完整 TypeScript 支持。
+
+> 定位边界:不试图替代 Drizzle/Prisma(强关系/JOIN)、BullMQ/Temporal(大规模分布式队列)或专业 Redis 集群;聚焦“零外部基础设施起步、易理解易接入、默认安全可靠”。
 
 完整愿景见 `docs/SPEC.md`。架构见 `docs/ARCHITECTURE.md`。
 
@@ -44,7 +46,7 @@ KVDB SDK 是一个面向 Node.js 的**高性能、多驱动、可扩展**的 KV 
 | Step 3 | 上下文交接 | `docs/AI/SESSION_STATE.md` | ❌ 否 |
 | Step 4 | 实现 | 代码、模块 | ✅ 仅在用户显式批准后 |
 
-> 当前状态: **v1.0.0（Milestone 1 ~ 12，`TASK-001` ~ `TASK-073`，含 5 驱动 Multi-Key、生产扩展、全面安全/并发审计、模块化重构与统一 `keys` 契约）已 100% 完成。** 详见 `docs/AI/SESSION_STATE.md` 与 `docs/AI/TASK_INDEX.md`。
+> 当前状态: **v2.0.0（Milestone 1 ~ 12，`TASK-001` ~ `TASK-073` 及 v2.0.0 安全优先默认与可靠性加固）已完成。** 详见 `docs/AI/SESSION_STATE.md` 与 `docs/AI/TASK_INDEX.md`。
 
 ### 自我纠正规则
 
