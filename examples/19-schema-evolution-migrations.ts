@@ -53,7 +53,7 @@ await members.set("m_002", { displayName: "Bob" }, {
 
 console.log("Pre-existing v1 member record:");
 const v1Record = await members.getRecord("m_001");
-console.log("m_001 in v1:", { key: v1Record?.key, email: v1Record?.columns.email });
+console.log("m_001 in v1:", { key: v1Record?.key, email: v1Record?.keys.email });
 
 // =========================================================================
 // Phase 2: Deploy Version 2 (Zero-Downtime Evolution on Active Table)
@@ -85,8 +85,8 @@ await members.addIndex({
 // 4. Verify existing records now transparently have the new columns with default values!
 const oldMemberEvolved = await members.getRecord("m_001");
 console.log("Pre-existing member m_001 now has default values automatically:");
-console.log(" - plan:", oldMemberEvolved?.columns.plan); // "free"
-console.log(" - isVerified:", oldMemberEvolved?.columns.isVerified); // false
+console.log(" - plan:", oldMemberEvolved?.keys.plan); // "free"
+console.log(" - isVerified:", oldMemberEvolved?.keys.isVerified); // false
 
 // =========================================================================
 // Phase 3: Write New v2 Data & Query Across Both Eras
@@ -109,7 +109,7 @@ const freeMembers = await members.findRecords({
 
 console.log(`Found ${freeMembers.length} free member(s):`);
 for (const m of freeMembers) {
-  console.log(` - ${m.key}: ${m.value.displayName} (plan: ${m.columns.plan})`);
+  console.log(` - ${m.key}: ${m.value.displayName} (plan: ${m.keys.plan})`);
 }
 
 // Query enterprise members
@@ -118,7 +118,7 @@ const enterpriseMembers = await members.findRecords({
 });
 console.log(`Found ${enterpriseMembers.length} enterprise member(s):`);
 for (const m of enterpriseMembers) {
-  console.log(` - ${m.key}: ${m.value.displayName} (verified: ${m.columns.isVerified})`);
+  console.log(` - ${m.key}: ${m.value.displayName} (verified: ${m.keys.isVerified})`);
 }
 
 // =========================================================================
@@ -138,7 +138,7 @@ await db.alterTable("members", {
   },
 });
 const memberWithScore = await members.getRecord("m_003");
-console.log("Member m_003 after batch alter score:", memberWithScore?.columns.score);
+console.log("Member m_003 after batch alter score:", memberWithScore?.keys.score);
 
 await db.close();
 console.log("\n✓ Schema Evolution & Migrations example finished successfully!");

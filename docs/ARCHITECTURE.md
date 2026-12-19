@@ -43,22 +43,29 @@ src/
 │
 ├── core/                    # 核心门面与业务逻辑（无具体数据库原生驱动调用）
 │   ├── kvdb.ts              # KVDB 主实例：管理驱动生命周期、Table 单例缓存、TTL 清理
-│   ├── table.ts             # Table 门面：CRUD、点查、多键检索、批处理打通、RYW 读己之写拦截
+│   ├── kvdb-factory.ts      # URL scheme 自动检测、连接池参数映射与驱动工厂创建
+│   ├── table.ts             # Table 薄门面：聚合读/写/删/批处理/DX 宿主并暴露公开 API
+│   ├── table-read.ts        # Table 读路径：点查、批量读、查询、流式游标、count 与 explain
+│   ├── table-write.ts       # Table 写路径：set/setMany/update/updateRecord/insert/getOrSet
+│   ├── table-delete.ts      # Table 删路径：delete/deleteMany/restore/clear/deleteByPrefix
 │   ├── table-batch.ts       # Table 微批刷盘协调与 RYW 内存直通助手
+│   ├── table-cache.ts       # Table 查询缓存 Epoch、写围栏与分层缓存同步协调器
+│   ├── table-dx.ts          # 高频 DX 原语：paginate/scan/keys/updateMany/updateWhere/deleteWhere/increment
 │   ├── table-query.ts       # Table 查询准备、软删除投影与 explain 诊断助手
 │   ├── table-mutations.ts   # Table 补丁合并、深拷贝、TTL 换算与键校验助手
-│   ├── table-schema.ts      # 物理列/多键定义、类型检查、动态演进校验、保留字保护
+│   ├── table-schema.ts      # defineSchema、物理列/多键定义、path 预编译提取与动态演进校验
 │   ├── batcher.ts           # WriteBatcher 微批聚合引擎：同 Key 折叠、操作保序、主键排序防死锁
 │   ├── key.ts               # 前缀、命名空间与用户 key 的组合与解析
-│   ├── serializer.ts        # Canonical JSON 稳定键排序序列化与反序列化（GC 优化）
-│   ├── errors.ts            # 分级、可判别的错误类型体系（KvdbError 及其子类）
+│   ├── serializer.ts        # Canonical JSON 与 fast-path 序列化/安全反序列化（防原型污染）
+│   ├── soft-delete.ts       # 逻辑软删除标记、包装与无损恢复助手
+│   ├── errors.ts            # 分级、可判别的错误类型体系（KvdbError / detailCode / isKvdbError）
 │   ├── expiry.ts            # TTL 计算与相对/绝对时间换算助手
 │   └── auto-index.ts        # 查询模式分析器与自动索引建议引擎（容量上限与防抖保护）
 │
 ├── drivers/                 # 底层驱动适配层
 │   ├── types.ts             # Driver, DriverCapabilities, SchemaTableDriver 核心契约
-│   ├── shared/              # 跨 SQL 驱动共享的标识符、LIKE 转义与 Keyset 游标助手
-│   ├── sqlite/              # SQLite 实现（sqlite-driver.ts + sqlite-schema-table.ts + dialect）
+│   ├── shared/              # 跨 SQL 驱动共享：schema-helpers、sql-cursor、sql-driver-utils（Savepoint / purgeExpired）
+│   ├── sqlite/              # SQLite 实现（sqlite-driver.ts + sqlite-schema-table.ts + sqlite-utils + dialect）
 │   ├── postgres/            # PostgreSQL 实现（postgres-driver.ts + postgres-schema-table.ts + dialect）
 │   ├── mongodb/             # MongoDB 实现（mongodb-driver.ts + mongo-schema-table.ts + compiler）
 │   ├── redis/               # Redis 实现（基于 ioredis，Lua CAS、原生 PubSub 与 SCAN 游标）
@@ -67,14 +74,15 @@ src/
 ├── query/                   # 统一查询编译器与求值引擎
 │   ├── ast.ts               # 跨后端统一抽象语法树节点定义（QueryNode）
 │   ├── parser.ts            # 类 Mongo 过滤语法到 AST 的解析器（白名单转义与原型链防御）
-│   ├── compiler.ts          # AST 到底层原生查询的下降编译器基类/接口
+│   ├── compiler.ts          # AST 到底层原生查询的下降编译器与 escapeSqlLike
 │   ├── evaluator.ts         # QueryNode AST 纯内存全功能通用求值与排序引擎
+│   ├── projection.ts        # select 点分字段投影解析与 JSON 重建下推助手
 │   └── paths.ts             # JSON 路径与列名引用提取助手
 │
 ├── cache/                   # 独立 Cache 子系统
 │   ├── cache.ts             # Cache 门面：分层存储查找、SWR wrap()、并发未命中合并
 │   ├── types.ts             # KVStore 最小公约契约
-│   └── stores/              # 各层 Store 实现（MemoryStore, SqliteStore 等）
+│   └── stores/              # 各层 Store 实现（MemoryStore, SqliteStore, RedisStore）
 │
 ├── decorators/              # TC39 标准装饰器（TypeScript 5.x 原生）
 │   ├── cacheable.ts         # @Cacheable / @CacheClear 装饰器工厂
@@ -85,7 +93,9 @@ src/
 │   └── runtime.ts           # 读写查生命周期的洋葱模型运行时（零开销快速路径）
 │
 ├── queue/                   # 可靠任务队列子系统 (Queue / Worker / Lease / Backoff)
-│   ├── queue.ts             # Queue 门面：入队、延迟任务、手动拉取、调度与统计治理
+│   ├── queue.ts             # Queue 核心门面：入队、批量入队、原子租约拉取、ack/nack/heartbeat
+│   ├── queue-schedule.ts    # Cron 与固定间隔定时调度治理
+│   ├── queue-admin.ts       # 队列观测与维护：getJob/getStats/retryFailed/clean
 │   ├── worker.ts            # 全托管 Worker 轮询与并发执行器（心跳续期与优雅停机）
 │   └── types.ts             # 队列状态机与配置类型
 │
@@ -127,17 +137,26 @@ src/
 
 | 模块 | 职责 (一件事) | 输入 | 输出 | 关键依赖 |
 |---|---|---|---|---|
-| `core/kvdb.ts` | 数据库实例生命周期、Table 单例缓存复用、全局资源优雅停机 | `KVDBOptions` | `KVDB` 实例 | `drivers/types`, `cache/cache`, `core/table` |
-| `core/table.ts` | 表命名空间 CRUD、点查、多键检索、微批写入排空、RYW 拦截 | key, value, query | CRUD 操作结果 | `drivers/types`, `core/batcher`, `query/*` |
+| `core/kvdb.ts` | 数据库实例生命周期、Table 单例缓存复用、全局资源优雅停机 | `KVDBOptions` | `KVDB` 实例 | `core/kvdb-factory`, `cache/cache`, `core/table` |
+| `core/kvdb-factory.ts` | URL scheme 严格检测、连接池参数映射与驱动工厂创建 | `KVDBOptions` | `DriverFactory` | `drivers/*` |
+| `core/table.ts` | Table 薄门面：组装读写删/批处理/DX 宿主并暴露公开 API | key, value, query | CRUD 操作结果 | `core/table-read`, `core/table-write`, `core/table-delete`, `core/table-dx` |
+| `core/table-read.ts` | 读路径：点查、批量读、查询、游标、`count`（软删 AST 下推）、`explain` | key, `FindQuery` | 值/记录/诊断 | `drivers/types`, `query/*`, `core/table-query` |
+| `core/table-write.ts` | 写路径：`set`/`setMany`/`update`/`updateRecord`/`insert`/`getOrSet` | key, value, opts | 写入/更新结果 | `core/table-schema`, `core/table-batch`, `core/batcher` |
+| `core/table-delete.ts` | 删路径：`delete`/`deleteMany`/`restore`/`clear`/`deleteByPrefix` | key, opts | 删除数/布尔值 | `core/soft-delete`, `core/table-cache` |
+| `core/table-cache.ts` | 查询缓存 Epoch、写围栏与分层缓存同步协调器 | cKey, value | 缓存命中/失效 | `cache/cache`, `core/table-query` |
+| `core/table-dx.ts` | 高频 DX 原语：`paginate`/`scan`/`keys`/`updateMany`/`updateWhere`/`deleteWhere`/`increment` | query, mutator | 分页/游标/计数 | `core/table-query`, `query/parser` |
 | `core/batcher.ts` | 内存微批合并、同 Key 覆盖写/写删抵消、主键升序排序防死锁 | 写入/删除请求 | 聚合后统一批次 | `core/table-schema` |
-| `core/table-schema.ts`| 动态多键契约、列类型约束、联合索引元数据校验 | `MultiKeySchema` | 校验后元数据 | `core/errors` |
-| `core/serializer.ts` | 值 ↔ Canonical Text JSON，消除歧义并减轻 GC 堆分配 | 任意 JSON 值 | 规范字符串 / 反序列化对象 | 无 |
+| `core/table-schema.ts` | `defineSchema`、动态多键契约、点分 `path` 预编译提取与演进校验 | `MultiKeySchema` | 校验后元数据 | `core/errors` |
+| `core/serializer.ts` | 值 ↔ Canonical / fast-path JSON 与安全反序列化（防原型污染） | 任意 JSON 值 | 规范字符串 / 对象 | 无 |
 | `drivers/types.ts` | 定义 Driver / SchemaTableDriver / Capabilities 契约 | — | 接口与类型声明 | `cache/types`, `query/ast` |
-| `query/parser.ts` | 声明式 Mongo 查询对象 → 后端无关的 AST | 查询文档 | `QueryNode` AST | `query/ast` |
-| `cache/cache.ts` | 多层缓存透明穿透、SWR 异步续期、并发防击穿合并 | `CacheOptions` | `Cache` 门面实例 | `cache/types`, `cache/stores/*` |
-| `decorators/cacheable.ts`| 声明式方法级缓存（TC39 标准） | 缓存配置 | 包装后方法 | `cache/cache`, `decorators/cache-key` |
+| `drivers/shared/*` | 跨 SQL 驱动共享：`sql-cursor`、`sql-driver-utils`（Savepoint / `purgeExpired`）、`schema-helpers` | 方言参数, AST | 流式行/清理计数 | `query/compiler` |
+| `query/parser.ts` | 声明式 Mongo 查询对象 → 后端无关的 AST（深度/宽度/总节点预算） | 查询文档 | `QueryNode` AST | `query/ast` |
+| `cache/cache.ts` | 多层缓存透明穿透、SWR 异步续期、并发防击穿与活跃写/全局围栏 | `CacheOptions` | `Cache` 门面实例 | `cache/types`, `cache/stores/*` |
+| `decorators/cacheable.ts` | 声明式方法级缓存（TC39 标准，隔离类/私有方法/`Symbol.for`） | 缓存配置 | 包装后方法 | `cache/cache`, `decorators/cache-key` |
 | `plugins/runtime.ts` | 拦截读写查生命周期钩子（洋葱模型） | Hook 定义 | 拦截执行管线 | `plugins/types` |
-| `queue/queue.ts` | 可靠任务队列治理、原子租约调度、状态机流转 | payload, options | Job 实例 / 状态统计 | `core/table` |
+| `queue/queue.ts` | 可靠任务队列核心：入队、原子租约拉取、ack/nack/heartbeat | payload, options | Job 实例 | `core/table` |
+| `queue/queue-schedule.ts` | Cron 与固定间隔定时调度治理（`scheduleToken` 防复活） | cron/interval | ScheduledJob | `schedule/cron-parser` |
+| `queue/queue-admin.ts` | 队列观测与维护：`getJob`/`getStats`/`retryFailed`/`clean` | options | 统计/计数 | `core/table` |
 | `lock/lock.ts` | 跨实例分布式互斥锁与 Auto-Heartbeat 自动续期 | lock key, options | LockHandle / 执行结果 | `core/table` |
 | `limiter/rate-limiter.ts` | 99.9% 精度双窗口滑动加权估计算法限流 | key, tokens | RateLimitResult | `core/table` |
 | `idempotency/idempotent.ts` | 任务与接口幂等性三态状态机守护与结果直出 | key, fn, options | 业务返回值 | `core/table` |
@@ -187,7 +206,8 @@ export interface Driver extends KVStore {
 }
 ```
 
-### 3.3 `SchemaTableDriver` (物理多键表契约，`src/drivers/types.ts`)
+### 3.3 `SchemaTableDriver` (物理多键表内部驱动契约，`src/drivers/types.ts`)
+> 注：对外 `Table` / `PhysicalRecord` / `MultiKeySchema` 公开 API 在 **v1.0.0** 中已统一为唯一字段名 `keys`；底层内部 `SchemaTableDriver` 接口使用 `columns` 表达物理表列映射。
 ```ts
 export interface SchemaTableDriver<Value = JsonValue, Columns extends Record<string, unknown> = Record<string, unknown>> {
   schema: TableSchema<Columns>;

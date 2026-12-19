@@ -130,7 +130,7 @@ describe("Query Cache with Automatic Write Invalidation (TASK-024)", () => {
 
     const memberSchema: TableSchema<MemberCols> = {
       primaryKey: { name: "id", type: "string" },
-      columns: {
+      keys: {
         tier: { type: "string", index: true },
         points: { type: "integer", index: true },
       },
@@ -147,7 +147,7 @@ describe("Query Cache with Automatic Write Invalidation (TASK-024)", () => {
     // Initial query
     const records1 = await table.findRecords({ where: { tier: "gold" } });
     expect(records1).toHaveLength(1);
-    expect(records1[0]?.columns.tier).toBe("gold");
+    expect(records1[0]?.keys.tier).toBe("gold");
 
     // Add another gold member
     await table.set("m3", { email: "m3@example.com" }, { keys: { tier: "gold", points: 800 } });

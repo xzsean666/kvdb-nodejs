@@ -12,6 +12,9 @@ const DEFAULT_RETRY_INTERVAL_MS = 100;
 const MAX_CUSTOM_TABLES = 100;
 const MAX_STORED_ERROR_LEN = 512;
 
+const IDEMPOTENT_BUSY = Symbol("kvdb.idempotent.busy");
+const CLAIM_LOST = Symbol("kvdb.idempotent.claimLost");
+
 function getErrorMessage(err: unknown): unknown {
   if (err && typeof err === "object" && "message" in err) {
     return (err as { message?: unknown }).message;
@@ -112,13 +115,13 @@ export class IdempotencyManager {
               return { status: "pending", createdAt: now, claimToken };
             }
             existingRecord = curr;
-            throw new Error("__KVDB_IDEMPOTENT_BUSY__");
+            throw IDEMPOTENT_BUSY;
           },
           { upsert: true, ttlMs: pendingTtlMs },
         );
         claimed = true;
       } catch (err: unknown) {
-        if (getErrorMessage(err) !== "__KVDB_IDEMPOTENT_BUSY__") {
+        if (err !== IDEMPOTENT_BUSY) {
           const isContention =
             err instanceof KvdbConnectionError && err.message.includes("write contention");
           if (!isContention) {
@@ -142,7 +145,7 @@ export class IdempotencyManager {
                 key,
                 (curr) => {
                   if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
-                    throw new Error("__KVDB_CLAIM_LOST__");
+                    throw CLAIM_LOST;
                   }
                   return {
                     ...curr,
@@ -178,7 +181,7 @@ export class IdempotencyManager {
               key,
               (curr) => {
                 if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
-                  throw new Error("__KVDB_CLAIM_LOST__");
+                  throw CLAIM_LOST;
                 }
                 return {
                   status: "rejected",
@@ -204,7 +207,7 @@ export class IdempotencyManager {
             key,
             (curr) => {
               if (!curr || curr.status !== "pending" || curr.claimToken !== claimToken) {
-                throw new Error("__KVDB_CLAIM_LOST__");
+                throw CLAIM_LOST;
               }
               return {
                 status: "resolved",
@@ -215,7 +218,7 @@ export class IdempotencyManager {
             { ttlMs },
           )
           .catch((err: unknown) => {
-            if (getErrorMessage(err) !== "__KVDB_CLAIM_LOST__") throw err;
+            if (err !== CLAIM_LOST) throw err;
           });
         return result;
       }

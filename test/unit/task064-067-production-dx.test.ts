@@ -145,12 +145,12 @@ describe("TASK-064~067: Production DX, Ergonomics, Observability & Batch Primiti
       expect(admin?.value.name).toBe("Alice");
 
       const rec = await users.findOneRecord({ where: { email: "b@x.com" } });
-      expect(rec?.columns.role).toBe("member");
+      expect(rec?.keys.role).toBe("member");
       expect(rec?.value.visits).toBe(1);
 
       const patched = await users.patch("u2", { visits: 2 }, { keys: { role: "vip" } });
       expect(patched).toEqual({ name: "Bob", visits: 2 });
-      expect((await users.getRecord("u2"))?.columns.role).toBe("vip");
+      expect((await users.getRecord("u2"))?.keys.role).toBe("vip");
 
       expect(await users.getOrThrow("u1")).toEqual({ name: "Alice" });
       await expect(users.getOrThrow("missing")).rejects.toThrow(KvdbNotFoundError);

@@ -220,9 +220,6 @@ function extractKnownColumns(schema?: TableSchema | MultiKeySchema | Set<string>
   if (schema.keys) {
     for (const k of Object.keys(schema.keys)) cols.add(k);
   }
-  if (schema.columns) {
-    for (const k of Object.keys(schema.columns)) cols.add(k);
-  }
   return cols;
 }
 
@@ -269,8 +266,7 @@ function parseSchemaWhereNode(
       case "$not":
         parts.push({ kind: "not", child: parseSchemaWhereNode(asObject(key, value), knownCols, depth + 1, budget) });
         break;
-      case "keys":
-      case "columns": {
+      case "keys": {
         if (knownCols.has(key)) {
           parts.push(parseColumnFieldInternal(key, value, depth, budget));
         } else if (isPlainObject(value) && !isOperatorObject(value)) {

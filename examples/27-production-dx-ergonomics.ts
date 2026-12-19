@@ -44,7 +44,7 @@ async function main() {
     score: 5,
     profile: { city: "Hangzhou" },
   });
-  console.log("Inserted dynamic key:", dynamicUser.key, dynamicUser.columns);
+  console.log("Inserted dynamic key:", dynamicUser.key, dynamicUser.keys);
 
   // 3. Singleflight cache-through read & findOne
   const topMember = await users.findOne({

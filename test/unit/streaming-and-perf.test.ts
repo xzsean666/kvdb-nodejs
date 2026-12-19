@@ -74,7 +74,7 @@ describe("Streaming Cursors & Performance Optimizations (TASK-041)", () => {
         where: { customerId: { $eq: "c1" } },
         sort: [{ path: "total", direction: "desc" }],
       })) {
-        streamed.push({ key: String(rec.key), total: Number(rec.columns.total) });
+        streamed.push({ key: String(rec.key), total: Number(rec.keys.total) });
       }
 
       expect(streamed).toEqual([

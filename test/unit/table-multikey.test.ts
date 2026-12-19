@@ -63,15 +63,14 @@ describe("Table Multi-Key API (TASK-020)", () => {
     const rec = await table.getRecord(1001);
     expect(rec).toBeDefined();
     expect(rec!.key).toBe(1001);
-    expect(rec!.columns.chainId).toBe("ethereum");
-    expect(rec!.columns.hash).toBe("0xabc1");
-    expect(rec!.columns.isMainnet).toBe(true);
-    expect(rec!.keys?.chainId).toBe("ethereum");
+    expect(rec!.keys.chainId).toBe("ethereum");
+    expect(rec!.keys.hash).toBe("0xabc1");
+    expect(rec!.keys.isMainnet).toBe(true);
     expect(rec!.value).toEqual({ txCount: 42, miner: "0xpool" });
 
     // Check default applied
     const rec2 = await table.getRecord(1002);
-    expect(rec2?.columns.isMainnet).toBe(true);
+    expect(rec2?.keys.isMainnet).toBe(true);
   });
 
   it("supports O(1) point lookup via getBy on secondary key", async () => {
@@ -91,7 +90,7 @@ describe("Table Multi-Key API (TASK-020)", () => {
     const found = await table.getBy("hash", "0xbeef");
     expect(found).toBeDefined();
     expect(found!.key).toBe(500);
-    expect(found!.columns.hash).toBe("0xbeef");
+    expect(found!.keys.hash).toBe("0xbeef");
     expect(found!.value).toEqual({ txCount: 10, miner: "minerA" });
 
     const notFound = await table.getBy("hash", "0xnone");
@@ -150,7 +149,7 @@ describe("Table Multi-Key API (TASK-020)", () => {
 
     expect(records).toHaveLength(1);
     expect(records[0]?.key).toBe(1);
-    expect(records[0]?.columns.tag).toBe("tech");
+    expect(records[0]?.keys.tag).toBe("tech");
     expect(records[0]?.value.title).toBe("TypeScript 5.8");
   });
 
@@ -196,9 +195,9 @@ describe("Table Multi-Key API (TASK-020)", () => {
     const rec = await table.getRecord("tx-1");
     expect(rec).toBeDefined();
     expect(rec!.key).toBe("tx-1");
-    expect(rec!.columns.wallet).toBe("0x123");
-    expect(rec!.columns.amount).toBe(100);
-    expect(rec!.columns.created_at).toBe(1728000000);
+    expect(rec!.keys.wallet).toBe("0x123");
+    expect(rec!.keys.amount).toBe(100);
+    expect(rec!.keys.created_at).toBe(1728000000);
     expect(rec!.value).toEqual({ note: "transfer" });
 
     const found = await table.find({ where: { wallet: "0x123" } });

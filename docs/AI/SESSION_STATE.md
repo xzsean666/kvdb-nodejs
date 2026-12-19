@@ -7,9 +7,9 @@
 
 ## 1. 核心状态概要
 
-- **当前 Goal**: Milestone 11 — 全仓深度审计修复、Multi-Key 跨引擎一致性收口、并发/安全加固与文档整理 (`TASK-071` ~ `TASK-072`)
-- **当前 Task**: `TASK-001` ~ `TASK-072` 全部完成
-- **当前状态**: **DONE**（严格类型检查 `pnpm lint` 0 错误；Docker 5 引擎实库测试、构建与示例验证结果见第 4 节）
+- **当前 Goal**: Milestone 12 — v1.0.0 大版本跨越（彻底移除 `columns` 兼容别名，全面统一 `keys`；修复 MySQL 显式 JSON `null` 语义；全仓架构与类型安全收口）
+- **当前 Task**: `TASK-001` ~ `TASK-073` 全部完成
+- **当前状态**: **DONE**（`package.json` 已升级至 `1.0.0`；`pnpm lint` 0 错误；Docker 5 引擎实库测试、构建与 27 个示例全量验证）
 
 ---
 
@@ -67,15 +67,18 @@
 
 ---
 
-## 4. P2 架构瘦身与复审收口（已落地）
+## 4. v1.0.0 架构瘦身、统一契约与文档清理（`TASK-072` ~ `TASK-073`）
 
-- **模块认知拆分**（零运行时循环依赖）：
-  - `src/core/table.ts`：`2,323 → 715` 行（`-69.2%`），拆出 `src/core/table-read.ts`（731L）与 `src/core/table-write.ts`（~1,115L）。
-  - `src/queue/queue.ts`：`1,000 → 549` 行（`-45.1%`），拆出 `src/queue/queue-schedule.ts`（229L）与 `src/queue/queue-admin.ts`（164L）。
-  - `src/core/kvdb.ts`：`840 → 719` 行，拆出 `src/core/kvdb-factory.ts`（129L）。
-  - 公共 SQL 游标分页：`src/drivers/shared/sql-cursor.ts`，收口 PG/MySQL 4 份 `findCursor`（`-360` 行）。
-- **类型安全**：全仓 `src/` 的 `any` 从 **116 处降至 6 处**（`-94.8%`，其中 5 处为 `kvdb.ts` 泛型协变占位，1 处为 `batcher.ts` Promise resolver）。
-- **复审收口修复**：修复 `beforeWrite` 原地修改二级键同步、`runUpdate` pending TTL 保留、`runUpdateRecord` 软删除屏蔽、`runTrySetIfAbsent` `undefined` 校验、`Table.schemaDriver()` 不缓存瞬态网络错误、`_sort_val` 保留字与移除死选项 `pkRowField`、`escapeSqlLike` 去重、`$like` SQL 长度上限、`pubsub.ts` 本地订阅不再泄漏 `_sender`、`parser.ts` 顶部规范 import。
+- **模块认知拆分**（零运行时循环依赖，全仓 **0 个文件 ≥ 800 行**，最大 `sqlite-driver.ts` 794 行）：
+  - `src/core/table.ts`：`2,323 → 735` 行，拆出 `table-read.ts`（742L）、`table-write.ts`（699L）、`table-delete.ts`（377L）。
+  - `src/queue/queue.ts`：`1,000 → 548` 行，拆出 `queue-schedule.ts`（229L）、`queue-admin.ts`（164L）。
+  - `src/core/kvdb.ts`：`840 → 719` 行，拆出 `kvdb-factory.ts`（129L）。
+  - 共享驱动基盘：`src/drivers/shared/sql-cursor.ts`（收口 PG/MySQL 4 份 `findCursor`）、`sql-driver-utils.ts`（统一 5 处异步 Savepoint 与 3 处 SQL `purgeExpired`）、`schema-helpers.ts`（`normalizeGroupCountKey`、`applyMissingColumnDefault`）。
+- **v1.0.0 破坏性清理与语义对齐**：
+  - `package.json` 升至 `1.0.0`；公开 API 彻底移除 `columns` 别名，全仓统一为唯一规范 `keys`（`src/core/`、`src/queue/`、`src/query/parser.ts`、`examples/`、`test/` 与文档全同步）。
+  - 修复 MySQL `renderJsonScalar()` 显式 JSON `null` 被转为字符串 `'null'` 的问题。
+  - `src/` 中 `any` 从 **116 处降至 6 处**（`-94.8%`）；`"__KVDB_*"` 字符串哨兵清零（`12 → 0`）；`softDelete` `count()` AST 下推；`autoIndex` 接入 `streamRawEntries`；`Blob.getBlob()` 单缓冲原地解码；`Cache` 3+ 层回退修正。
+- **文档全面清理**：修正 `docs/SPEC.md`（消除 `set({...})` 虚假重载、`columns` 别名、`getBy` 返回值、`dir`/`source`、`pending`/`dedupKey`/`queue.process`/`worker.stop`/`clean({state})`、错误 `DatabaseMetrics` 结构与 `getBlobStream` 返回值漂移）、`docs/AI/GOAL.md`（移除过时的 `better-sqlite3` 与“待验证/后续规划 Redis、MySQL”表述）、`docs/ARCHITECTURE.md`、`README.md`（修正 `56` 文件 / `609` 用例与队列 `priority` 示例）、`examples/README.md`（补齐 `22` ~ `27`）与 `AGENTS.md`。
 
 ### 验证命令指南
 ```bash

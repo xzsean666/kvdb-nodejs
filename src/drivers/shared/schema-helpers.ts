@@ -1,8 +1,9 @@
 // Shared driver schema, identifier, and SQL escaping helpers.
 
 import { KvdbConfigError } from "../../core/errors.js";
+import { stableStringify } from "../../core/serializer.js";
 import { normalizeTableSchema } from "../../core/table-schema.js";
-import type { NormalizedSchema, TableSchema } from "../../core/table-schema.js";
+import type { KeyDefinition, KeyType, NormalizedSchema, TableSchema } from "../../core/table-schema.js";
 import type { QueryNode } from "../../query/ast.js";
 
 export const SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -159,4 +160,28 @@ export function buildSingleSortKeysetClause(options: {
   const pEq = bindSort(lastSortVal);
   const pPk = bind(lastPk);
   return `((${sortExpr}) < ${pLt} OR (${sortExpr}) IS NULL OR ((${sortExpr}) = ${pEq} AND ${pkExpr} > ${pPk}))`;
+}
+
+/**
+ * Normalize a GROUP BY bucket key from any driver (`sqlite`, `postgres`, `mysql`, `mongodb`)
+ * into a canonical string key (boolean -> `"true"`/`"false"`, JSON object/array -> `stableStringify`).
+ */
+export function normalizeGroupCountKey(rawKey: unknown, colType: KeyType | undefined): string {
+  if (colType === "boolean") {
+    if (rawKey === false || rawKey === 0 || rawKey === "0" || rawKey === "false") {
+      return "false";
+    }
+    return Boolean(rawKey) ? "true" : "false";
+  }
+  if (colType === "json" && typeof rawKey === "object" && rawKey !== null) {
+    return stableStringify(rawKey);
+  }
+  return String(rawKey);
+}
+
+/**
+ * Return the configured column default when present, otherwise SQL/Mongo `null`.
+ */
+export function applyMissingColumnDefault(def: KeyDefinition): unknown {
+  return def.default !== undefined ? def.default : null;
 }

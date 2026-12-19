@@ -45,7 +45,7 @@ const plan = await users.explain({ where: { "profile.age": { $gt: 18 } } });
 ```
 
 > **Defaults & Gotchas at a Glance**
-> - **Recommended path**: `KVDB.open(...)` → `defineSchema(...)` + `db.schemaTable(...)` → `insert()` / `getBy()` / `find()`. Always use **`keys`** as the canonical term (`schema.keys`, `set(k, v, { keys })`, `record.keys`, `where: { keys: ..., value: ... }`); `columns` stays accepted strictly for backward compatibility.
+> - **Recommended path**: `KVDB.open(...)` → `defineSchema(...)` + `db.schemaTable(...)` → `insert()` / `getBy()` / `find()`. In **v1.0.0**, **`keys`** is the single canonical term everywhere (`schema.keys`, `set(k, v, { keys })`, `record.keys`, `where: { keys: ..., value: ... }`, `insert().keys`, `updateRecord()`). The legacy `columns` alias has been removed.
 > - **`autoBatch` is ON by default** (20ms / 50 writes). Reads through the SDK see pending writes immediately; call `await table.flush()` before reading from an external SQL client.
 > - **Queue `priority`**: lower number = higher priority (`-10` runs before `0` and `10`).
 > - **Strict URL schemes**: `KVDB.open()` throws `KvdbConfigError` on unrecognized `scheme://` URLs (e.g. `postgre://...`) instead of silently creating a local SQLite file.
@@ -96,10 +96,10 @@ Built on physical tables with atomic leases, visibility timeouts, exponential ba
 ```ts
 const emailQueue = db.queue<{ to: string; subject: string }>("emails");
 
-// Producer: enqueue with priority, delay, or backoff
+// Producer: enqueue with priority (lower = higher priority), delay, or backoff
 await emailQueue.push(
   { to: "alice@example.com", subject: "Welcome!" },
-  { priority: 10, maxAttempts: 5, backoff: { type: "exponential", delayMs: 1000 } }
+  { priority: -5, maxAttempts: 5, backoff: { type: "exponential", delayMs: 1000 } }
 );
 
 // Consumer: managed worker runner with concurrency & auto-heartbeat
@@ -213,7 +213,7 @@ const keyvAdapter = createKeyvAdapter(users);
 
 - **Node.js Compatibility**: Certified for Node.js 22.13+, 24, and 26 (native `node:sqlite` built-in with zero C++ compilation steps).
 - **Subpath Imports**: Tree-shakeable entrypoints for `kvdb-sdk`, `kvdb-sdk/cache`, `kvdb-sdk/sqlite`, `kvdb-sdk/postgres`, `kvdb-sdk/mysql`, `kvdb-sdk/mongodb`, `kvdb-sdk/redis`, `kvdb-sdk/queue`, and `kvdb-sdk/decorators`.
-- **Test Suite**: 53 test files covering core logic, multi-key engines, security/concurrency hardening, transactions, streaming cursors, DX primitives, and extensions (548+ passing tests under the full 5-engine Docker compliance environment).
+- **Test Suite**: 56 test files covering core logic, multi-key engines, security/concurrency hardening, transactions, streaming cursors, DX primitives, and extensions (609 passing tests under the full 5-engine Docker compliance environment).
 - **Full-Database Compliance Suite**: Dockerized end-to-end tests covering SQLite, PostgreSQL, MongoDB, Redis, and MySQL (`scripts/run-docker-compliance.sh`).
 - **Examples**: 27 real-world runnable examples (`pnpm examples`).
 

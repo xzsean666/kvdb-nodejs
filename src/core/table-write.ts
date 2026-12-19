@@ -1,4 +1,4 @@
-// Table write, update, delete, lifecycle, and atomic upsert helpers extracted from `table.ts`.
+// Table write, update, batch-set, and atomic upsert helpers extracted from `table.ts`.
 // No imports from `table.ts` or `table-read.ts` — all dependencies flow through `TableWriteHost`.
 
 import { randomUUID } from "node:crypto";
@@ -9,10 +9,10 @@ import type { RawEntry } from "../cache/types.js";
 import type { JsonValue } from "../types/json.js";
 import type { HookRuntime } from "../plugins/runtime.js";
 import type { KeyScope } from "./key.js";
-import { namespacePrefix, toPhysicalKey, toPhysicalPrefix } from "./key.js";
+import { toPhysicalKey } from "./key.js";
 import { KvdbConflictError, KvdbError, KvdbSchemaError } from "./errors.js";
 import { deserialize, serializeFast } from "./serializer.js";
-import { isSoftDeletedValue, markSoftDeleted, unwrapSoftDeleted } from "./soft-delete.js";
+import { isSoftDeletedValue } from "./soft-delete.js";
 import type { WriteBatcher } from "./batcher.js";
 import type { MetricsCollector } from "../metrics/metrics.js";
 import type { MultiKeySchema, TableSchema } from "./table-schema.js";
@@ -29,8 +29,8 @@ import {
   ttlFromExpiry,
 } from "./table-mutations.js";
 import type { InsertOptions, SetOptions, UpdateOptions, UpdatePatch } from "./table-mutations.js";
+import { runDelete } from "./table-delete.js";
 
-const MUTATE_SKIP = Symbol("kvdb.table.mutateSkip");
 const SET_IF_ABSENT_EXISTS = Symbol("kvdb.table.setIfAbsentExists");
 const UPDATE_TARGET_MISSING_ERRORS = new WeakSet<object>();
 
@@ -63,18 +63,12 @@ export interface TableWriteHost<Value> {
   cacheKey: (key: string, isSchema: boolean) => string;
   bumpKeyMutation: (strKey: string) => void;
   bumpAllMutations: () => void;
-  syncCacheOnWrite: (
-    cKey: string,
-    value: Value | undefined,
-    ttlMs?: number,
-    skipCache?: boolean,
-  ) => Promise<void>;
-  syncCacheBatch: (
-    items: ReadonlyArray<{ cKey: string; value: Value | undefined; ttlMs?: number; skipCache?: boolean }>,
-  ) => Promise<void>;
+  syncCacheOnWrite: (cKey: string, value: Value | undefined, ttlMs?: number, skipCache?: boolean) => Promise<void>;
+  syncCacheBatch: (items: ReadonlyArray<{ cKey: string; value: Value | undefined; ttlMs?: number; skipCache?: boolean }>) => Promise<void>;
   invalidateQueryCache: () => Promise<void>;
   invalidateAllTableCaches: (isSchema: boolean) => Promise<void>;
   notifyWatch: (key: string, value: Value | undefined, type: "set" | "delete") => void;
+  hasActivePubSub?: () => boolean;
   emitWriteEffects: (items: ReadonlyArray<WriteEffectItem<Value>>) => Promise<void>;
   hasActiveUpdate: (strKey: string) => boolean;
   hasAnyActiveUpdate: () => boolean;
@@ -82,15 +76,69 @@ export interface TableWriteHost<Value> {
   awaitAllActiveUpdates: () => Promise<void>;
   runWithActiveUpdateLock: <T>(strKey: string, fn: () => Promise<T>) => Promise<T>;
   flushPendingBatchIfAny: () => Promise<void>;
-  get: (
-    key: string | number,
-    options?: { includeDeleted?: boolean; skipCache?: boolean },
-  ) => Promise<Value | undefined>;
+  get: (key: string | number, options?: { includeDeleted?: boolean; skipCache?: boolean }) => Promise<Value | undefined>;
   getByPrefix: (prefix: string) => Promise<{ key: string; value: Value }[]>;
 }
 
 function resolveDefaultValue<Value>(defaultOpt: Value | (() => Value) | undefined): Value {
   return (typeof defaultOpt === "function" ? (defaultOpt as () => Value)() : defaultOpt) as Value;
+}
+
+function createMissingTargetError<Value>(host: TableWriteHost<Value>, keyLabel: string): KvdbError {
+  const err = new KvdbError(
+    "QUERY",
+    `Cannot update key "${keyLabel}" in namespace "${host.schemaName ?? host.namespace}": it does not exist`,
+  );
+  UPDATE_TARGET_MISSING_ERRORS.add(err);
+  return err;
+}
+
+async function applyBeforeWrite<Value>(
+  host: TableWriteHost<Value>,
+  strKey: string,
+  value: Value,
+  ttlMs: number | undefined,
+): Promise<{ value: Value; ttlMs: number | undefined }> {
+  if (!host.hooks.has("beforeWrite")) return { value, ttlMs };
+  const ran = await host.hooks.run("beforeWrite", {
+    namespace: host.namespace,
+    key: strKey,
+    value: value as JsonValue,
+    ttlMs,
+  });
+  return { value: ran.value as Value, ttlMs: ran.ttlMs };
+}
+
+function syncColumnsAfterBeforeWrite(
+  schemaObj: TableSchema,
+  value: unknown,
+  currentColumns: Record<string, unknown>,
+  explicitKeys: Record<string, unknown> | undefined,
+  autoSync: boolean,
+): Record<string, unknown> {
+  // Always re-sync and re-validate after beforeWrite in case the hook mutated `value` in place
+  const synced = resolveSchemaKeysForUpdate(schemaObj, value, currentColumns, explicitKeys, autoSync);
+  return synced ? validateKeyValues(schemaObj, synced) : currentColumns;
+}
+
+function startBatchedWrite<Value>(
+  host: TableWriteHost<Value>,
+  key: string | number,
+  strKey: string,
+  value: Value,
+  ttlMs: number | undefined,
+  resolvedKeys: Record<string, unknown> | undefined,
+  autoSyncKeys: boolean,
+  skipCache?: boolean,
+): Promise<void> {
+  // Eagerly validate JSON serializability and schema columns so invalid input fails immediately
+  const encodedValue = serializeFast(value as JsonValue);
+  const tableSchema = host.getSchema();
+  const validatedColumns = tableSchema ? validateKeyValues(tableSchema, resolvedKeys) : undefined;
+  host.bumpKeyMutation(strKey);
+  return host.writeBatcher!.enqueue({
+    key, value, keys: resolvedKeys, autoSyncKeys, ttlMs, skipCache, encodedValue, validatedColumns,
+  });
 }
 
 export async function runSet<Value, Columns extends Record<string, unknown>>(
@@ -101,79 +149,52 @@ export async function runSet<Value, Columns extends Record<string, unknown>>(
 ): Promise<void> {
   assertPrimitiveKey(key);
   const start = performance.now();
-  // KD-7: storing undefined is a deletion.
+  // KD-7: storing undefined is a deletion (runDelete acquires the per-key lock itself).
   if (value === undefined) {
     await runDelete(host, key);
     return;
   }
   const strKey = String(key);
-  if (host.hasActiveUpdate(strKey)) await host.awaitActiveUpdatesForKeys([key]);
 
-  const before = host.hooks.has("beforeWrite")
-    ? await host.hooks.run("beforeWrite", {
-        namespace: host.namespace,
-        key: strKey,
-        value: value as JsonValue,
-        ttlMs: options.ttlMs,
-      })
-    : { namespace: host.namespace, key: strKey, value: value as JsonValue, ttlMs: options.ttlMs };
-
+  const explicitKeys = options.keys as Record<string, unknown> | undefined;
+  const autoSync = options.autoSyncKeys !== false;
   const tableSchema = host.getSchema();
-  if (host.writeBatcher && !host.isInTransaction()) {
-    // Eagerly validate JSON serializability and schema columns so invalid input fails immediately
-    const encodedValue = serializeFast(before.value);
-    const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
-    const autoSync = options.autoSyncKeys !== false;
+  const isBatched = Boolean(host.writeBatcher && !host.isInTransaction());
+  // Sync fast-path: atomic in single-threaded JS when no lock or beforeWrite hook is active.
+  if (isBatched && !host.hasActiveUpdate(strKey) && !host.hooks.has("beforeWrite")) {
     const resolvedKeys = tableSchema
-      ? resolveSchemaKeysForSet(tableSchema, before.value, explicitKeys, autoSync, value)
+      ? resolveSchemaKeysForSet(tableSchema, value, explicitKeys, autoSync, value)
       : explicitKeys;
-    const validatedColumns = tableSchema
-      ? validateKeyValues(tableSchema, resolvedKeys)
-      : undefined;
-    await host.writeBatcher.enqueue({
-      key,
-      value: before.value as Value,
-      keys: resolvedKeys,
-      autoSyncKeys: autoSync,
-      ttlMs: before.ttlMs,
-      skipCache: options.skipCache,
-      encodedValue,
-      validatedColumns,
-    });
-    host.bumpKeyMutation(strKey);
-    host.notifyWatch(strKey, before.value as Value, "set");
+    await startBatchedWrite(host, key, strKey, value, options.ttlMs, resolvedKeys, autoSync, options.skipCache);
+    host.notifyWatch(strKey, value, "set");
     host.metrics?.recordWrite(performance.now() - start, true, strKey, host.namespace, "set");
     return;
   }
-
-  host.bumpKeyMutation(strKey);
-  const schema = await host.schemaDriver();
-  const cKey = host.cacheKey(strKey, Boolean(schema));
-  if (schema) {
-    const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
-    const resolvedKeys = resolveSchemaKeysForSet(
-      schema.schema,
-      before.value,
-      explicitKeys,
-      options.autoSyncKeys !== false,
-      value,
-    );
-    const columns = validateKeyValues(schema.schema, resolvedKeys);
-    await schema.setRecord(key, serializeFast(before.value), columns, before.ttlMs);
-  } else {
-    const driver = await host.getDriver();
-    await driver.set(cKey, serializeFast(before.value), before.ttlMs);
+  // Release lock after enqueue (before flush timer) so same-key writes coalesce and RYW reads never stall.
+  const batched = await host.runWithActiveUpdateLock(strKey, async (): Promise<{ flush?: Promise<void>; value?: Value }> => {
+    const before = host.hooks.has("beforeWrite") ? await applyBeforeWrite(host, strKey, value, options.ttlMs) : { value, ttlMs: options.ttlMs };
+    if (host.writeBatcher && !host.isInTransaction()) {
+      const resolvedKeys = tableSchema ? resolveSchemaKeysForSet(tableSchema, before.value, explicitKeys, autoSync, value) : explicitKeys;
+      return { flush: startBatchedWrite(host, key, strKey, before.value, before.ttlMs, resolvedKeys, autoSync, options.skipCache), value: before.value };
+    }
+    host.bumpKeyMutation(strKey);
+    const schema = await host.schemaDriver();
+    const cKey = host.cacheKey(strKey, Boolean(schema));
+    const encoded = serializeFast(before.value as JsonValue);
+    if (schema) {
+      const resolvedKeys = resolveSchemaKeysForSet(schema.schema, before.value, explicitKeys, autoSync, value);
+      await schema.setRecord(key, encoded, validateKeyValues(schema.schema, resolvedKeys), before.ttlMs);
+    } else {
+      await (await host.getDriver()).set(cKey, encoded, before.ttlMs);
+    }
+    await host.emitWriteEffects([{ strKey, cKey, value: before.value, ttlMs: before.ttlMs, skipCache: options.skipCache }]);
+    return {};
+  });
+  if (batched.flush) {
+    await batched.flush;
+    host.notifyWatch(strKey, batched.value, "set");
   }
 
-  await host.emitWriteEffects([
-    {
-      strKey,
-      cKey,
-      value: before.value as Value,
-      ttlMs: before.ttlMs,
-      skipCache: options.skipCache,
-    },
-  ]);
   host.metrics?.recordWrite(performance.now() - start, true, strKey, host.namespace, "set");
 }
 
@@ -187,39 +208,20 @@ async function enqueuePendingUpdate<Value, Columns extends Record<string, unknow
   options: UpdateOptions<Columns, Value>,
   isFreshUpsert: boolean,
 ): Promise<Value> {
-  const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+  const explicitKeys = options.keys as Record<string, unknown> | undefined;
   const autoSync = options.autoSyncKeys !== false;
   const before = host.hooks.has("beforeWrite")
-    ? await host.hooks.run("beforeWrite", {
-        namespace: host.namespace,
-        key: strKey,
-        value: written as JsonValue,
-        ttlMs: effectiveTtl,
-      })
-    : { namespace: host.namespace, key: strKey, value: written as JsonValue, ttlMs: effectiveTtl };
-  const encodedValue = serializeFast(before.value);
+    ? await applyBeforeWrite(host, strKey, written, effectiveTtl)
+    : { value: written, ttlMs: effectiveTtl };
   const tableSchema = host.getSchema();
   const finalKeys = tableSchema
     ? isFreshUpsert
       ? resolveSchemaKeysForSet(tableSchema, before.value, explicitKeys, autoSync, written)
       : resolveSchemaKeysForUpdate(tableSchema, before.value, existingColumns, explicitKeys, autoSync)
     : (explicitKeys ?? existingColumns);
-  const validatedColumns = tableSchema
-    ? validateKeyValues(tableSchema, finalKeys)
-    : undefined;
-  await host.writeBatcher!.enqueue({
-    key,
-    value: before.value as Value,
-    keys: finalKeys,
-    autoSyncKeys: autoSync,
-    ttlMs: before.ttlMs,
-    skipCache: options.skipCache,
-    encodedValue,
-    validatedColumns,
-  });
-  host.bumpKeyMutation(strKey);
-  host.notifyWatch(strKey, before.value as Value, "set");
-  return before.value as Value;
+  await startBatchedWrite(host, key, strKey, before.value, before.ttlMs, finalKeys, autoSync, options.skipCache);
+  host.notifyWatch(strKey, before.value, "set");
+  return before.value;
 }
 
 function computeUpdateMutation<Value, Columns extends Record<string, unknown>>(
@@ -233,31 +235,20 @@ function computeUpdateMutation<Value, Columns extends Record<string, unknown>>(
   const parsedVal = current ? deserialize<Value>(current.value) : undefined;
   const effectivelyMissing =
     current === undefined || (host.softDeleteEnabled && isSoftDeletedValue(parsedVal));
+  const explicitKeys = options.keys as Record<string, unknown> | undefined;
+  const autoSync = options.autoSyncKeys !== false;
+
   if (effectivelyMissing) {
-    if (!options.upsert) {
-      const err = new KvdbError(
-        "QUERY",
-        `Cannot update key "${keyLabel}" in namespace "${host.schemaName ?? host.namespace}": it does not exist`,
-      );
-      UPDATE_TARGET_MISSING_ERRORS.add(err);
-      throw err;
-    }
-    const base = resolveDefaultValue(options.default);
-    const written = applyPatch(base, patch);
+    if (!options.upsert) throw createMissingTargetError(host, keyLabel);
+    const written = applyPatch(resolveDefaultValue(options.default), patch);
     const writtenTtl = options.ttlMs;
-    const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
     // Do not inherit stale secondary keys from a soft-deleted record on upsert
     let colsToWrite = schemaObj
-      ? resolveSchemaKeysForSet(
-          schemaObj,
-          written,
-          explicitKeys,
-          options.autoSyncKeys !== false,
-        )
+      ? resolveSchemaKeysForSet(schemaObj, written, explicitKeys, autoSync)
       : undefined;
     if (schemaObj && current !== undefined) {
       // Explicitly clear omitted columns so drivers that merge `current.columns` cannot resurrect stale values
-      const schemaKeys = schemaObj.keys ?? schemaObj.columns ?? {};
+      const schemaKeys = schemaObj.keys;
       const cleared: Record<string, unknown> = colsToWrite ? { ...colsToWrite } : {};
       for (const [k, def] of Object.entries(schemaKeys)) {
         if (!Object.hasOwn(cleared, k)) {
@@ -280,15 +271,8 @@ function computeUpdateMutation<Value, Columns extends Record<string, unknown>>(
 
   const written = applyPatch(parsedVal as Value, patch);
   const writtenTtl = options.ttlMs ?? ttlFromExpiry(current.expiresAt);
-  const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
   const colsToUpdate = schemaObj
-    ? resolveSchemaKeysForUpdate(
-        schemaObj,
-        written,
-        current.columns,
-        explicitKeys,
-        options.autoSyncKeys !== false,
-      )
+    ? resolveSchemaKeysForUpdate(schemaObj, written, current.columns, explicitKeys, autoSync)
     : undefined;
   return {
     written,
@@ -331,27 +315,18 @@ async function executeDirectUpdate<Value, Columns extends Record<string, unknown
       let encoded = out.result.value;
       let columnsToWrite = out.result.columns ?? record?.columns ?? {};
       if (hasBeforeWrite) {
-        const before = await host.hooks.run("beforeWrite", {
-          namespace: host.namespace,
-          key: strKey,
-          value: written as JsonValue,
-          ttlMs: writtenTtl,
-        });
-        written = before.value as Value;
+        const before = await applyBeforeWrite(host, strKey, written, writtenTtl);
+        written = before.value;
         writtenTtl = before.ttlMs;
         encoded = serializeFast(written as JsonValue);
-        const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
-        // Always re-sync and re-validate after beforeWrite in case the hook mutated `written` in place
-        const synced = resolveSchemaKeysForUpdate(
+        const explicitKeys = options.keys as Record<string, unknown> | undefined;
+        columnsToWrite = syncColumnsAfterBeforeWrite(
           schema.schema,
           written,
           columnsToWrite,
           explicitKeys,
           options.autoSyncKeys !== false,
         );
-        if (synced) {
-          columnsToWrite = validateKeyValues(schema.schema, synced);
-        }
       }
       await schema.setRecord(key, encoded, columnsToWrite, writtenTtl);
     }
@@ -369,13 +344,8 @@ async function executeDirectUpdate<Value, Columns extends Record<string, unknown
       const res = mutate(await driver.get(cKey));
       let encoded = res.value;
       if (hasBeforeWrite) {
-        const before = await host.hooks.run("beforeWrite", {
-          namespace: host.namespace,
-          key: strKey,
-          value: written as JsonValue,
-          ttlMs: writtenTtl,
-        });
-        written = before.value as Value;
+        const before = await applyBeforeWrite(host, strKey, written, writtenTtl);
+        written = before.value;
         writtenTtl = before.ttlMs;
         encoded = serializeFast(written as JsonValue);
       }
@@ -403,44 +373,25 @@ export async function runUpdate<Value, Columns extends Record<string, unknown>>(
     if (host.writeBatcher && !host.isInTransaction()) {
       const pending = host.writeBatcher.getPending(key);
       if (pending) {
+        const now = Date.now();
         const pendingExpired =
           pending.type === "set" &&
           pending.item?.ttlMs !== undefined &&
-          Date.now() - (pending.item.enqueuedAt ?? 0) >= pending.item.ttlMs;
+          now - (pending.item.enqueuedAt ?? 0) >= pending.item.ttlMs;
         const pendingSoftDeleted =
-          host.softDeleteEnabled &&
-          pending.type === "set" &&
-          isSoftDeletedValue(pending.item?.value);
+          host.softDeleteEnabled && pending.type === "set" && isSoftDeletedValue(pending.item?.value);
         if (pending.type === "delete" || pendingExpired || pendingSoftDeleted) {
-          if (!options.upsert) {
-            const err = new KvdbError(
-              "QUERY",
-              `Cannot update key "${key}" in namespace "${host.schemaName ?? host.namespace}": it does not exist`,
-            );
-            UPDATE_TARGET_MISSING_ERRORS.add(err);
-            throw err;
-          }
-          const base = resolveDefaultValue(options.default);
-          const written = applyPatch(base, patch);
+          if (!options.upsert) throw createMissingTargetError(host, strKey);
+          const written = applyPatch(resolveDefaultValue(options.default), patch);
           return enqueuePendingUpdate(host, key, strKey, written, options.ttlMs, undefined, options, true);
         }
-        const clonedPending = safeClone(pending.item?.value as Value);
-        const written = applyPatch(clonedPending, patch);
+        const written = applyPatch(safeClone(pending.item?.value as Value), patch);
         const remainingPendingTtl =
           pending.item?.ttlMs !== undefined
-            ? Math.max(0, pending.item.ttlMs - (Date.now() - (pending.item.enqueuedAt ?? Date.now())))
+            ? Math.max(0, pending.item.ttlMs - (now - (pending.item.enqueuedAt ?? now)))
             : undefined;
-        const effectiveTtl = options.ttlMs ?? remainingPendingTtl;
-        return enqueuePendingUpdate(
-          host,
-          key,
-          strKey,
-          written,
-          effectiveTtl,
-          pending.item?.keys,
-          options,
-          false,
-        );
+        const ttl = options.ttlMs ?? remainingPendingTtl;
+        return enqueuePendingUpdate(host, key, strKey, written, ttl, pending.item?.keys, options, false);
       }
       if (host.writeBatcher.hasPending(key) || host.writeBatcher.getInFlight(key)) {
         await host.writeBatcher.flush();
@@ -448,6 +399,7 @@ export async function runUpdate<Value, Columns extends Record<string, unknown>>(
     }
     return executeDirectUpdate(host, key, strKey, patch, options);
   });
+
   host.metrics?.recordWrite(performance.now() - start, true, strKey, host.namespace, "update");
   return updated;
 }
@@ -456,18 +408,18 @@ export async function runUpdateRecord<Value, Columns extends Record<string, unkn
   host: TableWriteHost<Value>,
   key: string | number,
   mutate: (
-    current: { value: Value; columns: Columns; keys: Columns; expiresAt?: number } | undefined,
+    current: { value: Value; keys: Columns; expiresAt?: number } | undefined,
   ) => {
     value?: Value;
     keys?: Partial<Columns>;
-    columns?: Partial<Columns>;
     ttlMs?: number;
     autoSyncKeys?: boolean;
   },
-): Promise<{ value: Value; columns: Columns; keys: Columns }> {
+): Promise<{ value: Value; keys: Columns }> {
   assertPrimitiveKey(key);
   const start = performance.now();
   const strKey = String(key);
+
   const outcome = await host.runWithActiveUpdateLock(strKey, async () => {
     await host.flushPendingBatchIfAny();
     host.bumpKeyMutation(strKey);
@@ -496,7 +448,6 @@ export async function runUpdateRecord<Value, Columns extends Record<string, unkn
         current && !isSoftDeleted
           ? {
               value: decoded as Value,
-              columns: current.columns as Columns,
               keys: current.columns as Columns,
               expiresAt: current.expiresAt,
             }
@@ -508,33 +459,23 @@ export async function runUpdateRecord<Value, Columns extends Record<string, unkn
           : parsedCurrent
             ? parsedCurrent.value
             : (undefined as unknown as Value);
-      const explicitMutationKeys = (mutation.keys ?? mutation.columns) as
-        | Record<string, unknown>
-        | undefined;
+      const explicitMutationKeys = mutation.keys as Record<string, unknown> | undefined;
       lastExplicitKeys = explicitMutationKeys;
       lastAutoSync = mutation.autoSyncKeys !== false;
       const mergedCols =
         resolveSchemaKeysForUpdate(
           schema.schema,
           finalValue,
-          parsedCurrent?.columns,
-          explicitMutationKeys,
+          parsedCurrent?.keys,
+          lastExplicitKeys,
           lastAutoSync,
-        ) ??
-        ({
-          ...(parsedCurrent ? parsedCurrent.columns : {}),
-          ...(explicitMutationKeys ?? {}),
-        } as Record<string, unknown>);
+        ) ?? ({ ...(parsedCurrent?.keys ?? {}), ...(lastExplicitKeys ?? {}) } as Record<string, unknown>);
       const validatedCols = validateKeyValues(schema.schema, mergedCols);
       finalColumns = validatedCols as Columns;
       finalTtl =
         mutation.ttlMs ??
         (parsedCurrent?.expiresAt ? ttlFromExpiry(parsedCurrent.expiresAt) : undefined);
-      return {
-        value: serializeFast(finalValue as JsonValue),
-        columns: validatedCols,
-        ttlMs: finalTtl,
-      };
+      return { value: serializeFast(finalValue as JsonValue), columns: validatedCols, ttlMs: finalTtl };
     };
 
     if (schema.updateRecord && !hasBeforeWrite) {
@@ -544,185 +485,28 @@ export async function runUpdateRecord<Value, Columns extends Record<string, unkn
       let encoded = next.value;
       let columnsToWrite = next.columns ?? {};
       if (hasBeforeWrite) {
-        const before = await host.hooks.run("beforeWrite", {
-          namespace: host.namespace,
-          key: strKey,
-          value: finalValue as JsonValue,
-          ttlMs: finalTtl,
-        });
-        finalValue = before.value as Value;
+        const before = await applyBeforeWrite(host, strKey, finalValue, finalTtl);
+        finalValue = before.value;
         finalTtl = before.ttlMs;
         encoded = serializeFast(finalValue as JsonValue);
-        // Always re-sync and re-validate after beforeWrite in case the hook mutated `finalValue` in place
-        const synced = resolveSchemaKeysForUpdate(
+        columnsToWrite = syncColumnsAfterBeforeWrite(
           schema.schema,
           finalValue,
           columnsToWrite,
           lastExplicitKeys,
           lastAutoSync,
         );
-        if (synced) {
-          columnsToWrite = validateKeyValues(schema.schema, synced);
-          finalColumns = columnsToWrite as Columns;
-        }
+        finalColumns = columnsToWrite as Columns;
       }
       await schema.setRecord(key, encoded, columnsToWrite, finalTtl);
     }
 
     await host.emitWriteEffects([{ strKey, cKey, value: finalValue, ttlMs: finalTtl }]);
-    return { value: finalValue, columns: finalColumns, keys: finalColumns };
+    return { value: finalValue, keys: finalColumns };
   });
+
   host.metrics?.recordWrite(performance.now() - start, true, strKey, host.namespace, "updateRecord");
   return outcome;
-}
-
-async function mutateExistingRecord<Value>(
-  host: TableWriteHost<Value>,
-  key: string | number,
-  transform: (val: Value, expiresAt?: number) => { next: Value; skip?: boolean },
-): Promise<{ changed: boolean; written?: Value; ttlMs?: number; cKey: string }> {
-  const strKey = String(key);
-  await host.flushPendingBatchIfAny();
-  const schema = await host.schemaDriver();
-  const cKey = host.cacheKey(strKey, Boolean(schema));
-  let changed = false;
-  let written: Value | undefined;
-  let ttlMs: number | undefined;
-
-  const runMutate = (entry: { value: string; expiresAt?: number } | undefined): UpdateResult => {
-    if (!entry) throw MUTATE_SKIP;
-    const val = deserialize<Value>(entry.value);
-    const res = transform(val, entry.expiresAt);
-    if (res.skip) throw MUTATE_SKIP;
-    written = res.next;
-    ttlMs = ttlFromExpiry(entry.expiresAt);
-    changed = true;
-    return { value: serializeFast(written as JsonValue), ttlMs };
-  };
-
-  try {
-    if (schema) {
-      if (schema.updateRecord) {
-        await schema.updateRecord(key, (rec) => {
-          const out = runMutate(rec);
-          return { ...out, columns: rec!.columns };
-        });
-      } else {
-        const rec = await schema.getRecord(key);
-        const out = runMutate(rec);
-        await schema.setRecord(key, out.value, rec!.columns, out.ttlMs);
-      }
-    } else {
-      const driver = await host.getDriver();
-      if (driver.update) {
-        await driver.update(cKey, runMutate);
-      } else {
-        const entry = await driver.get(cKey);
-        const out = runMutate(entry);
-        await driver.set(cKey, out.value, out.ttlMs);
-      }
-    }
-  } catch (err) {
-    if (err !== MUTATE_SKIP) throw err;
-  }
-
-  return { changed, written, ttlMs, cKey };
-}
-
-export async function runDelete<Value>(
-  host: TableWriteHost<Value>,
-  key: string | number,
-  options?: { hard?: boolean },
-): Promise<boolean> {
-  assertPrimitiveKey(key);
-  const start = performance.now();
-  const strKey = String(key);
-
-  if (host.softDeleteEnabled && !options?.hard) {
-    const updated = await host.runWithActiveUpdateLock(strKey, async () => {
-      host.bumpKeyMutation(strKey);
-      const deletedAt = Date.now();
-      const res = await mutateExistingRecord(host, key, (val) =>
-        isSoftDeletedValue(val)
-          ? { next: val, skip: true }
-          : { next: markSoftDeleted(val, deletedAt) as Value },
-      );
-      if (res.changed) {
-        await host.syncCacheOnWrite(res.cKey, res.written, res.ttlMs);
-        await host.invalidateQueryCache();
-        host.notifyWatch(strKey, undefined, "delete");
-      }
-      return res.changed;
-    });
-    host.metrics?.recordDelete(performance.now() - start, updated, strKey, host.namespace, "delete");
-    return updated;
-  }
-
-  if (host.hasActiveUpdate(strKey)) await host.awaitActiveUpdatesForKeys([key]);
-  if (host.writeBatcher && !host.isInTransaction()) {
-    host.bumpKeyMutation(strKey);
-    const ok = await host.writeBatcher.enqueueDelete(key);
-    if (ok) {
-      host.notifyWatch(strKey, undefined, "delete");
-    }
-    host.metrics?.recordDelete(performance.now() - start, ok, strKey, host.namespace, "delete");
-    return ok;
-  }
-
-  host.bumpKeyMutation(strKey);
-  const schema = await host.schemaDriver();
-  const cKey = host.cacheKey(strKey, Boolean(schema));
-  await host.syncCacheOnWrite(cKey, undefined);
-  const ok = schema ? await schema.delete(key) : await (await host.getDriver()).delete(cKey);
-  if (ok) {
-    await host.invalidateQueryCache();
-    host.notifyWatch(strKey, undefined, "delete");
-  }
-  host.metrics?.recordDelete(performance.now() - start, ok, strKey, host.namespace, "delete");
-  return ok;
-}
-
-export async function runRestore<Value>(
-  host: TableWriteHost<Value>,
-  key: string | number,
-): Promise<boolean> {
-  assertPrimitiveKey(key);
-  const start = performance.now();
-  const strKey = String(key);
-  const outcome = await host.runWithActiveUpdateLock(strKey, async () => {
-    host.bumpKeyMutation(strKey);
-    const res = await mutateExistingRecord(host, key, (val) => {
-      if (!isSoftDeletedValue(val)) return { next: val, skip: true };
-      const restored = unwrapSoftDeleted<Value>(val);
-      return restored === undefined ? { next: val, skip: true } : { next: restored };
-    });
-    if (res.changed) {
-      await host.syncCacheOnWrite(res.cKey, res.written, res.ttlMs);
-      await host.invalidateQueryCache();
-      host.notifyWatch(strKey, res.written, "set");
-    }
-    return res.changed;
-  });
-  host.metrics?.recordWrite(performance.now() - start, outcome, strKey, host.namespace, "restore");
-  return outcome;
-}
-
-export async function runClear<Value>(
-  host: TableWriteHost<Value>,
-): Promise<void> {
-  if (host.hasAnyActiveUpdate()) {
-    await host.awaitAllActiveUpdates();
-  }
-  if (host.writeBatcher && !host.isInTransaction()) await host.writeBatcher.flush();
-  host.bumpAllMutations();
-  const schema = await host.schemaDriver();
-  if (schema) {
-    await schema.clear();
-    await host.invalidateAllTableCaches(true);
-    return;
-  }
-  await (await host.getDriver()).deleteByPrefix(namespacePrefix(host.scope));
-  await host.invalidateAllTableCaches(false);
 }
 
 export async function runSetMany<Value>(
@@ -732,7 +516,6 @@ export async function runSetMany<Value>(
     value: Value;
     ttlMs?: number;
     keys?: Record<string, unknown>;
-    columns?: Record<string, unknown>;
     autoSyncKeys?: boolean;
   }[],
 ): Promise<void> {
@@ -741,29 +524,20 @@ export async function runSetMany<Value>(
   const start = performance.now();
   await host.awaitActiveUpdatesForKeys(items.map((i) => i.key));
   await host.flushPendingBatchIfAny();
-  for (const item of items) {
-    host.bumpKeyMutation(String(item.key));
-  }
+  for (const item of items) host.bumpKeyMutation(String(item.key));
 
   const effectiveItems = host.hooks.has("beforeWrite")
-    ? await Promise.all(
-        items.map(async (item) => {
-          const ran = await host.hooks.run("beforeWrite", {
-            namespace: host.namespace,
-            key: String(item.key),
-            value: item.value as JsonValue,
-            ttlMs: item.ttlMs,
-          });
-          return { ...item, value: ran.value as Value, ttlMs: ran.ttlMs };
-        }),
-      )
+    ? await Promise.all(items.map(async (item) => ({
+        ...item,
+        ...(await applyBeforeWrite(host, String(item.key), item.value, item.ttlMs)),
+      })))
     : items;
 
   const schema = await host.schemaDriver();
   const isSchema = Boolean(schema);
   if (schema) {
     const recordsToSet = effectiveItems.map((item, idx) => {
-      const explicitKeys = (item.keys ?? item.columns) as Record<string, unknown> | undefined;
+      const explicitKeys = item.keys as Record<string, unknown> | undefined;
       const resolvedKeys = resolveSchemaKeysForSet(
         schema.schema,
         item.value,
@@ -773,7 +547,7 @@ export async function runSetMany<Value>(
       );
       return {
         key: item.key,
-        value: serializeFast(item.value),
+        value: serializeFast(item.value as JsonValue),
         columns: validateKeyValues(schema.schema, resolvedKeys),
         ttlMs: item.ttlMs,
       };
@@ -781,20 +555,17 @@ export async function runSetMany<Value>(
     if (schema.setRecords) {
       await schema.setRecords(recordsToSet);
     } else {
-      for (const r of recordsToSet) {
-        await schema.setRecord(r.key, r.value, r.columns, r.ttlMs);
-      }
+      for (const r of recordsToSet) await schema.setRecord(r.key, r.value, r.columns, r.ttlMs);
     }
   } else {
     const driver = await host.getDriver();
     const entries = effectiveItems.map((item) => ({
       key: toPhysicalKey(host.scope, String(item.key)),
-      value: serializeFast(item.value),
+      value: serializeFast(item.value as JsonValue),
       ttlMs: item.ttlMs,
     }));
-    if (driver.setMany) {
-      await driver.setMany(entries);
-    } else {
+    if (driver.setMany) await driver.setMany(entries);
+    else {
       for (const entry of entries) await driver.set(entry.key, entry.value, entry.ttlMs);
     }
   }
@@ -810,185 +581,6 @@ export async function runSetMany<Value>(
   host.metrics?.recordWrite(performance.now() - start, true, undefined, host.namespace, "setMany");
 }
 
-export async function runDeleteMany<Value>(
-  host: TableWriteHost<Value>,
-  keys: (string | number)[],
-): Promise<number> {
-  for (const k of keys) assertPrimitiveKey(k);
-  if (keys.length === 0) return 0;
-  const start = performance.now();
-  await host.awaitActiveUpdatesForKeys(keys);
-  await host.flushPendingBatchIfAny();
-
-  // Deduplicate keys while preserving first-seen order
-  const seenKeys = new Set<string>();
-  const uniqueKeys: (string | number)[] = [];
-  for (const k of keys) {
-    const sk = String(k);
-    if (!seenKeys.has(sk)) {
-      seenKeys.add(sk);
-      uniqueKeys.push(k);
-    }
-  }
-
-  if (host.softDeleteEnabled) {
-    const schema = await host.schemaDriver();
-    if (schema && !schema.getRecords) {
-      let count = 0;
-      for (const key of uniqueKeys) if (await runDelete(host, key)) count++;
-      return count;
-    }
-
-    const deletedAt = Date.now();
-    const strKeys = uniqueKeys.map(String);
-    for (const sk of strKeys) host.bumpKeyMutation(sk);
-
-    const isSchema = Boolean(schema);
-    const driver = schema ? undefined : await host.getDriver();
-    const physicalKeys = isSchema ? [] : strKeys.map((sk) => toPhysicalKey(host.scope, sk));
-    const existing = schema
-      ? await schema.getRecords!(uniqueKeys)
-      : driver!.getMany
-        ? await driver!.getMany(physicalKeys)
-        : await Promise.all(physicalKeys.map((pk) => driver!.get(pk)));
-
-    const toMark: Array<{
-      key: string | number;
-      cKey: string;
-      strKey: string;
-      value: string;
-      columns?: Record<string, unknown>;
-      ttlMs?: number;
-      rawVal: Value;
-    }> = [];
-    for (let i = 0; i < existing.length; i++) {
-      const entry = existing[i];
-      if (!entry) continue;
-      const val = deserialize<Value>(entry.value);
-      if (isSoftDeletedValue(val)) continue;
-      const softDeleted = markSoftDeleted(val, deletedAt);
-      const strKey = strKeys[i]!;
-      toMark.push({
-        key: isSchema ? uniqueKeys[i]! : physicalKeys[i]!,
-        cKey: isSchema ? host.cacheKey(strKey, true) : physicalKeys[i]!,
-        strKey,
-        value: serializeFast(softDeleted as JsonValue),
-        columns:
-          isSchema && "columns" in entry
-            ? (entry as { columns: Record<string, unknown> }).columns
-            : undefined,
-        ttlMs: ttlFromExpiry(entry.expiresAt),
-        rawVal: softDeleted as Value,
-      });
-    }
-
-    if (toMark.length > 0) {
-      if (schema) {
-        const schemaItems = toMark.map((m) => ({
-          key: m.key,
-          value: m.value,
-          columns: m.columns!,
-          ttlMs: m.ttlMs,
-        }));
-        if (schema.setRecords) await schema.setRecords(schemaItems);
-        else {
-          for (const item of schemaItems) {
-            await schema.setRecord(item.key, item.value, item.columns, item.ttlMs);
-          }
-        }
-      } else {
-        const kvItems = toMark.map((m) => ({
-          key: String(m.key),
-          value: m.value,
-          ttlMs: m.ttlMs,
-        }));
-        if (driver!.setMany) await driver!.setMany(kvItems);
-        else {
-          for (const item of kvItems) await driver!.set(item.key, item.value, item.ttlMs);
-        }
-      }
-      await host.syncCacheBatch(
-        toMark.map((item) => ({ cKey: item.cKey, value: item.rawVal, ttlMs: item.ttlMs })),
-      );
-      await host.invalidateQueryCache();
-      for (const item of toMark) host.notifyWatch(item.strKey, undefined, "delete");
-    }
-
-    host.metrics?.recordDelete(
-      performance.now() - start,
-      toMark.length > 0,
-      undefined,
-      host.namespace,
-      "deleteMany",
-    );
-    return toMark.length;
-  }
-
-  const schema = await host.schemaDriver();
-  const strKeys = uniqueKeys.map(String);
-  for (const sk of strKeys) host.bumpKeyMutation(sk);
-  let count = 0;
-  if (schema) {
-    if (!schema.deleteRecords) {
-      for (const key of uniqueKeys) if (await runDelete(host, key)) count++;
-      return count;
-    }
-    count = await schema.deleteRecords(uniqueKeys);
-    await host.syncCacheBatch(
-      strKeys.map((sk) => ({ cKey: host.cacheKey(sk, true), value: undefined })),
-    );
-  } else {
-    const driver = await host.getDriver();
-    const physicalKeys = strKeys.map((sk) => toPhysicalKey(host.scope, sk));
-    count = driver.deleteMany
-      ? await driver.deleteMany(physicalKeys)
-      : await physicalKeys.reduce(
-          async (acc, key) => (await acc) + ((await driver.delete(key)) ? 1 : 0),
-          Promise.resolve(0),
-        );
-    await host.syncCacheBatch(physicalKeys.map((pk) => ({ cKey: pk, value: undefined })));
-  }
-
-  if (count > 0) {
-    await host.invalidateQueryCache();
-    for (const sk of strKeys) host.notifyWatch(sk, undefined, "delete");
-  }
-  host.metrics?.recordDelete(
-    performance.now() - start,
-    count > 0,
-    undefined,
-    host.namespace,
-    "deleteMany",
-  );
-  return count;
-}
-
-export async function runDeleteByPrefix<Value>(
-  host: TableWriteHost<Value>,
-  prefix: string,
-): Promise<number> {
-  await host.flushPendingBatchIfAny();
-  if (await host.schemaDriver()) {
-    throw new KvdbError(
-      "UNSUPPORTED",
-      "Prefix scan operations (deleteByPrefix) are not supported on physical schema tables; use find() instead.",
-    );
-  }
-  if (host.softDeleteEnabled) {
-    const live = await host.getByPrefix(prefix);
-    return live.length === 0 ? 0 : runDeleteMany(host, live.map((item) => item.key));
-  }
-  const driver = await host.getDriver();
-  host.bumpAllMutations();
-  const physicalPrefix = toPhysicalPrefix(host.scope, prefix);
-  const count = await driver.deleteByPrefix(physicalPrefix);
-  if (count > 0) {
-    if (host.cache) await host.cache.deleteByPrefix(physicalPrefix);
-    await host.invalidateQueryCache();
-  }
-  return count;
-}
-
 export async function runGetOrSet<Value, Columns extends Record<string, unknown>>(
   host: TableWriteHost<Value>,
   key: string | number,
@@ -997,21 +589,15 @@ export async function runGetOrSet<Value, Columns extends Record<string, unknown>
 ): Promise<Value> {
   assertPrimitiveKey(key);
   const existing = await host.get(key, { skipCache: options.skipCache });
-  if (existing !== undefined) {
-    return existing;
-  }
+  if (existing !== undefined) return existing;
 
   const strKey = String(key);
   const inFlight = host.inFlightGetOrSet.get(strKey);
-  if (inFlight) {
-    return inFlight;
-  }
+  if (inFlight) return inFlight;
 
   const task = (async (): Promise<Value> => {
     const doubleChecked = await host.get(key, { skipCache: options.skipCache });
-    if (doubleChecked !== undefined) {
-      return doubleChecked;
-    }
+    if (doubleChecked !== undefined) return doubleChecked;
     const produced = await factory();
     await runSet(host, key, produced, options);
     return produced;
@@ -1040,18 +626,14 @@ export async function runTrySetIfAbsent<Value, Columns extends Record<string, un
       host,
       key,
       (curr) => {
-        if (curr !== undefined) {
-          throw SET_IF_ABSENT_EXISTS;
-        }
+        if (curr !== undefined) throw SET_IF_ABSENT_EXISTS;
         return value;
       },
       { ...options, upsert: true },
     );
     return { inserted: true, value: written };
   } catch (err) {
-    if (err === SET_IF_ABSENT_EXISTS) {
-      return { inserted: false };
-    }
+    if (err === SET_IF_ABSENT_EXISTS) return { inserted: false };
     throw err;
   }
 }
@@ -1060,7 +642,7 @@ export async function runInsert<Value, Columns extends Record<string, unknown>>(
   host: TableWriteHost<Value>,
   value: Value,
   options: InsertOptions<Columns> = {},
-): Promise<{ key: string | number; value: Value; columns: Partial<Columns> }> {
+): Promise<{ key: string | number; value: Value; keys: Partial<Columns> }> {
   const schemaDriver = await host.schemaDriver();
   const activeSchema = schemaDriver?.schema ?? host.getSchema();
   let targetKey: string | number;
@@ -1090,7 +672,7 @@ export async function runInsert<Value, Columns extends Record<string, unknown>>(
   }
 
   const { key: _ignoredKey, ...setOpts } = options;
-  const explicitKeys = (options.keys ?? options.columns) as Record<string, unknown> | undefined;
+  const explicitKeys = options.keys as Record<string, unknown> | undefined;
   const autoSync = options.autoSyncKeys !== false;
   const precomputedCols = activeSchema
     ? (validateKeyValues(
@@ -1111,5 +693,5 @@ export async function runInsert<Value, Columns extends Record<string, unknown>>(
     );
   }
 
-  return { key: targetKey, value: outcome.value as Value, columns: precomputedCols };
+  return { key: targetKey, value: outcome.value as Value, keys: precomputedCols };
 }

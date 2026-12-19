@@ -53,12 +53,12 @@ describe("TASK-051: Query Select Pushdown, SQLite Event-Loop Yield & Explain", (
       softDelete: true,
       autoBatch: false,
     });
-    await users.set("s1", { name: "Bob", secret: "hidden" }, { columns: { role: "admin" } });
-    await users.set("s2", { name: "Eve", secret: "hidden" }, { columns: { role: "admin" } });
+    await users.set("s1", { name: "Bob", secret: "hidden" }, { keys: { role: "admin" } });
+    await users.set("s2", { name: "Eve", secret: "hidden" }, { keys: { role: "admin" } });
     await users.delete("s2");
 
     const foundSchema = await users.findRecords({
-      columns: { role: "admin" },
+      keys: { role: "admin" },
       select: ["name"],
       limit: 10,
     });

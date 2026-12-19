@@ -11,6 +11,7 @@ import { namespacePrefix, toPhysicalKey, toPhysicalPrefix, toUserKey } from "./k
 import { KvdbError } from "./errors.js";
 import { deserialize } from "./serializer.js";
 import { isSoftDeletedValue } from "./soft-delete.js";
+import type { FieldPath, QueryNode, SortSpec } from "../query/ast.js";
 import { parseSelectPaths, projectValue } from "../query/projection.js";
 import { collectFieldPaths } from "../query/paths.js";
 import type { WriteBatcher } from "./batcher.js";
@@ -21,6 +22,46 @@ import { buildExplainResult, prepareKvQuery, prepareSchemaQuery } from "./table-
 import type { FindQuery, QueryExplainResult } from "./table-query.js";
 import { assertPrimitiveKey, ttlFromExpiry } from "./table-mutations.js";
 import { readBatchOverlay } from "./table-batch.js";
+
+const SOFT_DELETED_AT_PATH: FieldPath = {
+  source: "_deletedAt",
+  segments: [{ key: "_deletedAt" }],
+  sourceKind: "value",
+};
+const NOT_SOFT_DELETED_NODE: QueryNode = {
+  kind: "or",
+  children: [
+    { kind: "exists", path: SOFT_DELETED_AT_PATH, value: false },
+    { kind: "cmp", op: "$eq", path: SOFT_DELETED_AT_PATH, value: null },
+  ],
+};
+
+function withNotSoftDeleted(whereNode: QueryNode): QueryNode {
+  if (whereNode.kind === "true") return NOT_SOFT_DELETED_NODE;
+  return { kind: "and", children: [whereNode, NOT_SOFT_DELETED_NODE] };
+}
+
+function recordAutoIndexPaths<Value>(
+  host: TableReadHost<Value>,
+  driver: Driver,
+  where: QueryNode,
+  sort?: SortSpec[],
+): void {
+  if (!host.autoIndex || driver.capabilities.jsonQuery === "none") return;
+  const paths = collectFieldPaths(where, sort);
+  const scopedPaths = paths.map((path) => `${host.namespace}::${path}`);
+  const toIndex = host.autoIndex.record(scopedPaths);
+  if (toIndex.length > 0) {
+    void Promise.all(
+      toIndex.map((scopedPath) => {
+        const path = scopedPath.slice(host.namespace.length + 2);
+        return Promise.resolve(driver.ensureIndex(path)).catch(() => {
+          host.autoIndex?.release(scopedPath);
+        });
+      }),
+    );
+  }
+}
 
 export interface TableReadHost<Value> {
   scope: KeyScope;
@@ -318,7 +359,6 @@ export async function* streamRawEntries<Value, Columns extends Record<string, un
     ? {
         where: query.where,
         keys: query.keys,
-        columns: query.columns,
         sort: query.sort,
         includeDeleted: query.includeDeleted,
         select: query.select,
@@ -351,7 +391,6 @@ export async function* streamRawEntries<Value, Columns extends Record<string, un
       }
       yield {
         key: row.key,
-        columns: row.columns as Partial<Columns>,
         keys: row.columns as Partial<Columns>,
         value: projectValue(val, selectPaths),
       };
@@ -381,6 +420,7 @@ export async function* streamRawEntries<Value, Columns extends Record<string, un
   const iterable = driver.findCursor
     ? driver.findCursor(parsed.where, parsed.options, prefix)
     : await driver.find(parsed.where, parsed.options, prefix);
+  recordAutoIndexPaths(host, driver, parsed.where, parsed.options?.sort);
   for await (const entry of iterable) {
     const val = deserialize<Value>(entry.value);
     if (filterSoftDeleted && isSoftDeletedValue(val)) continue;
@@ -390,7 +430,6 @@ export async function* streamRawEntries<Value, Columns extends Record<string, un
     }
     yield {
       key: toUserKey(host.scope, entry.key),
-      columns: {} as Partial<Columns>,
       keys: {} as Partial<Columns>,
       value: projectValue(val, selectPaths),
     };
@@ -439,7 +478,6 @@ export async function runRawQuery<Value, Columns extends Record<string, unknown>
     }
     records = rows.map((row) => ({
       key: row.key,
-      columns: row.columns as Partial<Columns>,
       keys: row.columns as Partial<Columns>,
       value: deserialize<Value>(row.value),
     }));
@@ -459,24 +497,9 @@ export async function runRawQuery<Value, Columns extends Record<string, unknown>
     if (host.hooks.has("afterQuery")) {
       await host.hooks.run("afterQuery", parsed);
     }
-    if (host.autoIndex && driver.capabilities.jsonQuery !== "none") {
-      const paths = collectFieldPaths(parsed.where, parsed.options?.sort);
-      const scopedPaths = paths.map((path) => `${host.namespace}::${path}`);
-      const toIndex = host.autoIndex.record(scopedPaths);
-      if (toIndex.length > 0) {
-        void Promise.all(
-          toIndex.map((scopedPath) => {
-            const path = scopedPath.slice(host.namespace.length + 2);
-            return Promise.resolve(driver.ensureIndex(path)).catch(() => {
-              host.autoIndex?.release(scopedPath);
-            });
-          }),
-        );
-      }
-    }
+    recordAutoIndexPaths(host, driver, parsed.where, parsed.options?.sort);
     records = entries.map((entry) => ({
       key: toUserKey(host.scope, entry.key),
-      columns: {} as Partial<Columns>,
       keys: {} as Partial<Columns>,
       value: deserialize<Value>(entry.value),
     }));
@@ -576,41 +599,32 @@ export async function runCount<Value>(
   }
 
   let total = 0;
-  if (host.softDeleteEnabled && !query.includeDeleted) {
-    for await (const _item of streamRawEntries(host, {
-      where: query.where,
-      keys: query.keys,
-      columns: query.columns,
-      includeDeleted: false,
-      select: ["_deletedAt"],
-    })) {
-      total++;
-    }
+  const excludeSoftDeleted = host.softDeleteEnabled && !query.includeDeleted;
+  const schema = await host.schemaDriver();
+  if (schema) {
+    const { whereNode } = await prepareSchemaQuery(
+      query,
+      schema.schema,
+      host.softDeleteEnabled,
+      host.namespace,
+      host.hooks,
+    );
+    const effectiveWhere = excludeSoftDeleted ? withNotSoftDeleted(whereNode) : whereNode;
+    total = schema.count
+      ? await schema.count(effectiveWhere)
+      : (await schema.find(effectiveWhere)).length;
   } else {
-    const schema = await host.schemaDriver();
-    if (schema) {
-      const { whereNode } = await prepareSchemaQuery(
-        query,
-        schema.schema,
-        host.softDeleteEnabled,
-        host.namespace,
-        host.hooks,
-      );
-      total = schema.count
-        ? await schema.count(whereNode)
-        : (await schema.find(whereNode)).length;
-    } else {
-      const driver = await host.getDriver();
-      const parsed = await prepareKvQuery(
-        query,
-        host.softDeleteEnabled,
-        host.namespace,
-        host.hooks,
-      );
-      total = driver.count
-        ? await driver.count(parsed.where, namespacePrefix(host.scope))
-        : (await driver.find(parsed.where, undefined, namespacePrefix(host.scope))).length;
-    }
+    const driver = await host.getDriver();
+    const parsed = await prepareKvQuery(
+      query,
+      host.softDeleteEnabled,
+      host.namespace,
+      host.hooks,
+    );
+    const effectiveWhere = excludeSoftDeleted ? withNotSoftDeleted(parsed.where) : parsed.where;
+    total = driver.count
+      ? await driver.count(effectiveWhere, namespacePrefix(host.scope))
+      : (await driver.find(effectiveWhere, undefined, namespacePrefix(host.scope))).length;
   }
 
   if (qKey && host.cache) {
@@ -668,7 +682,6 @@ export async function runGetRecord<Value, Columns extends Record<string, unknown
       ? undefined
       : {
           key,
-          columns: {} as Partial<Columns>,
           keys: {} as Partial<Columns>,
           value,
         };
@@ -686,7 +699,6 @@ export async function runGetRecord<Value, Columns extends Record<string, unknown
   if (host.softDeleteEnabled && isSoftDeletedValue(rawVal)) return undefined;
   return {
     key: record.key,
-    columns: record.columns as Partial<Columns>,
     keys: record.columns as Partial<Columns>,
     value: (await host.applyAfterReadValue(String(record.key), rawVal)) as Value,
   };
@@ -724,7 +736,6 @@ export async function runGetBy<Value, Columns extends Record<string, unknown>>(
   if (host.softDeleteEnabled && isSoftDeletedValue(rawVal)) return undefined;
   return {
     key: record.key,
-    columns: record.columns as Partial<Columns>,
     keys: record.columns as Partial<Columns>,
     value: (await host.applyAfterReadValue(String(record.key), rawVal)) as Value,
   };

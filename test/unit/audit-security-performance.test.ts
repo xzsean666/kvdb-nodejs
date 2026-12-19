@@ -50,10 +50,10 @@ describe("Comprehensive Audit: Security, Performance & Soundness", () => {
       const rec = await orders.getRecord(1001);
       expect(rec).toBeDefined();
       expect(rec?.key).toBe(1001);
-      expect(rec?.columns.group).toBe("VIP");
-      expect(rec?.columns.user).toBe("alice");
-      expect(rec?.columns.select).toBe(42);
-      expect(rec?.columns.from).toBe(true);
+      expect(rec?.keys.group).toBe("VIP");
+      expect(rec?.keys.user).toBe("alice");
+      expect(rec?.keys.select).toBe(42);
+      expect(rec?.keys.from).toBe(true);
 
       const byUser = await orders.getBy("user", "alice");
       expect(byUser).toBeDefined();
@@ -181,7 +181,7 @@ describe("Comprehensive Audit: Security, Performance & Soundness", () => {
 
       // Physical record columns should be preserved
       const rec = await users.getRecord("u1");
-      expect(rec?.columns.role).toBe("admin");
+      expect(rec?.keys.role).toBe("admin");
 
       // Function patch update
       await users.update("u1", (cur) => ({ ...cur, score: cur.score + 5 }));
@@ -814,7 +814,7 @@ describe("Comprehensive Audit: Security, Performance & Soundness", () => {
       expect(ddl.sql).toContain('DEFAULT \'{"theme":"dark","notifications":true}\'');
 
       const rec = await table.getRecord("k1");
-      expect(rec?.columns.settings).toEqual({ theme: "dark", notifications: true });
+      expect(rec?.keys.settings).toEqual({ theme: "dark", notifications: true });
 
       await db.close();
     });

@@ -198,7 +198,7 @@ export class Cache {
           if (this.closed || this.activeGlobalOps > 0 || (this.activeWrites.get(key) ?? 0) > 0) {
             rawHits[idx] = undefined;
           } else {
-            rawHits[idx] = await this.stores[0]!.get(key);
+            rawHits[idx] = await this.recheckEarlierTiers(key, tier);
           }
         } else {
           rawHits[idx] = entry;
@@ -426,11 +426,28 @@ export class Cache {
           if (this.closed || this.activeGlobalOps > 0 || (this.activeWrites.get(key) ?? 0) > 0) {
             return undefined;
           }
-          return this.stores[0]!.get(key);
+          return this.recheckEarlierTiers(key, tier);
         }
         await this.backfill(key, entry, tier, startVersion);
       }
       return entry;
+    }
+    return undefined;
+  }
+
+  /** Re-check all tiers ahead of `foundTier` after a concurrent version bump settled. */
+  private async recheckEarlierTiers(key: string, foundTier: number): Promise<RawEntry | undefined> {
+    for (let t = 0; t < foundTier; t++) {
+      if (this.closed || this.activeGlobalOps > 0 || (this.activeWrites.get(key) ?? 0) > 0) {
+        return undefined;
+      }
+      const entry = await this.stores[t]!.get(key);
+      if (entry !== undefined) {
+        if (this.closed || this.activeGlobalOps > 0 || (this.activeWrites.get(key) ?? 0) > 0) {
+          return undefined;
+        }
+        return entry;
+      }
     }
     return undefined;
   }

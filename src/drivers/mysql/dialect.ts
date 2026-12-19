@@ -37,7 +37,7 @@ export class MysqlDialect implements SqlDialect {
     if (typeof valueHint === "boolean") {
       return `(CASE WHEN JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) = 'BOOLEAN' THEN (JSON_EXTRACT(${sourceCol}, '${jPath}') = true) ELSE NULL END)`;
     }
-    return `JSON_UNQUOTE(JSON_EXTRACT(${sourceCol}, '${jPath}'))`;
+    return `(CASE WHEN JSON_TYPE(JSON_EXTRACT(${sourceCol}, '${jPath}')) = 'NULL' THEN NULL ELSE JSON_UNQUOTE(JSON_EXTRACT(${sourceCol}, '${jPath}')) END)`;
   }
 
   pathExists(path: FieldPath): string {
@@ -111,7 +111,15 @@ export class MysqlDialect implements SqlDialect {
 
   sortTarget(path: FieldPath, sortType?: SortValueType): SortTargetExpr {
     if (path.sourceKind === "column" && path.segments.length === 0) {
-      return { expr: quoteIdentifier(path.source) };
+      const col = quoteIdentifier(path.source);
+      if (this.columnTypes?.get(path.source) === "json") {
+        return {
+          expr: `NULLIF(CAST(${col} AS JSON), CAST('null' AS JSON))`,
+          wrapParam: (p) => `CAST(${p} AS JSON)`,
+          formatParam: (v) => JSON.stringify(v),
+        };
+      }
+      return { expr: col };
     }
     if (sortType === "number") {
       return { expr: this.scalarAt(path, 0) };

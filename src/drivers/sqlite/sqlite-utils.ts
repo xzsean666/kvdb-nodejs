@@ -57,6 +57,19 @@ export function closeStatement(stmt: unknown): void {
   }
 }
 
+export function withSqliteStatement<T>(
+  database: DatabaseSync,
+  sql: string,
+  action: (stmt: StatementSync) => T,
+): T {
+  const stmt = database.prepare(sql);
+  try {
+    return action(stmt);
+  } finally {
+    closeStatement(stmt);
+  }
+}
+
 export function configureSqliteDatabase(database: DatabaseSync, file: string): void {
   database.exec("PRAGMA case_sensitive_like = ON;");
   database.exec("PRAGMA busy_timeout = 5000;");

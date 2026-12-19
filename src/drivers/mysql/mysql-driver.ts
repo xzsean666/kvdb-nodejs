@@ -38,6 +38,7 @@ import {
   simpleHash,
 } from "../shared/schema-helpers.js";
 import { streamSqlCursor } from "../shared/sql-cursor.js";
+import { purgeRegisteredSqlTables, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
 import {
   MysqlSchemaTable,
   buildMysqlUpsertUpdate as buildUpsertUpdate,
@@ -179,7 +180,6 @@ export class MysqlDriver implements Driver {
   private readonly dialect = new MysqlDialect("value");
   private readonly txContext = new AsyncLocalStorage<PoolConnection>();
   private readonly nestedTxChains = new WeakMap<PoolConnection, Promise<void>>();
-  private savepointSeq = 0;
 
   constructor(
     private readonly pool: Pool,
@@ -200,33 +200,17 @@ export class MysqlDriver implements Driver {
     return this.runWithTxConn(() => fn(), true);
   }
 
-  private async runWithSavepoint<T>(
-    conn: PoolConnection,
-    fn: (conn: PoolConnection) => Promise<T>,
-  ): Promise<T> {
-    const sp = `kvdb_sp_${++this.savepointSeq}`;
-    await conn.query(`SAVEPOINT ${sp}`);
-    try {
-      const res = await fn(conn);
-      await conn.query(`RELEASE SAVEPOINT ${sp}`);
-      return res;
-    } catch (err) {
-      await conn.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-      await conn.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
-      throw err;
-    }
-  }
-
   private async runWithTxConn<T>(
     fn: (conn: PoolConnection) => Promise<T>,
     serializeNested = false,
   ): Promise<T> {
     const existing = this.txContext.getStore();
     if (existing) {
+      const runNested = () =>
+        runWithAsyncSavepoint((sql) => existing.query(sql), "kvdb_sp", () => fn(existing));
       if (!serializeNested) {
-        return this.runWithSavepoint(existing, fn);
+        return runNested();
       }
-      const runNested = () => this.runWithSavepoint(existing, fn);
       const prevChain = this.nestedTxChains.get(existing) ?? Promise.resolve();
       const nextChain = prevChain.then(runNested, runNested);
       this.nestedTxChains.set(
@@ -605,36 +589,24 @@ export class MysqlDriver implements Driver {
   }
 
   async purgeExpired(): Promise<number> {
-    const now = Date.now();
-    const [result] = await this.pool.query<ResultSetHeader>(
-      `DELETE FROM \`${this.table}\` WHERE \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
-      [now],
-    );
-    let total = result.affectedRows;
-
-    try {
-      const [regRows] = await this.pool.query<RowDataPacket[]>(
-        `SELECT \`logical_name\` FROM \`kvdb_schema_registry\``,
-      );
-      for (const r of regRows) {
-        const logicalName = r.logical_name as string | undefined;
-        if (!logicalName) continue;
-        const phys = sharedSchemaTableName(logicalName, 36);
-        try {
-          const [res] = await this.pool.query<ResultSetHeader>(
-            `DELETE FROM \`${phys}\` WHERE \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
-            [now],
-          );
-          total += res.affectedRows;
-        } catch (err) {
-          if (!isTableMissingError(err)) throw err;
-        }
-      }
-    } catch (err) {
-      if (!isTableMissingError(err)) throw err;
-    }
-
-    return total;
+    return purgeRegisteredSqlTables({
+      mainTable: this.table,
+      deleteFromTable: async (tableName, now) => {
+        const [res] = await this.pool.query<ResultSetHeader>(
+          `DELETE FROM \`${tableName}\` WHERE \`expires_at\` IS NOT NULL AND \`expires_at\` <= ?`,
+          [now],
+        );
+        return res.affectedRows;
+      },
+      listRegisteredTables: async () => {
+        const [regRows] = await this.pool.query<RowDataPacket[]>(
+          `SELECT \`logical_name\` FROM \`kvdb_schema_registry\``,
+        );
+        return regRows.map((r) => r.logical_name as string | undefined);
+      },
+      resolvePhysicalName: (logicalName) => sharedSchemaTableName(logicalName, 36),
+      isMissingTable: isTableMissingError,
+    });
   }
 
   async openSchemaTable<Columns extends Record<string, unknown>>(

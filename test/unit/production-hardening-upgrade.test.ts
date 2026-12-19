@@ -17,10 +17,6 @@ interface TestColumns extends Record<string, unknown> {
 
 const TEST_SCHEMA: TableSchema<TestColumns> = {
   primaryKey: { name: "id", type: "string" },
-  columns: {
-    category: { type: "string", index: true },
-    score: { type: "integer", index: true },
-  },
   keys: {
     category: { type: "string", index: true },
     score: { type: "integer", index: true },
@@ -157,7 +153,9 @@ describe("TASK-034: Production Hardening Upgrade", () => {
       const pathWithHyphen = parsePath("user-profile.first-name");
       const rendered = dialect.scalarAt(pathWithHyphen);
 
-      expect(rendered).toBe('JSON_UNQUOTE(JSON_EXTRACT(`value`, \'$."user-profile"."first-name"\'))');
+      expect(rendered).toBe(
+        '(CASE WHEN JSON_TYPE(JSON_EXTRACT(`value`, \'$."user-profile"."first-name"\')) = \'NULL\' THEN NULL ELSE JSON_UNQUOTE(JSON_EXTRACT(`value`, \'$."user-profile"."first-name"\')) END)',
+      );
     });
 
     it("leaves standard alphanumeric identifiers unquoted", () => {
@@ -165,7 +163,9 @@ describe("TASK-034: Production Hardening Upgrade", () => {
       const standardPath = parsePath("profile.age");
       const rendered = dialect.scalarAt(standardPath);
 
-      expect(rendered).toBe("JSON_UNQUOTE(JSON_EXTRACT(`value`, '$.profile.age'))");
+      expect(rendered).toBe(
+        "(CASE WHEN JSON_TYPE(JSON_EXTRACT(`value`, '$.profile.age')) = 'NULL' THEN NULL ELSE JSON_UNQUOTE(JSON_EXTRACT(`value`, '$.profile.age')) END)",
+      );
     });
   });
 });

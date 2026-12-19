@@ -92,7 +92,7 @@ const adults = await users.find({
 
 ### 6.2 支持的操作符(v1+)
 - 比较:`$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin`
-- 字符串:`$startsWith` `$contains` `$like`（仅接受字符串操作数，SQL 使用 `ESCAPE '|'` 安全转义通配符，Mongo 使用转义静态正则避免 ReDoS）
+- 字符串:`$startsWith` `$contains` `$like`（仅接受字符串操作数；`$startsWith`/`$contains` 在 SQL 使用 `ESCAPE '|'` 转义通配符，`$like` 限制长度 <= 1024 与 `%` 段数 <= 12；Mongo 使用转义静态正则并限制复杂度避免 ReDoS）
 - 存在:`$exists`
 - 逻辑:`$and` `$or` `$nor` `$not`
 - 数组:`$elemMatch` `$all` `$size`（支持 SQLite/PG/MySQL/MongoDB/Redis 全引擎一致语义，校验整数与元素类型）
@@ -189,21 +189,21 @@ class UserService {
 
 ---
 
-## 13. 初始设计边界与非目标(明确排除,避免投机抽象)
+## 13. 设计边界与非目标
 
-- Redis / MySQL 远程后端（v1 阶段延后，已在 Milestone 3 中全量支持并实现 Docker 合规验证）。
+- 5 大后端（SQLite 原生 `node:sqlite`、PostgreSQL、MySQL、MongoDB、Redis）已在 v1.0.0 全量支持并通过 Docker 实库合规验证。
 - typed JSON path 的编译期校验。
 - 跨 namespace / 跨实例分布式事务。
 - 分布式缓存强一致性协议。
 
 ## 14. 动态多键（Multi-Key）与物理 Schema Table
 
-KVDB 支持通过 `db.table<Value, Keys>(name, { schema })` 定义与管理物理 Schema Table。底层在 SQLite、PostgreSQL、MongoDB 中自动创建物理表/集合，将主键与二级键映射为物理字段并挂载原生 B-Tree 索引，兼具 KV 的灵活性与物理关系的索引查询性能。
+KVDB 支持通过 `defineSchema(...)` + `db.schemaTable<Value>(name, schema)`（或 `db.table<Value, Keys>(name, { schema })`）定义与管理物理 Schema Table。底层在 SQLite、PostgreSQL、MySQL、MongoDB 中自动创建物理表/集合，将主键与二级键映射为物理字段并挂载原生 B-Tree 索引，兼具 KV 的灵活性与物理关系的索引查询性能。
 
-### 14.1 Schema 契约定义
+### 14.1 Schema 契约定义（v1.0.0 唯一规范：`keys`）
 ```ts
 interface MultiKeySchema<Keys, PKType> {
-  // 物理主键定义（可选，默认 name: "key", type: "string"；支持 integer 自增/主键）
+  // 物理主键定义（可选，默认 name: "key", type: "string"；支持 "integer"）
   primaryKey?: { name: string; type?: "string" | "integer" };
   // 二级键（物理列）定义
   keys: Record<string, {
@@ -211,38 +211,42 @@ interface MultiKeySchema<Keys, PKType> {
     nullable?: boolean;
     default?: unknown;
     index?: boolean | { name?: string; unique?: boolean };
+    path?: string; // 可选点分路径自动提取（如 "address.city"）
   }>;
   // 表级复合物理索引
   indexes?: Array<{
     name?: string;
-    keys?: string[];
-    columns?: string[];
+    keys: string[];
     unique?: boolean;
   }>;
+  // 是否自动维护 created_at / updated_at（默认 true；设 false 可建极简表或自定义时间戳列）
+  timestamps?: boolean;
 }
 ```
 
-- **保留字段**：`value`、`expires_at`、`created_at`、`updated_at`；默认主键名为 `key`（若未自定义）。
-- **兼容性**：`schema.columns` 与 `schema.keys` 互为别名完全等价；无 schema 的表仍为普通 KV 表，同名普通 KV 表与 schema 表禁止冲突。
+- **核心保留字段**：`value`、`expires_at`、`_id`、`_sort_val`、`__proto__`、`constructor`、`prototype`；`timestamps: true` 时另保留 `created_at`、`updated_at`；默认主键名为 `key`（若未自定义）。
+- **v1.0.0 统一术语**：对外 API 已彻底移除历史 `columns` 别名，统一使用 `keys`（`schema.keys`、`set(k, v, { keys })`、`record.keys`、`insert().keys`、`where: { keys, value }`、`updateRecord` 回调与返回值）。无 schema 的表仍为普通 KV 表，同名普通 KV 表与 schema 表禁止冲突。
 
 ### 14.2 写入与多键点查
 ```ts
-// 方式 1：多键合一写入（当 keys 中包含主键名时）
-await tokens.set({
-  keys: { symbol: "ETH", address: "0x1234", chainId: "ethereum" },
-  value: { name: "Ethereum", decimals: 18 },
-  ttlMs: 3600_000,
+// 方式 1：无主键防重插入（自动从 value[primaryKey] 提取或生成 UUID；冲突抛 KvdbConflictError）
+const inserted = await tokens.insert({
+  address: "0x1234",
+  symbol: "ETH",
+  chainId: "ethereum",
 });
+// inserted: { key: "0x1234", value: { ... }, keys: { symbol: "ETH", chainId: "ethereum" } }
 
-// 方式 2：显式主键写入
+// 方式 2：显式主键写入（未传 options.keys 时自动从 value 提取同步；显式 options.keys 永远优先）
 await tokens.set("0x1234", { name: "Ethereum", decimals: 18 }, {
   keys: { symbol: "ETH", chainId: "ethereum" },
+  ttlMs: 3600_000,
 });
 
 // 主键读取（仅返回 Value）
 const val = await tokens.get("0x1234");
 
-// 任意物理二级键高效点查（直接走物理 B-Tree 索引，返回首个匹配项的 Value）
+// 任意物理二级键高效点查（直接走物理 B-Tree 索引，返回 PhysicalRecord | undefined）
 const token = await tokens.getBy("symbol", "ETH");
 
 // 读取完整物理记录
@@ -296,20 +300,20 @@ const list = await tokens.find({
     chainId: "ethereum",
     isL2: false,
   },
-  sort: [{ path: "symbol", dir: "asc" }],
+  sort: [{ path: "symbol", direction: "asc" }],
   limit: 20,
 });
 ```
 
 ### 15.2 显式命名空间查询（高级混合查询）
-亦支持通过 `columns` (或 `keys`) 与 `value` 进行混合过滤：
+亦支持通过 `keys` 与 `value` 进行显式分离混合过滤：
 ```ts
 await tokens.find({
   where: {
-    columns: { chainId: "ethereum" },            // 物理列过滤
+    keys: { chainId: "ethereum" },               // 物理索引键过滤
     value: { "metrics.holders": { $gt: 1000 } }, // JSON 内部字段过滤
   },
-  sort: [{ source: "column", path: "symbol", direction: "asc" }],
+  sort: [{ path: "symbol", direction: "asc" }],
 });
 ```
 
@@ -328,14 +332,14 @@ KVDB 内置专为生产环境设计的**可靠任务队列子系统 (Production-
 3. **退避重试与死信队列 (Exponential Backoff & Dead-Letter Queue)**：
    - 支持固定延时（`fixed`）或指数退避（`exponential`）重试策略。
    - 超过 `maxAttempts` 后自动进入 `failed` 死信状态，记录错误堆栈，支持后期告警与人工重放。
-4. **幂等去重 (Deduplication)**：支持通过业务唯一的 `dedupKey` 防止网络波动导致的重复入队。
-5. **优先级调度与延时执行 (Priority & Delayed Scheduling)**：支持按优先级（数字越小越优先，如 `-10` 高于 `0`，默认 `0`）与计划执行时间戳（`runAt` / `delayMs`）精准出队。
-6. **自动心跳守护 (Auto-Heartbeat)**：长耗时任务在 Worker 处理期间自动周期性续期可见性超时，防止未完成任务被误抢。
+4. **幂等去重 (Deduplication)**：支持通过业务唯一的 `jobId` 对活跃任务（`waiting` / `delayed` / `active`）防重复入队。
+5. **优先级调度与延时执行 (Priority & Delayed Scheduling)**：支持按优先级（**数值越小优先级越高**，如 `-10` 高于 `0`，默认 `0`）与延时（`delayMs`）精准出队。
+6. **自动心跳守护 (Auto-Heartbeat)**：长耗时任务在 Worker 处理期间自动周期性续期可见性超时，租约丢失时触发 `"leaseLost"` 事件。
 
 ### 16.2 队列模型与生命周期状态机
 
 #### 任务状态 (Job State)
-- `pending`: 就绪等待消费。
+- `waiting`: 就绪等待消费。
 - `active`: 已被 Worker 租约锁定正在处理。
 - `delayed`: 延时计划中或处于退避等待期。
 - `completed`: 成功完成。
@@ -343,7 +347,7 @@ KVDB 内置专为生产环境设计的**可靠任务队列子系统 (Production-
 
 #### 核心类型契约
 ```ts
-export type JobState = "pending" | "active" | "delayed" | "completed" | "failed";
+export type JobState = "waiting" | "active" | "delayed" | "completed" | "failed";
 
 export interface BackoffOptions {
   type: "fixed" | "exponential";
@@ -351,37 +355,32 @@ export interface BackoffOptions {
 }
 
 export interface JobOptions {
-  priority?: number;            // 默认 0
-  delayMs?: number;             // 延迟毫秒
-  runAt?: Date | number;        // 指定执行时间戳
+  priority?: number;            // 默认 0（数值越小越优先）
+  delayMs?: number;             // 延迟毫秒（>= 0）
   maxAttempts?: number;         // 最大尝试次数，默认 3
   backoff?: BackoffOptions;     // 默认指数退避 1000ms
-  visibilityTimeoutMs?: number; // 默认 30_000ms
-  dedupKey?: string;            // 业务去重键
+  jobId?: string;               // 可选业务幂等去重 ID
+  removeOnComplete?: boolean;   // 完成后是否立即删除
 }
 
 export interface Job<Payload = unknown, Result = unknown> {
   readonly id: string;
-  readonly queue: string;
-  readonly payload: Payload;
   readonly state: JobState;
   readonly priority: number;
+  readonly runAt: number;
   readonly attempts: number;
   readonly maxAttempts: number;
-  readonly backoff: BackoffOptions;
-  readonly visibilityTimeoutMs: number;
   readonly lockToken?: string;
-  readonly availableAt: number;
+  readonly lockExpiresAt?: number;
   readonly createdAt: number;
-  readonly startedAt?: number;
-  readonly completedAt?: number;
-  readonly failedAt?: number;
+  readonly updatedAt: number;
+  readonly payload: Payload;
   readonly result?: Result;
   readonly error?: string;
 }
 
 export interface QueueStats {
-  pending: number;
+  waiting: number;
   active: number;
   delayed: number;
   completed: number;
@@ -402,15 +401,15 @@ const queue = db.queue<{ email: string; template: string }>("mail_sender");
 // 立即入队
 const job = await queue.push({ email: "user@example.com", template: "welcome" });
 
-// 高优先级 + 延时入队 + 幂等去重
+// 高优先级（-10 优先于 0）+ 延时入队 + 幂等去重
 await queue.push(
   { email: "billing@example.com", template: "invoice" },
   {
-    priority: 10,
+    priority: -10,
     delayMs: 60_000,
     maxAttempts: 5,
     backoff: { type: "exponential", delayMs: 2000 },
-    dedupKey: "invoice_order_1001",
+    jobId: "invoice_order_1001",
   }
 );
 
@@ -424,7 +423,8 @@ await queue.pushMany([
 #### 2. 消费者工作流 (Worker Runner)
 ```ts
 // 启动生产级全托管 Worker
-const worker = queue.process(
+const worker = db.worker(
+  queue,
   async (job) => {
     // 业务逻辑，返回值自动记入 job.result
     return await sendEmail(job.payload.email, job.payload.template);
@@ -434,10 +434,10 @@ const worker = queue.process(
     pollIntervalMs: 500,      // 空闲轮询间隔
     autoHeartbeat: true,      // 自动长任务心跳续期
   }
-);
+).start();
 
 // 优雅关闭 Worker (等待正在执行的任务处理完成)
-await worker.stop({ timeoutMs: 10_000 });
+await worker.close();
 ```
 
 #### 3. 分布式手动拉取模式 (Manual Pull / ACK / NACK)
@@ -450,9 +450,9 @@ if (job) {
     const res = await doHeavyComputation(job.payload);
     // 显式提交确认，写入结果
     await queue.ack(job.id, job.lockToken!, res);
-  } catch (err: any) {
+  } catch (err) {
     // 异常显式回退，进入退避重试或死信
-    await queue.nack(job.id, job.lockToken!, err.message);
+    await queue.nack(job.id, job.lockToken!, err instanceof Error ? err.message : String(err));
   }
 }
 ```
@@ -461,11 +461,11 @@ if (job) {
 ```ts
 // 获取全状态统计指标
 const stats = await queue.getStats();
-console.log(stats); // { pending: 12, active: 3, delayed: 5, completed: 800, failed: 1, total: 821 }
+console.log(stats); // { waiting: 12, active: 3, delayed: 5, completed: 800, failed: 1, total: 821 }
 
 // 清理超过 7 天的历史已完成任务
 const cleaned = await queue.clean({
-  state: "completed",
+  states: ["completed"],
   olderThanMs: 7 * 24 * 3600_000,
 });
 
@@ -490,6 +490,8 @@ export interface AutoBatchOptions {
   coalesce?: boolean;
   /** SQL 聚合模式: true 生成单条 multi-row SQL; false 单事务多条 Prepared SQL。默认: true */
   sqlAggregation?: boolean;
+  /** 自适应微批: 空闲首写切微任务(~0ms)，高并发自动退回防抖窗口。默认: false */
+  adaptive?: boolean;
 }
 
 const table = db.table("events", {
@@ -682,11 +684,11 @@ const meta = await table.putBlob("report.pdf", pdfBuffer, {
   contentType: "application/pdf",
 });
 
-// 流式写入与读取大对象（Readable / AsyncIterable，O(1) 内存分块）
+// 流式写入与读取大对象（AsyncIterable，O(1) 内存分块）
 const streamMeta = await table.putBlobStream("archive.bin", readableStream, {
   chunkSize: 256 * 1024,
 });
-const blobStream = table.getBlobStream("archive.bin"); // Readable
+for await (const chunk of table.getBlobStream("archive.bin")) { /* Buffer */ }
 
 // 读取完整 Buffer
 const buffer = await table.getBlob("report.pdf");
@@ -711,10 +713,13 @@ const metrics = db.getMetrics();
 //   reads: 1250,
 //   writes: 480,
 //   deletes: 12,
-//   cache: { hits: 850, misses: 400, hitRatio: 0.68 },
-//   latency: { avgMs: 1.2, p95Ms: 4.8, maxMs: 18.2 },
-//   locks: { active: 1, acquired: 35, timeouts: 0 },
-//   queue: { pushed: 50, completed: 48, failed: 2 }
+//   cacheHits: 850,
+//   cacheMisses: 400,
+//   cacheHitRatio: 0.68,
+//   latency: { avgMs: 1.2, p95Ms: 4.8, p99Ms: 9.1, maxMs: 18.2 },
+//   locksAcquired: 35,
+//   locksContended: 2,
+//   uptimeSeconds: 120
 // }
 
 // 重置指标
@@ -759,7 +764,7 @@ db.resetMetrics();
 针对「按搜索需求挑出少数字段设为物理索引 Key」的高性能使用模式：
 - `KeyDefinition` 新增可选 `path?: string`（默认同名映射 `keyName`，也支持 `"address.city"` 点分路径）。
 - **读写自动同步**：调用 `set`、`setMany`、`setIfAbsent`、`insert`、`patch`、`update`、`updateMany`、`updateWhere` 时，未在 `options.keys` 显式指定的搜索键会自动从 `value` 中 O(1) 提取并校验写入物理列（显式 `options.keys` 永远优先，传入 `{ autoSyncKeys: false }` 可关闭）。
-- **无主键写入 `table.insert(value, options?)`**：自动从 `value[primaryKey.name]` 提取主键或为字符串主键生成 `UUID`，防重防覆盖后返回 `{ key, value, columns }`。
+- **无主键写入 `table.insert(value, options?)`**：自动从 `value[primaryKey.name]` 提取主键或为字符串主键生成 `UUID`，防重防覆盖后返回 `{ key, value, keys }`。
 
 
 

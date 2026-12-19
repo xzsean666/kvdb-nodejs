@@ -82,7 +82,7 @@ async function main() {
 
   console.log("Apple completed orders sorted by amount descending:");
   for (const o of appleCompleted) {
-    console.log(` - Order #${o.key}: ${o.value.item} (Amount: $${o.columns.amount})`);
+    console.log(` - Order #${o.key}: ${o.value.item} (Amount: $${o.keys.amount})`);
   }
 
   console.log("\n=== 5. Row-level Lock Atomic Concurrency (SELECT ... FOR UPDATE) ===");

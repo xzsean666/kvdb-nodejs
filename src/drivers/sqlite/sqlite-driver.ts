@@ -47,6 +47,7 @@ import {
   isSqliteMissingTableError,
   quoteSqliteIdent as quoteIdent,
   runSqliteTransaction as runTransaction,
+  withSqliteStatement as withStatement,
 } from "./sqlite-utils.js";
 import {
   escapeSqlLike as escapeLike,
@@ -54,6 +55,7 @@ import {
   safeIndexName,
   schemaTableName,
 } from "../shared/schema-helpers.js";
+import { purgeRegisteredSyncSqlTables, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
 import { SqliteSchemaTable, sqliteType } from "./sqlite-schema-table.js";
 
 const PROVIDER: ProviderName = "sqlite";
@@ -121,7 +123,6 @@ class SqliteDriver implements Driver {
   private nestedTxChain: Promise<void> = Promise.resolve();
   private activeAsyncTx = false;
   private closing = false;
-  private savepointSeq = 0;
 
   constructor(
     private readonly database: DatabaseSync,
@@ -295,25 +296,16 @@ class SqliteDriver implements Driver {
       throw new KvdbConnectionError("SQLite driver is closing or closed");
     }
     if (this.txContext.getStore()) {
-      const runNested = async (): Promise<T> => {
-        const sp = `kvdb_async_sp_${++this.savepointSeq}`;
-        this.database.exec(`SAVEPOINT ${sp}`);
-        try {
-          const res = await fn();
-          this.database.exec(`RELEASE ${sp}`);
-          return res;
-        } catch (err) {
-          try {
-            if (this.database.isTransaction) {
-              this.database.exec(`ROLLBACK TO ${sp}`);
-              this.database.exec(`RELEASE ${sp}`);
+      const runNested = () =>
+        runWithAsyncSavepoint(
+          async (sql) => {
+            if (sql.startsWith("SAVEPOINT ") || this.database.isTransaction) {
+              this.database.exec(sql);
             }
-          } catch {
-            // Transaction already aborted
-          }
-          throw err;
-        }
-      };
+          },
+          "kvdb_async_sp",
+          fn,
+        );
       const nextNested = this.nestedTxChain.then(runNested, runNested);
       this.nestedTxChain = nextNested.then(
         () => undefined,
@@ -618,15 +610,11 @@ class SqliteDriver implements Driver {
           this.database.exec(
             "CREATE TABLE IF NOT EXISTS kvdb_schema_registry (logical_name TEXT PRIMARY KEY, schema_json TEXT NOT NULL)",
           );
-          const selectStmt = this.database.prepare(
+          const existing = withStatement(
+            this.database,
             "SELECT schema_json FROM kvdb_schema_registry WHERE logical_name = ?",
+            (stmt) => stmt.get(name) as { schema_json: string } | undefined,
           );
-          let existing: { schema_json: string } | undefined;
-          try {
-            existing = selectStmt.get(name) as { schema_json: string } | undefined;
-          } finally {
-            closeStatement(selectStmt);
-          }
 
           if (existing && schema && !schemasEqual(JSON.parse(existing.schema_json) as TableSchema, schema)) {
             throw new KvdbConfigError(`Schema conflict for table ${name}`);
@@ -671,14 +659,11 @@ class SqliteDriver implements Driver {
               }
             }
             for (const index of norm.indexes) this.createCompositeIndex(physical, index);
-            const insertStmt = this.database.prepare(
+            withStatement(
+              this.database,
               "INSERT INTO kvdb_schema_registry (logical_name, schema_json) VALUES (?, ?)",
+              (stmt) => stmt.run(name, JSON.stringify(resolvedSchema)),
             );
-            try {
-              insertStmt.run(name, JSON.stringify(resolvedSchema));
-            } finally {
-              closeStatement(insertStmt);
-            }
           }
           return resolvedSchema;
         },
@@ -714,70 +699,42 @@ class SqliteDriver implements Driver {
 
   private createCompositeIndex(
     table: string,
-    definition: { name?: string; columns: string[]; unique?: boolean },
+    definition: { name?: string; keys: string[]; unique?: boolean },
   ): void {
-    const index = safeIndexName(definition.name ?? `${table}_${definition.columns.join("_")}_idx`);
+    const index = safeIndexName(definition.name ?? `${table}_${definition.keys.join("_")}_idx`);
     this.database.exec(
       `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(
         index,
-      )} ON ${quoteIdent(table)} (${definition.columns.map(quoteIdent).join(",")})`,
+      )} ON ${quoteIdent(table)} (${definition.keys.map(quoteIdent).join(",")})`,
     );
   }
 
   purgeExpired(): MaybePromise<number> {
-    return this.withTxIsolation(() => {
-      const now = Date.now();
-      let total = 0;
-      const baseStmt = this.database.prepare(
-        `DELETE FROM ${quoteIdent(this.table)} WHERE "expires_at" IS NOT NULL AND "expires_at" <= ?`,
-      );
-      try {
-        total = Number(baseStmt.run(now).changes);
-      } finally {
-        closeStatement(baseStmt);
-      }
-
-      const regCheckStmt = this.database.prepare(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='kvdb_schema_registry'",
-      );
-      let reg: unknown;
-      try {
-        reg = regCheckStmt.get();
-      } finally {
-        closeStatement(regCheckStmt);
-      }
-
-      if (reg) {
-        let rows: { logical_name: string }[] = [];
-        try {
-          const listStmt = this.database.prepare("SELECT logical_name FROM kvdb_schema_registry");
-          try {
-            rows = listStmt.all() as { logical_name: string }[];
-          } finally {
-            closeStatement(listStmt);
-          }
-        } catch (err) {
-          if (!isSqliteMissingTableError(err)) throw err;
-        }
-        for (const r of rows) {
-          const phys = schemaTableName(r.logical_name);
-          try {
-            const delStmt = this.database.prepare(
-              `DELETE FROM ${quoteIdent(phys)} WHERE "expires_at" IS NOT NULL AND "expires_at" <= ?`,
-            );
-            try {
-              total += Number(delStmt.run(now).changes);
-            } finally {
-              closeStatement(delStmt);
-            }
-          } catch (err) {
-            if (!isSqliteMissingTableError(err)) throw err;
-          }
-        }
-      }
-
-      return total;
-    });
+    return this.withTxIsolation(() =>
+      purgeRegisteredSyncSqlTables({
+        mainTable: this.table,
+        deleteFromTable: (tableName, now) =>
+          withStatement(
+            this.database,
+            `DELETE FROM ${quoteIdent(tableName)} WHERE "expires_at" IS NOT NULL AND "expires_at" <= ?`,
+            (stmt) => Number(stmt.run(now).changes),
+          ),
+        hasRegistry: () =>
+          withStatement(
+            this.database,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='kvdb_schema_registry'",
+            (stmt) => Boolean(stmt.get()),
+          ),
+        listRegisteredTables: () =>
+          withStatement(
+            this.database,
+            "SELECT logical_name FROM kvdb_schema_registry",
+            (stmt) => (stmt.all() as { logical_name: string }[]).map((r) => r.logical_name),
+          ),
+        resolvePhysicalName: (logicalName) => schemaTableName(logicalName),
+        isMissingTable: isSqliteMissingTableError,
+      }),
+    );
   }
 
   private readonly schemaTables = new Set<{
@@ -801,14 +758,11 @@ class SqliteDriver implements Driver {
       }
       this.database.exec(`DROP TABLE IF EXISTS ${quoteIdent(physical)}`);
       try {
-        const delStmt = this.database.prepare(
+        withStatement(
+          this.database,
           "DELETE FROM kvdb_schema_registry WHERE logical_name = ?",
+          (stmt) => stmt.run(name),
         );
-        try {
-          delStmt.run(name);
-        } finally {
-          closeStatement(delStmt);
-        }
       } catch (err) {
         if (!isSqliteMissingTableError(err)) throw err;
       }

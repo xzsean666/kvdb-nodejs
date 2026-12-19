@@ -25,12 +25,12 @@ describe("Production Hardening & Reliability Tests", () => {
   });
 
   describe("Table updateRecord() Atomicity", () => {
-    it("atomically modifies both value and columns on Schema Table", async () => {
+    it("atomically modifies both value and keys on Schema Table", async () => {
       const db = new KVDB({ driver: "sqlite", url: ":memory:" });
       const tbl = db.table("inventory", {
         schema: {
           primaryKey: { name: "sku", type: "string" },
-          columns: {
+          keys: {
             stock: { type: "integer", default: 100 },
             status: { type: "string", default: "in_stock" },
           },
@@ -41,18 +41,18 @@ describe("Production Hardening & Reliability Tests", () => {
 
       const updated = await tbl.updateRecord("SKU-100", (current) => {
         expect(current).toBeDefined();
-        expect(current?.columns.stock).toBe(10);
+        expect(current?.keys.stock).toBe(10);
         return {
           value: { name: "Pro Laptop (Reserved)" },
-          columns: { stock: 9, status: "in_stock" },
+          keys: { stock: 9, status: "in_stock" },
         };
       });
 
-      expect(updated.columns.stock).toBe(9);
+      expect(updated.keys.stock).toBe(9);
       expect((updated.value as any).name).toBe("Pro Laptop (Reserved)");
 
       const fetched = await tbl.getRecord("SKU-100");
-      expect(fetched?.columns.stock).toBe(9);
+      expect(fetched?.keys.stock).toBe(9);
       expect(fetched?.value).toEqual({ name: "Pro Laptop (Reserved)" });
 
       await db.close();
@@ -63,7 +63,7 @@ describe("Production Hardening & Reliability Tests", () => {
       const tbl = db.table("balances", {
         schema: {
           primaryKey: { name: "userId", type: "string" },
-          columns: { balance: { type: "integer", default: 0 } },
+          keys: { balance: { type: "integer", default: 0 } },
         },
       });
 
@@ -71,16 +71,16 @@ describe("Production Hardening & Reliability Tests", () => {
 
       await expect(
         tbl.updateRecord("u1", (current) => {
-          const bal = Number(current?.columns.balance ?? 0);
+          const bal = Number(current?.keys.balance ?? 0);
           if (bal < 100) {
             throw new Error("Insufficient balance");
           }
-          return { columns: { balance: bal - 100 } };
+          return { keys: { balance: bal - 100 } };
         }),
       ).rejects.toThrow("Insufficient balance");
 
       const row = await tbl.getRecord("u1");
-      expect(row?.columns.balance).toBe(50);
+      expect(row?.keys.balance).toBe(50);
       expect(row?.value).toEqual({ note: "initial" });
 
       await db.close();

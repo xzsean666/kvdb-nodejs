@@ -42,10 +42,12 @@ import {
   type TableReadHost,
 } from "./table-read.js";
 import {
-  isUpdateTargetMissingError, runClear, runDelete, runDeleteByPrefix, runDeleteMany,
-  runGetOrSet, runInsert, runRestore, runSet, runSetMany, runTrySetIfAbsent, runUpdate,
-  runUpdateRecord, type TableWriteHost, type WriteEffectItem,
+  isUpdateTargetMissingError, runGetOrSet, runInsert, runSet, runSetMany, runTrySetIfAbsent,
+  runUpdate, runUpdateRecord, type TableWriteHost, type WriteEffectItem,
 } from "./table-write.js";
+import {
+  runClear, runDelete, runDeleteByPrefix, runDeleteMany, runRestore,
+} from "./table-delete.js";
 
 export type {
   FindQuery, QueryExplainResult, QueryCacheOptions,
@@ -172,6 +174,7 @@ export class Table<
       invalidateQueryCache: () => this.cacheCoord.invalidateQueryCache(),
       invalidateAllTableCaches: (isSchema) => this.cacheCoord.invalidateAllTableCaches(isSchema),
       notifyWatch: (key, value, type) => this.notifyWatch(key, value, type),
+      hasActivePubSub: () => Boolean(this.deps.getPubSub?.(false)),
       emitWriteEffects: (items) => this.emitWriteEffects(items),
       runWithActiveUpdateLock: (strKey, fn) => this.runWithActiveUpdateLock(strKey, fn),
       get: (key, options) => this.get(key, options),
@@ -291,7 +294,16 @@ export class Table<
 
   private runWithActiveUpdateLock<T>(strKey: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.activeUpdates.get(strKey);
-    const next = (prev ? prev.catch(() => {}) : Promise.resolve()).then(fn);
+    let next: Promise<T>;
+    if (prev) {
+      next = prev.catch(() => {}).then(fn);
+    } else {
+      try {
+        next = fn();
+      } catch (err) {
+        next = Promise.reject(err);
+      }
+    }
     this.activeUpdates.set(strKey, next);
     const cleanup = () => {
       if (this.activeUpdates.get(strKey) === next) this.activeUpdates.delete(strKey);
@@ -369,19 +381,18 @@ export class Table<
     return runUpdate(this.writeHost, key, patch, options);
   }
 
-  /** Atomically read-modify-write a schema table record (value and secondary keys/columns). */
+  /** Atomically read-modify-write a schema table record (value and secondary keys). */
   async updateRecord(
     key: string | number,
     mutate: (
-      current: { value: Value; columns: Columns; keys: Columns; expiresAt?: number } | undefined,
+      current: { value: Value; keys: Columns; expiresAt?: number } | undefined,
     ) => {
       value?: Value;
       keys?: Partial<Columns>;
-      columns?: Partial<Columns>;
       ttlMs?: number;
       autoSyncKeys?: boolean;
     },
-  ): Promise<{ value: Value; columns: Columns; keys: Columns }> {
+  ): Promise<{ value: Value; keys: Columns }> {
     return runUpdateRecord(this.writeHost, key, mutate);
   }
 
@@ -410,7 +421,6 @@ export class Table<
       value: Value;
       ttlMs?: number;
       keys?: Record<string, unknown>;
-      columns?: Record<string, unknown>;
       autoSyncKeys?: boolean;
     }[],
   ): Promise<void> {
@@ -450,7 +460,7 @@ export class Table<
   async insert(
     value: Value,
     options: InsertOptions<Columns> = {},
-  ): Promise<{ key: string | number; value: Value; columns: Partial<Columns> }> {
+  ): Promise<{ key: string | number; value: Value; keys: Partial<Columns> }> {
     return runInsert(this.writeHost, value, options);
   }
 
@@ -574,7 +584,7 @@ export class Table<
     mutator: (current: Value, key: string) => Value,
     options: {
       limit?: number; batchSize?: number; keys?: Record<string, unknown>;
-      columns?: Record<string, unknown>; includeDeleted?: boolean;
+      includeDeleted?: boolean;
     } = {},
   ): Promise<number> {
     return runUpdateWhere(this.dxHost, where, mutator, options);
@@ -585,7 +595,7 @@ export class Table<
     where: Record<string, unknown>,
     options: {
       limit?: number; batchSize?: number; keys?: Record<string, unknown>;
-      columns?: Record<string, unknown>; hard?: boolean;
+      hard?: boolean;
     } = {},
   ): Promise<number> {
     return runDeleteWhere(this.dxHost, where, options);

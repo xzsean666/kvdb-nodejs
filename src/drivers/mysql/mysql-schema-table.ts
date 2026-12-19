@@ -21,14 +21,17 @@ import {
 } from "../../core/table-schema.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
-import { serialize, deserialize, stableStringify } from "../../core/serializer.js";
+import { serialize, deserialize } from "../../core/serializer.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
+  applyMissingColumnDefault,
   formatSqlDefault,
+  normalizeGroupCountKey,
   safeIndexName as sharedSafeIndexName,
   validateQueryColumns,
 } from "../shared/schema-helpers.js";
 import { streamSqlCursor } from "../shared/sql-cursor.js";
+import { runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
 
 type MysqlErrorLike = { code?: string; errno?: number; message?: string };
 
@@ -78,7 +81,6 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
   implements SchemaTableDriver<unknown, Columns>
 {
   schema: TableSchema<Columns>;
-  private savepointSeq = 0;
 
   constructor(
     private readonly pool: Pool,
@@ -107,17 +109,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
   private async runWithTxConn<T>(fn: (conn: PoolConnection) => Promise<T>): Promise<T> {
     const existing = this.txContext?.getStore();
     if (existing) {
-      const sp = `kvdb_ssp_${++this.savepointSeq}`;
-      await existing.query(`SAVEPOINT ${sp}`);
-      try {
-        const res = await fn(existing);
-        await existing.query(`RELEASE SAVEPOINT ${sp}`);
-        return res;
-      } catch (err) {
-        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-        await existing.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
-        throw err;
-      }
+      return runWithAsyncSavepoint((sql) => existing.query(sql), "kvdb_ssp", () => fn(existing));
     }
     const conn = await this.pool.getConnection();
     try {
@@ -138,7 +130,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
   }
 
   private get secondaryKeys(): Record<string, KeyDefinition> {
-    return (this.schema.keys ?? this.schema.columns ?? {}) as Record<string, KeyDefinition>;
+    return this.schema.keys;
   }
 
   private get hasTimestamps(): boolean {
@@ -496,14 +488,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     const counts: Record<string, number> = {};
     for (const row of rows) {
       if (row.k === null || row.k === undefined) continue;
-      let keyStr: string;
-      if (colType === "boolean") {
-        keyStr = Boolean(row.k) && row.k !== "0" ? "true" : "false";
-      } else if (colType === "json" && typeof row.k === "object") {
-        keyStr = stableStringify(row.k);
-      } else {
-        keyStr = String(row.k);
-      }
+      const keyStr = normalizeGroupCountKey(row.k, colType);
       counts[keyStr] = (counts[keyStr] ?? 0) + Number(row.count);
     }
     return counts;
@@ -690,7 +675,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     const evolved = evolveSchemaAddIndex(this.schema, definition);
     if (schemasEqual(this.schema, evolved)) return;
 
-    const cols = definition.keys ?? definition.columns ?? [];
+    const cols = definition.keys;
     const rawIdxName = definition.name ?? `${this.table}_${cols.join("_")}_idx`;
     if (!IDENTIFIER.test(rawIdxName)) {
       throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
@@ -715,7 +700,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
   private serializeColumnValue(name: string, val: unknown): unknown {
     const def = this.secondaryKeys[name];
     if (!def) return val ?? null;
-    const finalVal = val === undefined ? (def.default ?? null) : val;
+    const finalVal = val === undefined ? applyMissingColumnDefault(def) : val;
     if (finalVal === null) return null;
     if (def.type === "json") {
       return serialize(finalVal);
@@ -731,7 +716,7 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     for (const [name, definition] of Object.entries(this.secondaryKeys)) {
       const raw = row[name];
       if (raw === undefined || raw === null) {
-        columns[name] = raw === null ? null : (definition.default ?? null);
+        columns[name] = raw === null ? null : applyMissingColumnDefault(definition);
       } else if (definition.type === "integer" || definition.type === "number") {
         columns[name] = Number(raw);
       } else if (definition.type === "boolean") {

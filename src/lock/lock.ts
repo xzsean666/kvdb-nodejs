@@ -10,6 +10,10 @@ const DEFAULT_TTL_MS = 10_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 5_000;
 const DEFAULT_RETRY_INTERVAL_MS = 100;
 
+const LOCK_BUSY = Symbol("kvdb.lock.busy");
+const LOCK_NOT_OWNER = Symbol("kvdb.lock.notOwner");
+const LOCK_LOST = Symbol("kvdb.lock.lost");
+
 export class LockManager {
   private readonly db: KVDB;
   private readonly lockTable: Table<LockRecord>;
@@ -70,7 +74,7 @@ export class LockManager {
               const currentTime = Date.now();
               if (curr && typeof curr.expiresAt === "number" && curr.expiresAt > currentTime) {
                 // Held by an active process
-                throw new Error("__KVDB_LOCKED__");
+                throw LOCK_BUSY;
               }
               acquiredAt = currentTime;
               expiresAt = currentTime + ttlMs;
@@ -84,8 +88,7 @@ export class LockManager {
           );
           acquired = true;
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : undefined;
-          if (msg !== "__KVDB_LOCKED__") {
+          if (err !== LOCK_BUSY) {
             const isContention =
               err instanceof KvdbConnectionError && err.message.includes("write contention");
             if (!isContention) {
@@ -140,7 +143,7 @@ export class LockManager {
                 if (curr && curr.token === token) {
                   return { ...curr, expiresAt: 0 };
                 }
-                throw new Error("__KVDB_LOCK_NOT_OWNER__");
+                throw LOCK_NOT_OWNER;
               },
               { ttlMs: 1 },
             );
@@ -201,7 +204,7 @@ export class LockManager {
                   return { ...curr, expiresAt: committedExp };
                 }
                 lockLost = true;
-                throw new Error("__KVDB_LOCK_LOST__");
+                throw LOCK_LOST;
               },
               { ttlMs: additionalTtlMs },
             );

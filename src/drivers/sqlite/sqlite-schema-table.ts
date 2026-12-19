@@ -30,7 +30,13 @@ import {
   quoteSqliteIdent as quoteIdent,
   runSqliteTransaction as runTransaction,
 } from "./sqlite-utils.js";
-import { formatSqlDefault, safeIndexName, validateQueryColumns } from "../shared/schema-helpers.js";
+import {
+  applyMissingColumnDefault,
+  formatSqlDefault,
+  normalizeGroupCountKey,
+  safeIndexName,
+  validateQueryColumns,
+} from "../shared/schema-helpers.js";
 
 export type SchemaRowRecord = {
   key: string | number;
@@ -108,7 +114,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
   }
 
   private get secondaryKeys(): Record<string, KeyDefinition> {
-    return (this.schema.keys ?? this.schema.columns ?? {}) as Record<string, KeyDefinition>;
+    return this.schema.keys;
   }
 
   private get hasTimestamps(): boolean {
@@ -162,12 +168,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       params.updated_at = now;
     }
     for (const [name, def] of Object.entries(this.secondaryKeys)) {
-      const val =
-        columns[name] !== undefined
-          ? columns[name]
-          : def.default !== undefined
-            ? def.default
-            : null;
+      const val = columns[name] !== undefined ? columns[name] : applyMissingColumnDefault(def);
       if (val === null || val === undefined) {
         params[name] = null;
       } else if (def.type === "boolean") {
@@ -424,7 +425,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     for (const [name, definition] of Object.entries(this.secondaryKeys)) {
       const raw = row[name];
       if (raw === null || raw === undefined) {
-        columns[name] = raw === null ? null : (definition.default ?? null);
+        columns[name] = raw === null ? null : applyMissingColumnDefault(definition);
       } else if (definition.type === "json" && typeof raw === "string") {
         columns[name] = deserialize(raw);
       } else if (definition.type === "boolean") {
@@ -503,10 +504,10 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
         throw new KvdbConfigError(`Unknown key: ${columnName}`);
       }
-      const colDef = Object.hasOwn(this.secondaryKeys, columnName)
-        ? this.secondaryKeys[columnName]
-        : undefined;
-      const isBool = colDef?.type === "boolean";
+      const colType =
+        columnName === this.pkName
+          ? (this.schema.primaryKey?.type ?? "string")
+          : this.secondaryKeys[columnName]?.type;
       const colIdent = quoteIdent(columnName);
       const sql = `SELECT ${colIdent} AS k, COUNT(*) AS c FROM ${quoteIdent(
         this.table,
@@ -516,7 +517,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       const counts: Record<string, number> = {};
       for (const row of rows) {
         if (row.k !== null && row.k !== undefined) {
-          const key = isBool ? String(Boolean(row.k)) : String(row.k);
+          const key = normalizeGroupCountKey(row.k, colType);
           counts[key] = (counts[key] ?? 0) + Number(row.c);
         }
       }
@@ -590,7 +591,7 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
       runTransaction(
         this.database,
         () => {
-          const cols = definition.keys ?? definition.columns ?? [];
+          const cols = definition.keys;
           const idxName = safeIndexName(definition.name ?? `${this.table}_${cols.join("_")}_idx`);
           this.database.exec(
             `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quoteIdent(

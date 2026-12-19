@@ -75,11 +75,11 @@ export async function retryFailed<Payload, Result>(
   const now = Date.now();
   const buildRetryReset = (
     currentValue: JobData<Payload, Result>,
-    currentColumns: Partial<QueueColumns>,
+    currentKeys: Partial<QueueColumns>,
   ) => ({
     value: { ...currentValue, error: undefined, stack: undefined },
-    columns: {
-      ...currentColumns,
+    keys: {
+      ...currentKeys,
       state: "waiting" as JobState,
       runAt: now,
       attempts: 0,
@@ -92,10 +92,10 @@ export async function retryFailed<Payload, Result>(
   const retrySingle = async (id: string): Promise<number> => {
     try {
       await host.table.updateRecord(id, (current) => {
-        if (!current || current.columns.state !== "failed") {
+        if (!current || current.keys.state !== "failed") {
           throw RETRY_SKIP;
         }
-        return buildRetryReset(current.value, current.columns);
+        return buildRetryReset(current.value, current.keys);
       });
       return 1;
     } catch (err) {

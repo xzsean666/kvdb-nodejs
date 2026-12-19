@@ -109,7 +109,7 @@ describe("AI Skill DocTest & Strict URL Detection", () => {
       meta: { chain: "ethereum", isL2: false },
       holders: 5000,
     });
-    expect(ins.columns.chain).toBe("ethereum");
+    expect(ins.keys.chain).toBe("ethereum");
 
     const found = await tokens.getBy("symbol", "ETH");
     expect(found?.key).toBe("0x1");
@@ -133,7 +133,6 @@ describe("AI Skill DocTest & Strict URL Detection", () => {
       keys: { holders: 5500 },
     }));
     expect(updatedRec.keys.holders).toBe(5500);
-    expect(updatedRec.columns.holders).toBe(5500);
 
     await db.transaction(async () => {
       await tokens.patch("0x1", { holders: 6000 });

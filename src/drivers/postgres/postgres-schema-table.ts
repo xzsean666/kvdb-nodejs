@@ -10,7 +10,7 @@ import { PostgresDialect } from "./dialect.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { compareKeysDeterministic } from "../../core/batcher.js";
-import { serialize, stableStringify } from "../../core/serializer.js";
+import { serialize } from "../../core/serializer.js";
 import {
   schemasEqual,
   evolveSchemaAddKey,
@@ -24,11 +24,14 @@ import type {
 } from "../../core/table-schema.js";
 import {
   SQL_IDENTIFIER as IDENTIFIER,
+  applyMissingColumnDefault,
   formatSqlDefault,
+  normalizeGroupCountKey,
   safeIndexName,
   validateQueryColumns,
 } from "../shared/schema-helpers.js";
 import { streamSqlCursor } from "../shared/sql-cursor.js";
+import { runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
 
 export type PgSchemaRowRecord = {
   key: string | number;
@@ -58,7 +61,6 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
   implements SchemaTableDriver<unknown, Columns>
 {
   schema: TableSchema<Columns>;
-  private savepointSeq = 0;
 
   constructor(
     private readonly pool: Pool,
@@ -77,17 +79,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
   private async runWithTxClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const existing = this.txContext?.getStore();
     if (existing) {
-      const sp = `kvdb_ssp_${++this.savepointSeq}`;
-      await existing.query(`SAVEPOINT ${sp}`);
-      try {
-        const res = await fn(existing);
-        await existing.query(`RELEASE SAVEPOINT ${sp}`);
-        return res;
-      } catch (err) {
-        await existing.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-        await existing.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
-        throw err;
-      }
+      return runWithAsyncSavepoint((sql) => existing.query(sql), "kvdb_ssp", () => fn(existing));
     }
     const client = await this.pool.connect();
     try {
@@ -108,7 +100,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
   }
 
   private get secondaryKeys(): Record<string, KeyDefinition> {
-    return (this.schema.keys ?? this.schema.columns ?? {}) as Record<string, KeyDefinition>;
+    return this.schema.keys;
   }
 
   private get hasTimestamps(): boolean {
@@ -125,7 +117,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
 
   private serializeColumnValue(name: string, val: unknown): unknown {
     const def = this.secondaryKeys[name]!;
-    const resolvedVal = val === undefined ? (def.default !== undefined ? def.default : null) : val;
+    const resolvedVal = val === undefined ? applyMissingColumnDefault(def) : val;
     if (resolvedVal === null) return null;
     if (def.type === "json") return serialize(resolvedVal);
     return resolvedVal;
@@ -561,7 +553,10 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
       throw new KvdbConfigError(`Unknown key: ${columnName}`);
     }
-    const colDef = columnName !== this.pkName ? this.secondaryKeys[columnName] : undefined;
+    const colType =
+      columnName === this.pkName
+        ? (this.schema.primaryKey?.type ?? "string")
+        : this.secondaryKeys[columnName]?.type;
     const result = await this.queryable.query<{ k: unknown; count: string | number }>(
       `SELECT "${columnName}" AS k, COUNT(*) AS count FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $1) GROUP BY "${columnName}"`,
       [Date.now()],
@@ -569,8 +564,8 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     const counts: Record<string, number> = {};
     for (const row of result.rows) {
       if (row.k !== null && row.k !== undefined) {
-        const keyStr = colDef?.type === "json" ? stableStringify(row.k) : String(row.k);
-        counts[keyStr] = Number(row.count);
+        const keyStr = normalizeGroupCountKey(row.k, colType);
+        counts[keyStr] = (counts[keyStr] ?? 0) + Number(row.count);
       }
     }
     return counts;
@@ -624,7 +619,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     const evolved = evolveSchemaAddIndex(this.schema, definition);
     if (schemasEqual(this.schema, evolved)) return;
 
-    const cols = definition.keys ?? definition.columns ?? [];
+    const cols = definition.keys;
     const rawIdxName = definition.name ?? `${this.table}_${cols.join("_")}_idx`;
     if (!IDENTIFIER.test(rawIdxName)) {
       throw new KvdbConfigError(`Invalid index name: ${JSON.stringify(rawIdxName)}`);
@@ -651,7 +646,7 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     for (const [name, definition] of Object.entries(this.secondaryKeys)) {
       const raw = row[name];
       if (raw === undefined) {
-        columns[name] = definition.default !== undefined ? definition.default : null;
+        columns[name] = applyMissingColumnDefault(definition);
       } else if (raw === null) {
         columns[name] = null;
       } else if (definition.type === "integer") {

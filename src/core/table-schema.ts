@@ -28,19 +28,13 @@ export interface PrimaryKeyDefinition<T extends PrimaryKeyType = PrimaryKeyType>
   type?: T;
 }
 
-export interface TableIndexDefinition {
+export interface MultiKeyIndexDefinition {
   name?: string;
-  columns: string[];
-  keys?: string[];
+  keys: string[];
   unique?: boolean;
 }
 
-export interface MultiKeyIndexDefinition {
-  name?: string;
-  keys?: string[];
-  columns?: string[];
-  unique?: boolean;
-}
+export type TableIndexDefinition = MultiKeyIndexDefinition;
 
 export interface MultiKeySchema<
   Keys extends Record<string, unknown> = Record<string, unknown>,
@@ -52,29 +46,18 @@ export interface MultiKeySchema<
   version?: number;
   /** Whether to maintain automatic `created_at` and `updated_at` timestamps. Defaults to `true`. Set `false` for lean key-value schemas. */
   timestamps?: boolean;
-  /** Compatibility alias for `keys` (runtime preserved; prefer `keys` in new code). */
-  columns?: { [Name in keyof Keys]-?: KeyDefinition } & Record<string, KeyDefinition>;
 }
 
-/** Unified TableSchema compatible with both MultiKeySchema and legacy column schemas. */
-export interface TableSchema<Columns extends Record<string, unknown> = Record<string, unknown>> {
-  primaryKey?: PrimaryKeyDefinition;
-  columns: { [Name in keyof Columns]-?: KeyDefinition } & Record<string, KeyDefinition>;
-  keys?: { [Name in keyof Columns]-?: KeyDefinition } & Record<string, KeyDefinition>;
-  indexes?: TableIndexDefinition[];
-  version?: number;
-  /** Whether to maintain automatic `created_at` and `updated_at` timestamps. Defaults to `true`. Set `false` for lean key-value schemas. */
-  timestamps?: boolean;
-}
+export type TableSchema<Keys extends Record<string, unknown> = Record<string, unknown>> =
+  MultiKeySchema<Keys>;
 
 export interface PhysicalRecord<
-  Columns extends Record<string, unknown> = Record<string, unknown>,
+  Keys extends Record<string, unknown> = Record<string, unknown>,
   Value = unknown,
   PK = string | number
 > {
   key: PK;
-  columns: Partial<Columns>;
-  keys?: Partial<Columns>;
+  keys: Partial<Keys>;
   value: Value;
 }
 
@@ -151,36 +134,28 @@ function isReserved(name: string, timestamps = true): boolean {
 export interface NormalizedSchema {
   primaryKey: { name: string; type: PrimaryKeyType };
   keys: Record<string, KeyDefinition>;
-  columns: Record<string, KeyDefinition>;
-  indexes: Array<{ name?: string; keys: string[]; columns: string[]; unique?: boolean }>;
+  indexes: Array<{ name?: string; keys: string[]; unique?: boolean }>;
   version: number;
   timestamps: boolean;
 }
 
 /**
- * Normalize any TableSchema or MultiKeySchema into a canonical representation
- * where primaryKey, keys, and columns are guaranteed to be populated.
+ * Normalize any MultiKeySchema / TableSchema into a canonical representation.
  */
 export function normalizeTableSchema(schema: TableSchema | MultiKeySchema): NormalizedSchema {
   const pkName = schema.primaryKey?.name ?? "key";
   const pkType: PrimaryKeyType = schema.primaryKey?.type ?? "string";
-  const rawKeys = schema.keys ?? schema.columns ?? {};
-  const clonedKeys: Record<string, KeyDefinition> = { ...rawKeys };
+  const clonedKeys: Record<string, KeyDefinition> = { ...schema.keys };
 
-  const indexes = (schema.indexes ?? []).map((idx) => {
-    const cols = idx.keys ?? idx.columns ?? [];
-    return {
-      name: idx.name,
-      keys: [...cols],
-      columns: [...cols],
-      unique: idx.unique,
-    };
-  });
+  const indexes = (schema.indexes ?? []).map((idx) => ({
+    name: idx.name,
+    keys: [...idx.keys],
+    unique: idx.unique,
+  }));
 
   return {
     primaryKey: { name: pkName, type: pkType },
     keys: clonedKeys,
-    columns: clonedKeys,
     indexes,
     version: schema.version ?? 1,
     timestamps: schema.timestamps !== false,
@@ -202,7 +177,7 @@ export function validateMultiKeySchema(schema: TableSchema | MultiKeySchema): vo
     throw new KvdbSchemaError(`Invalid primary key type: ${pkType}. Allowed: "string" | "integer"`);
   }
 
-  const keys = schema.keys ?? schema.columns ?? {};
+  const keys = schema.keys;
 
   if (Object.hasOwn(keys, pkName)) {
     throw new KvdbSchemaError(`Primary key "${pkName}" cannot also be declared in secondary keys`);
@@ -241,7 +216,7 @@ export function validateMultiKeySchema(schema: TableSchema | MultiKeySchema): vo
   }
 
   for (const index of schema.indexes ?? []) {
-    const cols = index.keys ?? index.columns ?? [];
+    const cols = index.keys;
     if (!cols.length) {
       throw new KvdbSchemaError("Index must contain at least one key");
     }
@@ -280,7 +255,7 @@ export function validateKeyValues(
   keys: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
   const input = keys ?? {};
-  const schemaKeys = schema.keys ?? schema.columns ?? {};
+  const schemaKeys = schema.keys;
 
   const cleanResult: Record<string, unknown> = {};
 
@@ -348,7 +323,7 @@ function parseKeyExtractPath(path: string, keyName: string): readonly string[] {
 function getKeyExtractors(schema: TableSchema | MultiKeySchema): readonly CompiledKeyExtractor[] {
   let cached = compiledExtractorCache.get(schema);
   if (!cached) {
-    const schemaKeys = schema.keys ?? schema.columns ?? {};
+    const schemaKeys = schema.keys;
     cached = Object.entries(schemaKeys).map(([name, def]) => ({
       name,
       segments: def.path !== undefined ? parseKeyExtractPath(def.path, name) : [name],
@@ -525,7 +500,6 @@ export function evolveSchemaAddKey(
     updatedIndexes.push({
       name: idxName,
       keys: [name],
-      columns: [name],
       unique: idxOptions.unique,
     });
   }
@@ -533,7 +507,6 @@ export function evolveSchemaAddKey(
   return {
     primaryKey: norm.primaryKey,
     keys: updatedKeys,
-    columns: updatedKeys,
     indexes: updatedIndexes,
     version: norm.version + 1,
     timestamps: norm.timestamps,
@@ -550,7 +523,7 @@ export function evolveSchemaAddIndex(
   index: TableIndexDefinition | MultiKeyIndexDefinition,
 ): NormalizedSchema {
   const norm = normalizeTableSchema(schema);
-  const cols = index.keys ?? index.columns ?? [];
+  const cols = index.keys;
 
   if (!cols.length) {
     throw new KvdbSchemaError("Index must contain at least one key");
@@ -581,14 +554,12 @@ export function evolveSchemaAddIndex(
   const newIndex = {
     name: resolvedName,
     keys: cols,
-    columns: cols,
     unique: index.unique,
   };
 
   return {
     primaryKey: norm.primaryKey,
     keys: norm.keys,
-    columns: norm.columns,
     indexes: [...norm.indexes, newIndex],
     version: norm.version + 1,
     timestamps: norm.timestamps,

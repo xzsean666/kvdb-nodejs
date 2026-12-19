@@ -336,24 +336,54 @@ export class BlobStorage {
       return undefined;
     }
 
+    if (!Number.isSafeInteger(meta.size) || meta.size < 0) {
+      throw new KvdbError(
+        "QUERY",
+        `Corrupted blob "${key}": invalid declared size ${meta.size}`,
+      );
+    }
+
     if (meta.size === 0) {
       return meta.totalChunks <= 1 ? Buffer.alloc(0) : undefined;
     }
 
     const chunkKeys = buildChunkKeys(key, meta.totalChunks, meta.version);
     const chunks = await table.getMany(chunkKeys, { skipCache: true });
-    const buffers: Buffer[] = [];
+
+    const output = Buffer.allocUnsafe(meta.size);
+    let offset = 0;
 
     for (let i = 0; i < chunks.length; i++) {
       const chunkRaw = chunks[i];
       if (typeof chunkRaw !== "string") {
         return undefined;
       }
-      buffers.push(Buffer.from(chunkRaw, "base64"));
+      const chunkLen = Buffer.byteLength(chunkRaw, "base64");
+      if (offset + chunkLen > meta.size) {
+        throw new KvdbError(
+          "QUERY",
+          `Corrupted blob "${key}": decoded chunk ${i} exceeds declared size ${meta.size} bytes`,
+        );
+      }
+      const written = output.write(chunkRaw, offset, chunkLen, "base64");
+      if (written !== chunkLen) {
+        throw new KvdbError(
+          "QUERY",
+          `Corrupted blob "${key}": base64 decode mismatch at chunk ${i} (expected ${chunkLen} bytes, wrote ${written})`,
+        );
+      }
+      offset += written;
+      chunks[i] = undefined;
     }
 
-    const assembled = Buffer.concat(buffers);
-    return assembled.length === meta.size ? assembled : undefined;
+    if (offset !== meta.size) {
+      throw new KvdbError(
+        "QUERY",
+        `Corrupted blob "${key}": expected ${meta.size} bytes, got ${offset}`,
+      );
+    }
+
+    return output;
   }
 
   /**

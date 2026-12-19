@@ -66,12 +66,12 @@ const b1 = await blocks.get(1001);
 console.log("Value:", b1);
 
 const rec1 = await blocks.getRecord(1001);
-console.log("Full Record:", { key: rec1?.key, keys: rec1?.columns, value: rec1?.value });
+console.log("Full Record:", { key: rec1?.key, keys: rec1?.keys, value: rec1?.value });
 
 // 3. Fast O(1) point lookup by indexed secondary key
 console.log("\n▶ Fast O(1) lookup by secondary key (hash = 0xabc2):");
 const byHash = await blocks.getBy("hash", "0xabc2");
-console.log("Found Block:", { blockNumber: byHash?.key, hash: byHash?.columns.hash, value: byHash?.value });
+console.log("Found Block:", { blockNumber: byHash?.key, hash: byHash?.keys.hash, value: byHash?.value });
 
 // 4. Dynamic Schema Evolution: add a new key and a composite index on the fly!
 console.log("\n▶ Dynamically adding new key 'status' and composite index...");
@@ -90,10 +90,10 @@ await blocks.set(1004, { miner: "0xpoolC", txCount: 1 }, {
 
 // Existing records automatically receive the default value:
 const oldRec = await blocks.getRecord(1001);
-console.log("Old block 1001 status (default):", oldRec?.columns.status); // "finalized"
+console.log("Old block 1001 status (default):", oldRec?.keys.status); // "finalized"
 
 const newRec = await blocks.getRecord(1004);
-console.log("New block 1004 status (explicit):", newRec?.columns.status); // "pending"
+console.log("New block 1004 status (explicit):", newRec?.keys.status); // "pending"
 
 // 5. Query targeting declared keys directly (automatically index-accelerated)
 console.log("\n▶ Querying with physical key filter, sort, and pagination:");
@@ -117,7 +117,7 @@ const physicalResults = await blocks.findRecords({
 });
 console.log("\n▶ findRecords with status = 'pending':");
 for (const rec of physicalResults) {
-  console.log(` - Block ${rec.key} (hash: ${rec.columns.hash}, status: ${rec.columns.status})`);
+  console.log(` - Block ${rec.key} (hash: ${rec.keys.hash}, status: ${rec.keys.status})`);
 }
 
 await db.close();

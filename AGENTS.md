@@ -44,7 +44,7 @@ KVDB SDK 是一个面向 Node.js 的**高性能、多驱动、可扩展**的 KV 
 | Step 3 | 上下文交接 | `docs/AI/SESSION_STATE.md` | ❌ 否 |
 | Step 4 | 实现 | 代码、模块 | ✅ 仅在用户显式批准后 |
 
-> 当前状态: **Milestone 1 与 Milestone 2 (动态多键与物理索引架构) 已 100% 全部完成；当前推进 Milestone 3 (生产级功能扩展与生态演进)。** 详见 `docs/AI/SESSION_STATE.md` 与 `docs/AI/TASK_INDEX.md`。
+> 当前状态: **v1.0.0（Milestone 1 ~ 12，`TASK-001` ~ `TASK-073`，含 5 驱动 Multi-Key、生产扩展、全面安全/并发审计、模块化重构与统一 `keys` 契约）已 100% 完成。** 详见 `docs/AI/SESSION_STATE.md` 与 `docs/AI/TASK_INDEX.md`。
 
 ### 自我纠正规则
 

@@ -11,7 +11,7 @@
 
 ### 核心定位
 
-- **统一数据接口**：提供直观的 `db.table("name")` 操作门面，抹平底层数据库差异（当前支持 SQLite、PostgreSQL、MongoDB；后续规划 Redis、MySQL）。
+- **统一数据接口**：提供直观的 `KVDB.open(url)` 与 `db.table("name")` 操作门面，抹平底层 5 大数据库差异（SQLite 原生 `node:sqlite`、PostgreSQL、MySQL、MongoDB、Redis）。
 - **双层契约分离**：
   - 最低层 `KVStore`：针对缓存与极简 KV 存储，提供纯粹的键值存取能力。
   - 富层 `Driver`：提供多后端 JSON 查询、前缀扫描、物理列映射、索引管理和原生能力暴露。
@@ -39,11 +39,11 @@
 - [x] Canonical JSON 序列化器与命名空间 key 解析
 - [x] 独立 Cache 子系统（MemoryStore、SqliteStore、分层 Fallback、SWR wrap）
 - [x] 统一查询 AST 解析器与 SQLite Dialect 查询下降
-- [x] SQLite 驱动实现（better-sqlite3）
-- [x] PostgreSQL 与 MongoDB 驱动实现（核心代码就绪，待真实服务端到端验证）
+- [x] SQLite 驱动实现（已于 `TASK-039` 迁移至零依赖原生 `node:sqlite`）
+- [x] PostgreSQL 与 MongoDB 驱动实现（已于 Docker 实库完成合规验证）
 - [x] TC39 标准装饰器实现与参数稳定序列化
 - [x] 插件/钩子运行时系统
-- [x] 基础单测套件（96 个单测全绿）与跨后端驱动合规套件骨架
+- [x] 基础单测套件与跨后端驱动合规套件骨架
 
 ### Milestone 2: 动态多键（Multi-Key）与原生索引架构 (已完成 ✅)
 - [x] 动态多键契约与类型定义（`primaryKey` 声明、二级检索键声明、多类型支持）
@@ -69,9 +69,16 @@
 - [x] 生产高可用与性能升级（TASK-034-PRODUCTION-HARDENING-UPGRADE）
 - [x] 全数据库通用开发者扩展（分布式锁、滑动窗口限流、原子数值增减、幂等守护、分布式 Cron、Keyv 适配器，TASK-035）
 - [x] 中长期高价值进阶功能落地（逻辑软删除、跨实例 Pub/Sub、分块流式 Blob、APM 链路指标，TASK-036）
-- [x] Node.js 26 生态升级与原生依赖编译配置（better-sqlite3 13.x，TASK-037）
-- [x] 文档全量规范优化与代码冗余清理（TASK-038-DOCS-STANDARDIZATION-AND-CODE-CLEANUP）
-- [x] 彻底迁移至 Node.js 内置原生 node:sqlite 并移除 better-sqlite3（TASK-039-MIGRATE-TO-NODE-SQLITE）
+- [x] Node.js 26 生态适配与全面安全/并发审计加固（`TASK-037`、`TASK-040` ~ `TASK-047`）
+- [x] 文档规范化与代码冗余清理（`TASK-038`、`TASK-043`）
+- [x] 彻底迁移至 Node.js 内置原生 `node:sqlite` 并移除 `better-sqlite3`（`TASK-039`）
+
+### Milestone 4 ~ 12: 生产级成熟度、v1.0.0 统一契约与全面重构 (已完成 ✅)
+- [x] 跨 5 引擎（SQLite / PG 18 / MySQL 8.4 / MongoDB 8 / Redis 8）实库合规与 CI（`TASK-042` ~ `TASK-054`）
+- [x] 显式事务 `db.transaction`、投影下推 `select`、`explain()`、Keyset 游标、`$all`/`$size`、Redis Lua 1-RTT 与原生 Pub/Sub（`TASK-047` ~ `TASK-058`）
+- [x] 零配置 `KVDB.open`、`Symbol.asyncDispose`、`defineSchema`、高频 DX 原语与 Multi-Key `path` 自动同步 / `insert()`（`TASK-064` ~ `TASK-070`）
+- [x] 全面深度审计修复、认知拆分（`table-read`/`table-write`/`table-delete`/`queue-schedule`/`queue-admin`/`sql-cursor`/`sql-driver-utils`）、`any` 清零（116 → 6）、字符串哨兵清零（12 → 0）（`TASK-071` ~ `TASK-072`）
+- [x] **v1.0.0 大版本跨越**：彻底移除对外 `columns` 兼容别名，全面统一 `keys`，修复 MySQL 显式 JSON `null` 语义（`TASK-073`）
 
 
 ---

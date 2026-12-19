@@ -72,7 +72,7 @@ describe("Production Audit Remediation Suite (TASK-033)", () => {
 
     const schema = {
       primaryKey: { name: "id", type: "string" as const },
-      columns: {
+      keys: {
         email: { type: "string" as const, index: true },
       },
     };
@@ -88,19 +88,19 @@ describe("Production Audit Remediation Suite (TASK-033)", () => {
     });
 
     // 1. Point-write under tenantA
-    await usersA.set("u1", { name: "Tenant A Admin" }, { columns: { email: "a@corp.com" } });
+    await usersA.set("u1", { name: "Tenant A Admin" }, { keys: { email: "a@corp.com" } });
 
     // 2. Tenant B should NOT see Tenant A's record either from DB or Cache
     expect(await usersB.exists("u1")).toBe(false);
     expect(await usersB.get("u1")).toBeUndefined();
 
     // 3. Query cache under tenant A
-    const foundA = await usersA.find({ columns: { email: "a@corp.com" } });
+    const foundA = await usersA.find({ keys: { email: "a@corp.com" } });
     expect(foundA).toHaveLength(1);
     expect(foundA[0]?.value).toEqual({ name: "Tenant A Admin" });
 
     // 4. Query cache under tenant B must NOT leak Tenant A's cached query result
-    const foundB = await usersB.find({ columns: { email: "a@corp.com" } });
+    const foundB = await usersB.find({ keys: { email: "a@corp.com" } });
     expect(foundB).toHaveLength(0);
 
     await tenantA.close();

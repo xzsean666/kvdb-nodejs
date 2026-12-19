@@ -7,10 +7,15 @@ import type { QueryNode, FindOptions } from "../../query/ast.js";
 import { compileMongoFilter, compileMongoSort } from "./compiler.js";
 import { buildMongoDocProjection } from "../../query/projection.js";
 import { expiresAtFromTtl } from "../../core/expiry.js";
-import { deserialize, serializeFast, stableStringify } from "../../core/serializer.js";
+import { deserialize, serializeFast } from "../../core/serializer.js";
 import { KvdbConfigError, KvdbConnectionError } from "../../core/errors.js";
 import { assertPrimitiveKey } from "../../core/table-mutations.js";
-import { safeIndexName, validateQueryColumns } from "../shared/schema-helpers.js";
+import {
+  applyMissingColumnDefault,
+  normalizeGroupCountKey,
+  safeIndexName,
+  validateQueryColumns,
+} from "../shared/schema-helpers.js";
 import type {
   TableSchema,
   KeyDefinition,
@@ -24,6 +29,62 @@ import {
 } from "../../core/table-schema.js";
 
 const MAX_UPDATE_ATTEMPTS = 256;
+const MAX_SCHEMA_UPDATE_ATTEMPTS = 8;
+
+export function mongoErrorCode(err: unknown): number | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "number" ? code : undefined;
+}
+
+export async function createMongoIndexSafe(
+  collection: Collection<SchemaDocument>,
+  indexSpec: Record<string, 1 | -1>,
+  options: { name: string; unique?: boolean },
+): Promise<void> {
+  try {
+    await collection.createIndex(indexSpec, {
+      unique: Boolean(options.unique),
+      name: options.name,
+    });
+  } catch (err: unknown) {
+    const code = mongoErrorCode(err);
+    if (code !== 85 && code !== 86) {
+      throw err;
+    }
+    if (await hasMatchingMongoIndex(collection, indexSpec, Boolean(options.unique))) {
+      return;
+    }
+    throw err;
+  }
+}
+
+async function hasMatchingMongoIndex(
+  collection: Collection<SchemaDocument>,
+  indexSpec: Record<string, 1 | -1>,
+  unique: boolean,
+): Promise<boolean> {
+  if (typeof (collection as { indexes?: unknown }).indexes !== "function") {
+    return false;
+  }
+  try {
+    const existing = await collection.indexes();
+    const targetEntries = Object.entries(indexSpec);
+    return existing.some((idx) => {
+      const idxKey = idx.key as Record<string, unknown> | undefined;
+      if (!idxKey) return false;
+      const idxEntries = Object.entries(idxKey);
+      const sameKey =
+        idxEntries.length === targetEntries.length &&
+        idxEntries.every(
+          ([k, v], i) => k === targetEntries[i]![0] && v === targetEntries[i]![1],
+        );
+      return sameKey && Boolean(idx.unique) === unique;
+    });
+  } catch {
+    return false;
+  }
+}
 
 export interface SchemaDocument {
   _id: string | number;
@@ -69,7 +130,7 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
   }
 
   private get secondaryKeys(): Record<string, KeyDefinition> {
-    return (this.schema.keys ?? this.schema.columns ?? {}) as Record<string, KeyDefinition>;
+    return this.schema.keys;
   }
 
   private get hasTimestamps(): boolean {
@@ -106,11 +167,7 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
 
     for (const [name, def] of Object.entries(this.secondaryKeys)) {
       const val = columns[name];
-      if (val === undefined) {
-        docToSet[name] = def.default !== undefined ? def.default : null;
-      } else {
-        docToSet[name] = val;
-      }
+      docToSet[name] = val === undefined ? applyMissingColumnDefault(def) : val;
     }
 
     const sOpts = this.sessionOpts();
@@ -162,7 +219,7 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       }
       for (const [name, def] of Object.entries(this.secondaryKeys)) {
         const val = item.columns[name];
-        docToSet[name] = val === undefined ? (def.default !== undefined ? def.default : null) : val;
+        docToSet[name] = val === undefined ? applyMissingColumnDefault(def) : val;
       }
       const update = {
         $set: docToSet,
@@ -333,11 +390,7 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
             : {};
       for (const [name, def] of Object.entries(this.secondaryKeys)) {
         const val = cols[name];
-        if (val === undefined) {
-          docToSet[name] = def.default !== undefined ? def.default : null;
-        } else {
-          docToSet[name] = val;
-        }
+        docToSet[name] = val === undefined ? applyMissingColumnDefault(def) : val;
       }
       if (doc === null) {
         if (typeof (this.collection as { insertOne?: unknown }).insertOne === "function") {
@@ -509,15 +562,14 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       ? this.collection.aggregate(pipeline, sOpts)
       : this.collection.aggregate(pipeline);
     const rows = await cursor.toArray();
-    const colDef = columnName !== this.pkName ? this.secondaryKeys[columnName] : undefined;
-    const isJson = colDef?.type === "json";
+    const colType =
+      columnName === this.pkName
+        ? (this.schema.primaryKey?.type ?? "string")
+        : this.secondaryKeys[columnName]?.type;
     const counts: Record<string, number> = {};
     for (const row of rows) {
       if (row._id !== null && row._id !== undefined) {
-        const bucketKey =
-          isJson && typeof row._id === "object"
-            ? stableStringify(row._id)
-            : String(row._id);
+        const bucketKey = normalizeGroupCountKey(row._id, colType);
         counts[bucketKey] = (counts[bucketKey] ?? 0) + Number(row.count);
       }
     }
@@ -560,40 +612,98 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       const idxName = safeIndexName(idxOpts.name ?? `${this.physicalName}_${name}_idx`);
       // Do not attach session to createIndex: MongoDB disallows createIndex on existing
       // collections inside multi-document transactions on many server versions/configs.
-      await this.collection.createIndex(
+      await createMongoIndexSafe(
+        this.collection,
         { [name]: 1 },
         { unique: Boolean(idxOpts.unique), name: idxName },
       );
     }
 
-    await this.registry.updateOne(
-      { _id: this.logicalName },
-      { $set: { schema_json: JSON.stringify(evolved) } },
-      sOpts ? { upsert: true, ...sOpts } : { upsert: true },
+    await this.persistEvolvedSchema(
+      (base) => evolveSchemaAddKey(base, name, definition) as unknown as TableSchema<Columns>,
     );
-    this.schema = evolved as unknown as TableSchema<Columns>;
   }
 
   async addIndex(definition: TableIndexDefinition | MultiKeyIndexDefinition): Promise<void> {
     const evolved = evolveSchemaAddIndex(this.schema, definition);
     if (schemasEqual(this.schema, evolved)) return;
 
-    const sOpts = this.sessionOpts();
-    const cols = definition.keys ?? definition.columns ?? [];
+    const cols = definition.keys;
     const idxName = safeIndexName(definition.name ?? `${this.physicalName}_${cols.join("_")}_idx`);
-    const indexSpec = Object.fromEntries(cols.map((k) => [k, 1]));
+    const indexSpec = Object.fromEntries(cols.map((k) => [k, 1 as const]));
     // Do not attach session to createIndex (see addKey note).
-    await this.collection.createIndex(indexSpec, {
+    await createMongoIndexSafe(this.collection, indexSpec, {
       unique: Boolean(definition.unique),
       name: idxName,
     });
 
-    await this.registry.updateOne(
-      { _id: this.logicalName },
-      { $set: { schema_json: JSON.stringify(evolved) } },
-      sOpts ? { upsert: true, ...sOpts } : { upsert: true },
+    await this.persistEvolvedSchema(
+      (base) => evolveSchemaAddIndex(base, definition) as unknown as TableSchema<Columns>,
     );
-    this.schema = evolved as unknown as TableSchema<Columns>;
+  }
+
+  private async persistEvolvedSchema(
+    apply: (base: TableSchema<Columns>) => TableSchema<Columns>,
+  ): Promise<void> {
+    const sOpts = this.sessionOpts();
+    for (let attempt = 0; attempt < MAX_SCHEMA_UPDATE_ATTEMPTS; attempt++) {
+      const currentDoc = sOpts
+        ? await this.registry.findOne({ _id: this.logicalName }, sOpts)
+        : await this.registry.findOne({ _id: this.logicalName });
+      const currentSchema = currentDoc
+        ? (JSON.parse(currentDoc.schema_json) as TableSchema<Columns>)
+        : this.schema;
+      const nextSchema = apply(currentSchema);
+      if (schemasEqual(currentSchema, nextSchema)) {
+        this.schema = currentSchema;
+        return;
+      }
+      const nextJson = JSON.stringify(nextSchema);
+      if (!currentDoc) {
+        try {
+          await this.registry.updateOne(
+            { _id: this.logicalName },
+            { $setOnInsert: { schema_json: nextJson } },
+            sOpts ? { upsert: true, ...sOpts } : { upsert: true },
+          );
+          const verifyDoc = sOpts
+            ? await this.registry.findOne({ _id: this.logicalName }, sOpts)
+            : await this.registry.findOne({ _id: this.logicalName });
+          if (verifyDoc && verifyDoc.schema_json === nextJson) {
+            this.schema = nextSchema;
+            return;
+          }
+          continue;
+        } catch (err: unknown) {
+          if (mongoErrorCode(err) === 11000 && !sOpts) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      const res = sOpts
+        ? await this.registry.updateOne(
+            { _id: this.logicalName, schema_json: currentDoc.schema_json },
+            { $set: { schema_json: nextJson } },
+            sOpts,
+          )
+        : await this.registry.updateOne(
+            { _id: this.logicalName, schema_json: currentDoc.schema_json },
+            { $set: { schema_json: nextJson } },
+          );
+      if (res.matchedCount === 1) {
+        this.schema = nextSchema;
+        return;
+      }
+      if (sOpts) {
+        throw new KvdbConnectionError(
+          `Concurrent schema update conflict for table "${this.logicalName}" inside transaction`,
+        );
+      }
+    }
+    throw new KvdbConnectionError(
+      `Exceeded ${MAX_SCHEMA_UPDATE_ATTEMPTS} retries updating schema registry for table "${this.logicalName}"`,
+    );
   }
 
   private parsePk(val: unknown): string | number {
@@ -606,8 +716,7 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
     for (const [name, definition] of Object.entries(this.secondaryKeys)) {
       const raw = doc[name];
       if (raw === undefined || raw === null) {
-        columns[name] =
-          raw === null ? null : definition.default !== undefined ? definition.default : null;
+        columns[name] = raw === null ? null : applyMissingColumnDefault(definition);
       } else if (definition.type === "integer" || definition.type === "number") {
         columns[name] = Number(raw);
       } else if (definition.type === "boolean") {

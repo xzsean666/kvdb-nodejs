@@ -103,17 +103,17 @@ console.log("get() Payload items count:", orderPayload?.items.length);
 const orderRow = await orders.getRecord(10001);
 console.log("getRecord() Full Row:", {
   orderId: orderRow?.key,
-  customer: orderRow?.columns.customerId,
-  status: orderRow?.columns.status,
-  total: orderRow?.columns.totalAmount,
-  isPaid: orderRow?.columns.isPaid,
+  customer: orderRow?.keys.customerId,
+  status: orderRow?.keys.status,
+  total: orderRow?.keys.totalAmount,
+  isPaid: orderRow?.keys.isPaid,
   itemsCount: orderRow?.value.items.length,
 });
 
 // 3. Fast O(1) point lookup by indexed secondary key
 console.log("\n▶ Fast secondary key lookup (getBy customerId):");
 const aliceFirstOrder = await orders.getBy("customerId", "cust_alice");
-console.log(`Found Alice's order #${aliceFirstOrder?.key}, Total: $${aliceFirstOrder?.columns.totalAmount}`);
+console.log(`Found Alice's order #${aliceFirstOrder?.key}, Total: $${aliceFirstOrder?.keys.totalAmount}`);
 
 // 4. Atomic partial update (payment confirmation & status change)
 console.log("\n▶ Atomic partial update on order #10001 (customer paid):");
@@ -147,7 +147,7 @@ const aliceRecords = await orders.findRecords({
 });
 
 for (const rec of aliceRecords) {
-  console.log(` - Order #${rec.key}: Status = ${rec.columns.status}, Amount = $${rec.columns.totalAmount}`);
+  console.log(` - Order #${rec.key}: Status = ${rec.keys.status}, Amount = $${rec.keys.totalAmount}`);
 }
 
 await db.close();

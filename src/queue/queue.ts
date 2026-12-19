@@ -70,11 +70,10 @@ function validateJobOptions(options: JobOptions): void {
 
 export const QUEUE_TABLE_SCHEMA: TableSchema<QueueColumns> = {
   primaryKey: { name: "id", type: "string" },
-  columns: QUEUE_COLUMNS,
   keys: QUEUE_COLUMNS,
   indexes: [
-    { name: "queue_poll_idx", columns: ["state", "runAt", "priority"] },
-    { name: "queue_clean_idx", columns: ["state", "updatedAt"] },
+    { name: "queue_poll_idx", keys: ["state", "runAt", "priority"] },
+    { name: "queue_clean_idx", keys: ["state", "updatedAt"] },
   ],
 };
 
@@ -228,7 +227,7 @@ export class Queue<Payload = unknown, Result = unknown> {
         const updated = await this.table.updateRecord(jobId, (current) => {
           if (!current) throw JOB_NOT_FOUND;
           const updateNow = Date.now();
-          const rec = current.columns;
+          const rec = current.keys;
           const isExpiredLease =
             rec.state === "active" && typeof rec.lockExpiresAt === "number" && rec.lockExpiresAt <= updateNow;
           if (rec.state !== "waiting" && rec.state !== "delayed" && !isExpiredLease) {
@@ -241,13 +240,13 @@ export class Queue<Payload = unknown, Result = unknown> {
             deadLettered = true;
             return {
               value: { ...current.value, error: "Job exceeded maxAttempts after lease expiration" },
-              columns: { state: "failed", lockToken: null, lockExpiresAt: null, updatedAt: updateNow },
+              keys: { state: "failed", lockToken: null, lockExpiresAt: null, updatedAt: updateNow },
             };
           }
 
           return {
             value: current.value,
-            columns: {
+            keys: {
               state: "active",
               lockToken,
               lockExpiresAt: updateNow + visibilityMs,
@@ -261,7 +260,7 @@ export class Queue<Payload = unknown, Result = unknown> {
         await queueSchedule.triggerNextSchedule(this.host, jobId);
         if (deadLettered) continue;
 
-        return this.toJob({ key: jobId, value: updated.value, columns: updated.columns });
+        return this.toJob({ key: jobId, value: updated.value, keys: updated.keys });
       } catch (err) {
         if (err === JOB_NOT_FOUND || err === JOB_ALREADY_CLAIMED) continue;
         throw err;
@@ -284,7 +283,7 @@ export class Queue<Payload = unknown, Result = unknown> {
       try {
         await this.table.updateRecord(jobId, (current) => {
           if (!current) throw JOB_NOT_FOUND;
-          if (current.columns.lockToken !== lockToken) {
+          if (current.keys.lockToken !== lockToken) {
             throw new KvdbQueueError(`Cannot ack job "${jobId}": lock token mismatch or lease expired`);
           }
           shouldDelete = Boolean(current.value.removeOnComplete);
@@ -297,7 +296,7 @@ export class Queue<Payload = unknown, Result = unknown> {
           };
           return {
             value: nextValue,
-            columns: { state: "completed", lockToken: null, lockExpiresAt: null, updatedAt: now },
+            keys: { state: "completed", lockToken: null, lockExpiresAt: null, updatedAt: now },
           };
         });
         return { found: true, shouldDelete };
@@ -323,7 +322,7 @@ export class Queue<Payload = unknown, Result = unknown> {
       const latest = await this.table.getRecord(jobId);
       if (
         !latest ||
-        latest.columns.state !== "completed" ||
+        latest.keys.state !== "completed" ||
         (latest.value as JobData<Payload, Result> & { _ackToken?: string })._ackToken !== ackToken
       ) {
         return true;
@@ -340,14 +339,14 @@ export class Queue<Payload = unknown, Result = unknown> {
     const now = Date.now();
     try {
       await this.table.updateRecord(jobId, (current) => {
-        if (!current || current.columns.lockToken !== lockToken || current.columns.state !== "active") {
+        if (!current || current.keys.lockToken !== lockToken || current.keys.state !== "active") {
           throw LEASE_RELEASE_SKIP;
         }
         return {
           value: current.value,
-          columns: {
+          keys: {
             state: "waiting",
-            attempts: Math.max(0, (current.columns.attempts ?? 1) - 1),
+            attempts: Math.max(0, (current.keys.attempts ?? 1) - 1),
             lockToken: null,
             lockExpiresAt: null,
             updatedAt: now,
@@ -372,19 +371,19 @@ export class Queue<Payload = unknown, Result = unknown> {
     try {
       await this.table.updateRecord(jobId, (current) => {
         if (!current) throw JOB_NOT_FOUND;
-        if (current.columns.lockToken !== lockToken) {
+        if (current.keys.lockToken !== lockToken) {
           throw new KvdbQueueError(`Cannot nack job "${jobId}": lock token mismatch or lease expired`);
         }
 
-        const attempts = current.columns.attempts ?? 1;
-        const maxAttempts = current.columns.maxAttempts ?? this.defaultMaxAttempts;
+        const attempts = current.keys.attempts ?? 1;
+        const maxAttempts = current.keys.maxAttempts ?? this.defaultMaxAttempts;
         const value = { ...current.value, error: errMessage, stack: errStack };
 
         if (attempts >= maxAttempts) {
           willRetry = false;
           return {
             value,
-            columns: { state: "failed", lockToken: null, lockExpiresAt: null, updatedAt: now },
+            keys: { state: "failed", lockToken: null, lockExpiresAt: null, updatedAt: now },
           };
         }
 
@@ -392,7 +391,7 @@ export class Queue<Payload = unknown, Result = unknown> {
         const delay = calculateBackoff(current.value.backoff ?? this.defaultBackoff, attempts);
         return {
           value,
-          columns: { state: "delayed", runAt: now + delay, lockToken: null, lockExpiresAt: null, updatedAt: now },
+          keys: { state: "delayed", runAt: now + delay, lockToken: null, lockExpiresAt: null, updatedAt: now },
         };
       });
       return willRetry;
@@ -412,15 +411,15 @@ export class Queue<Payload = unknown, Result = unknown> {
       await this.table.updateRecord(jobId, (current) => {
         if (
           !current ||
-          current.columns.state !== "active" ||
-          current.columns.lockToken !== lockToken ||
-          (typeof current.columns.lockExpiresAt === "number" && current.columns.lockExpiresAt <= now)
+          current.keys.state !== "active" ||
+          current.keys.lockToken !== lockToken ||
+          (typeof current.keys.lockExpiresAt === "number" && current.keys.lockExpiresAt <= now)
         ) {
           throw HEARTBEAT_INVALID;
         }
         return {
           value: current.value,
-          columns: { lockExpiresAt: now + duration, updatedAt: now },
+          keys: { lockExpiresAt: now + duration, updatedAt: now },
         };
       });
       return true;
@@ -506,14 +505,14 @@ export class Queue<Payload = unknown, Result = unknown> {
     await this.table.updateRecord(id, (current) => {
       if (
         current &&
-        (current.columns.state === "waiting" ||
-          current.columns.state === "delayed" ||
-          current.columns.state === "active")
+        (current.keys.state === "waiting" ||
+          current.keys.state === "delayed" ||
+          current.keys.state === "active")
       ) {
-        existingJob = this.toJob({ key: id, value: current.value, columns: current.columns });
-        return { value: current.value, columns: current.columns };
+        existingJob = this.toJob({ key: id, value: current.value, keys: current.keys });
+        return { value: current.value, keys: current.keys };
       }
-      return { value: data, columns };
+      return { value: data, keys: columns };
     });
     return existingJob;
   }
@@ -521,15 +520,15 @@ export class Queue<Payload = unknown, Result = unknown> {
   private toJob(record: PhysicalRecord<QueueColumns, JobData<Payload, Result>>): Job<Payload, Result> {
     return {
       id: String(record.key),
-      state: (record.columns.state ?? "waiting") as JobState,
-      priority: record.columns.priority ?? 0,
-      runAt: record.columns.runAt ?? 0,
-      attempts: record.columns.attempts ?? 0,
-      maxAttempts: record.columns.maxAttempts ?? this.defaultMaxAttempts,
-      lockToken: record.columns.lockToken ?? undefined,
-      lockExpiresAt: record.columns.lockExpiresAt ?? undefined,
-      createdAt: record.columns.createdAt ?? 0,
-      updatedAt: record.columns.updatedAt ?? 0,
+      state: (record.keys.state ?? "waiting") as JobState,
+      priority: record.keys.priority ?? 0,
+      runAt: record.keys.runAt ?? 0,
+      attempts: record.keys.attempts ?? 0,
+      maxAttempts: record.keys.maxAttempts ?? this.defaultMaxAttempts,
+      lockToken: record.keys.lockToken ?? undefined,
+      lockExpiresAt: record.keys.lockExpiresAt ?? undefined,
+      createdAt: record.keys.createdAt ?? 0,
+      updatedAt: record.keys.updatedAt ?? 0,
       payload: record.value.payload,
       result: record.value.result,
       error: record.value.error,

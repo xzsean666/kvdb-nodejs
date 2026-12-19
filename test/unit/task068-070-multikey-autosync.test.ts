@@ -45,7 +45,7 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
     });
 
     const r1 = await orders.getRecord("ord-1");
-    expect(r1?.columns).toEqual({
+    expect(r1?.keys).toEqual({
       status: "pending",
       city: "Shanghai",
       priority: 1,
@@ -66,9 +66,9 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
       where: { status: "paid", city: "Beijing" },
     });
     expect(paidInBeijing?.key).toBe("ord-1");
-    expect(paidInBeijing?.columns.status).toBe("paid");
-    expect(paidInBeijing?.columns.city).toBe("Beijing");
-    expect(paidInBeijing?.columns.priority).toBe(1);
+    expect(paidInBeijing?.keys.status).toBe("paid");
+    expect(paidInBeijing?.keys.city).toBe("Beijing");
+    expect(paidInBeijing?.keys.priority).toBe(1);
 
     // 3. setMany() extracts keys per item while still giving explicit keys top priority
     await orders.setMany([
@@ -91,9 +91,9 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
       },
     ]);
 
-    expect((await orders.getRecord("ord-2"))?.columns.city).toBe("Shenzhen");
-    expect((await orders.getRecord("ord-3"))?.columns.status).toBe("vip-override");
-    expect((await orders.getRecord("ord-3"))?.columns.city).toBe("Hangzhou");
+    expect((await orders.getRecord("ord-2"))?.keys.city).toBe("Shenzhen");
+    expect((await orders.getRecord("ord-3"))?.keys.status).toBe("vip-override");
+    expect((await orders.getRecord("ord-3"))?.keys.city).toBe("Hangzhou");
 
     // 4. updateWhere() updates value & syncs status column in batches
     const updatedCount = await orders.updateWhere(
@@ -101,7 +101,7 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
       (curr) => ({ ...curr, status: "cancelled" }),
     );
     expect(updatedCount).toBe(1);
-    expect((await orders.getRecord("ord-2"))?.columns.status).toBe("cancelled");
+    expect((await orders.getRecord("ord-2"))?.keys.status).toBe("cancelled");
 
     // 5. Explicit autoSyncKeys: false disables extraction when caller strictly separates payload
     await expect(
@@ -116,8 +116,8 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
       ),
     ).resolves.toBeUndefined();
     const r4 = await orders.getRecord("ord-4");
-    expect(r4?.columns.status).toBe("manual-only");
-    expect(r4?.columns.city).toBeNull();
+    expect(r4?.keys.status).toBe("manual-only");
+    expect(r4?.keys.city).toBeNull();
   });
 
   it("supports autoSync under autoBatch=true (coalescing pending updates) and rejects invalid extraction paths", async () => {
@@ -151,7 +151,7 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
     await users.flush();
 
     const rec = await users.getRecord("u1");
-    expect(rec?.columns).toEqual({ role: "admin", score: 99 });
+    expect(rec?.keys).toEqual({ role: "admin", score: 99 });
     expect((await users.findOne({ where: { role: "admin", score: 99 } }))?.key).toBe("u1");
 
     // Wrong extracted type fails eagerly with KvdbSchemaError
@@ -180,7 +180,7 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
     const logs = db.schemaTable<{ level: string; msg: string }>("logs", logSchema);
     const ins1 = await logs.insert({ level: "info", msg: "boot" });
     expect(typeof ins1.key).toBe("string");
-    expect(ins1.columns.level).toBe("info");
+    expect(ins1.keys.level).toBe("info");
     expect((await logs.findOneRecord({ where: { level: "info" } }))?.key).toBe(ins1.key);
 
     await expect(logs.insert({ level: "warn", msg: "dup" }, { key: ins1.key })).rejects.toThrow(
@@ -193,7 +193,7 @@ describe("TASK-068~070: Multi-Key Auto-Sync, Path Extraction & insert()", () => 
     );
     const b1 = await blocks.insert({ blockNumber: 1001, chain: "eth", txs: 12 });
     expect(b1.key).toBe(1001);
-    expect(b1.columns.chain).toBe("eth");
+    expect(b1.keys.chain).toBe("eth");
 
     await expect(blocks.insert({ chain: "eth", txs: 5 })).rejects.toThrow(KvdbSchemaError);
     await expect(blocks.insert({ blockNumber: 1001, chain: "eth", txs: 99 })).rejects.toThrow(

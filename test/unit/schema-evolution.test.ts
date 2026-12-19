@@ -121,7 +121,6 @@ describe("Table API: addKey & addIndex", () => {
   it("delegates addKey and addIndex to SchemaTableDriver", async () => {
     let currentSchema: TableSchema = {
       primaryKey: { name: "id", type: "string" },
-      columns: {},
       keys: {},
       indexes: [],
       version: 1,
@@ -140,14 +139,13 @@ describe("Table API: addKey & addIndex", () => {
         currentSchema = {
           ...currentSchema,
           keys: { ...currentSchema.keys, [name]: def },
-          columns: { ...currentSchema.columns, [name]: def },
           version: (currentSchema.version ?? 1) + 1,
         };
       }),
       addIndex: vi.fn(async (index) => {
         currentSchema = {
           ...currentSchema,
-          indexes: [...(currentSchema.indexes ?? []), { ...index, columns: index.columns ?? index.keys ?? [] }],
+          indexes: [...(currentSchema.indexes ?? []), { ...index, keys: index.keys }],
           version: (currentSchema.version ?? 1) + 1,
         };
       }),
@@ -190,7 +188,7 @@ describe("KVDB: alterTable", () => {
     // Create schema table
     const table = db.table("users", {
       schema: {
-        columns: { name: { type: "string" } },
+        keys: { name: { type: "string" } },
       },
     });
 

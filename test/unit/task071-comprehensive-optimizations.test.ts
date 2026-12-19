@@ -58,8 +58,8 @@ describe("Comprehensive Optimizations & Bug Fixes Regression Suite", () => {
     // Upsert without specifying `note` should NOT resurrect "old" from the soft-deleted row
     await users.update("u1", () => ({ role: "guest" }), { upsert: true });
     const rec = await users.getRecord("u1");
-    expect(rec?.columns.role).toBe("guest");
-    expect(rec?.columns.note ?? null).toBeNull();
+    expect(rec?.keys.role).toBe("guest");
+    expect(rec?.keys.note ?? null).toBeNull();
   });
 
   it("validates json column serializability and skips unchanged json column updates", () => {
@@ -170,7 +170,7 @@ describe("Comprehensive Optimizations & Bug Fixes Regression Suite", () => {
     const profiles = db.schemaTable<{ id: string; addr: { city: string } }>("profiles", schema);
     const ins = await profiles.insert({ id: "p1", addr: { city: "Tokyo" } });
     expect(ins.key).toBe("p1");
-    expect(ins.columns.city).toBe("Tokyo");
+    expect(ins.keys.city).toBe("Tokyo");
     await expect(profiles.insert({ id: "p1", addr: { city: "Osaka" } })).rejects.toThrow(
       KvdbConflictError,
     );

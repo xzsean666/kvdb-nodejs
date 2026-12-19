@@ -43,6 +43,7 @@ import {
   schemaTableName,
 } from "../shared/schema-helpers.js";
 import { streamSqlCursor } from "../shared/sql-cursor.js";
+import { purgeRegisteredSqlTables, runWithAsyncSavepoint } from "../shared/sql-driver-utils.js";
 import { PostgresSchemaTable, pgType, pgDefault } from "./postgres-schema-table.js";
 
 
@@ -136,7 +137,6 @@ export class PostgresDriver implements Driver {
   private readonly dialect = new PostgresDialect("value");
   private readonly txContext = new AsyncLocalStorage<PoolClient>();
   private readonly nestedTxChains = new WeakMap<PoolClient, Promise<void>>();
-  private savepointSeq = 0;
 
   constructor(
     private readonly pool: Pool,
@@ -151,27 +151,14 @@ export class PostgresDriver implements Driver {
     return this.txContext.getStore() ?? this.pool;
   }
 
-  private async withSavepoint<T>(client: PoolClient, fn: () => Promise<T>): Promise<T> {
-    const sp = `kvdb_sp_${++this.savepointSeq}`;
-    await client.query(`SAVEPOINT ${sp}`);
-    try {
-      const res = await fn();
-      await client.query(`RELEASE SAVEPOINT ${sp}`);
-      return res;
-    } catch (err) {
-      await client.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
-      await client.query(`RELEASE SAVEPOINT ${sp}`).catch(() => {});
-      throw err;
-    }
-  }
-
   private async runInTransaction<T>(
     fn: (client: PoolClient) => Promise<T>,
     bindContext: boolean,
   ): Promise<T> {
     const existing = this.txContext.getStore();
     if (existing) {
-      const runNested = () => this.withSavepoint(existing, () => fn(existing));
+      const runNested = () =>
+        runWithAsyncSavepoint((sql) => existing.query(sql), "kvdb_sp", () => fn(existing));
       const prevChain = this.nestedTxChains.get(existing) ?? Promise.resolve();
       const nextChain = prevChain.then(runNested, runNested);
       this.nestedTxChains.set(
@@ -539,41 +526,30 @@ export class PostgresDriver implements Driver {
   }
 
   async purgeExpired(): Promise<number> {
-    const result = await this.pool.query(
-      `DELETE FROM "${this.table}" WHERE "expires_at" IS NOT NULL AND "expires_at" <= $1`,
-      [Date.now()],
-    );
-    let total = result.rowCount ?? 0;
-
-    try {
-      const regCheck = await this.pool.query(
-        "SELECT to_regclass('kvdb_schema_registry') AS exists",
-      );
-      if (regCheck.rows[0]?.exists) {
+    return purgeRegisteredSqlTables({
+      mainTable: this.table,
+      deleteFromTable: async (tableName, now) => {
+        const res = await this.pool.query(
+          `DELETE FROM "${tableName}" WHERE "expires_at" IS NOT NULL AND "expires_at" <= $1`,
+          [now],
+        );
+        return res.rowCount ?? 0;
+      },
+      hasRegistry: async () => {
+        const regCheck = await this.pool.query(
+          "SELECT to_regclass('kvdb_schema_registry') AS exists",
+        );
+        return Boolean(regCheck.rows[0]?.exists);
+      },
+      listRegisteredTables: async () => {
         const regRows = await this.pool.query<{ logical_name: string }>(
           "SELECT logical_name FROM kvdb_schema_registry",
         );
-        const now = Date.now();
-        for (const r of regRows.rows) {
-          if (r.logical_name) {
-            const phys = schemaTableName(r.logical_name);
-            try {
-              const res = await this.pool.query(
-                `DELETE FROM "${phys}" WHERE "expires_at" IS NOT NULL AND "expires_at" <= $1`,
-                [now],
-              );
-              total += res.rowCount ?? 0;
-            } catch (err) {
-              if (!isMissingRelationError(err)) throw err;
-            }
-          }
-        }
-      }
-    } catch (err) {
-      if (!isMissingRelationError(err)) throw err;
-    }
-
-    return total;
+        return regRows.rows.map((r) => r.logical_name);
+      },
+      resolvePhysicalName: (logicalName) => schemaTableName(logicalName),
+      isMissingTable: isMissingRelationError,
+    });
   }
 
   async openSchemaTable<Columns extends Record<string, unknown>>(

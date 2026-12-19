@@ -45,10 +45,16 @@ pnpm examples                               # run them all, each in its own proc
 | `19-schema-evolution-migrations.ts` | zero-downtime live schema evolution, default value backfilling, composite indexes, idempotency |
 | `20-cache-stampede-and-swr.ts` | cache stampede (thundering herd) request collapsing, stale-while-revalidate (SWR), tiered caching |
 | `21-practical-plugins-encryption-metrics.ts` | production plugins: execution latency metrics & transparent sensitive field encryption |
+| `22-auto-batch-coalescing.ts` | micro-batch write coalescing, RYW overlay, and adaptive flushing |
+| `23-reliable-task-queue.ts` | persistent task queue, Worker concurrency, backoff retries, and dead-letter recovery |
+| `24-query-cache-and-invalidation.ts` | query cache epoch invalidation across KV and schema tables |
+| `25-redis-kv-and-cache.ts` | Redis driver, TTL, Lua fast-paths, and cache store usage |
+| `26-mysql-kv-and-multikey.ts` | MySQL driver, KV CRUD, Multi-Key schema tables, and atomic row locks |
+| `27-production-dx-ergonomics.ts` | `KVDB.open`, `await using`, `defineSchema`, `insert()`, `getOrSet`, `paginate`, and typed errors |
 
-## Database-backed examples (PostgreSQL & MongoDB)
+## Database-backed examples (PostgreSQL, MongoDB, Redis & MySQL)
 
-`07` and `17` connect to real database servers when credentials are provided in the environment or `.env.test`, and cleanly skip otherwise:
+`07`, `17`, `25`, and `26` connect to real database servers when credentials are provided in the environment or `.env.test`, and cleanly skip otherwise:
 
 ```bash
 # PostgreSQL example
@@ -56,4 +62,10 @@ PG_DATABASE_URL=postgres://user:pass@host:5432/db pnpm example examples/07-postg
 
 # MongoDB example
 MONGO_URL=mongodb://localhost:27017/test pnpm example examples/17-mongodb.ts
+
+# Redis example
+REDIS_URL=redis://localhost:6379 pnpm example examples/25-redis-kv-and-cache.ts
+
+# MySQL example
+MYSQL_URL=mysql://root:pass@localhost:3306/db pnpm example examples/26-mysql-kv-and-multikey.ts
 ```

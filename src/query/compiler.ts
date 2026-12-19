@@ -10,6 +10,9 @@ import type { CompareOp, FieldPath, QueryNode, SortSpec, SortValueType } from ".
 import type { JsonValue } from "../types/json.js";
 import { KvdbQueryError } from "../core/errors.js";
 
+const MAX_LIKE_PATTERN_LENGTH = 1024;
+const MAX_LIKE_WILDCARD_SEGMENTS = 12;
+
 /** Escape LIKE wildcards (`escapeChar`, `%`, `_`) so text matches literally with `ESCAPE '<escapeChar>'`. */
 export function escapeSqlLike(prefix: string, escapeChar = "\\"): string {
   const escapedChar = escapeChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -205,8 +208,17 @@ function compileCompare(
     const textLeft = dialect.scalarAt(path, "");
     const strGuard = dialect.isString ? `${dialect.isString(path)} AND ` : "";
     if (op === "$like") {
-      if (value.length > 1024) {
-        throw new KvdbQueryError(`$like pattern exceeds maximum length of 1024 characters at "${path.source}"`);
+      if (value.length > MAX_LIKE_PATTERN_LENGTH) {
+        throw new KvdbQueryError(
+          `$like pattern exceeds maximum length of ${MAX_LIKE_PATTERN_LENGTH} characters at "${path.source}"`,
+        );
+      }
+      const collapsed = value.replace(/%+/g, "%");
+      const wildcardCount = (collapsed.match(/%/g) ?? []).length;
+      if (wildcardCount > MAX_LIKE_WILDCARD_SEGMENTS) {
+        throw new KvdbQueryError(
+          `$like pattern exceeds maximum of ${MAX_LIKE_WILDCARD_SEGMENTS} '%' wildcard segments at "${path.source}"`,
+        );
       }
       return `(${strGuard}${textLeft} LIKE ${bind(dialect, params, value)})`;
     }

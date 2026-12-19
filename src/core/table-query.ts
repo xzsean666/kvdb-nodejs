@@ -19,8 +19,6 @@ export interface FindQuery {
   where?: Record<string, unknown>;
   /** Schema tables may explicitly target indexed secondary keys alongside `value` JSON. */
   keys?: Record<string, unknown>;
-  /** Backward-compatible alias for `keys`. */
-  columns?: Record<string, unknown>;
   limit?: number;
   offset?: number;
   sort?: { path: string; direction?: "asc" | "desc"; type?: SortValueType }[];
@@ -81,26 +79,22 @@ export function withSoftDeleteSelect(
 function mergeSchemaWhere(query: FindQuery): Record<string, unknown> {
   const isPlain = (v: unknown): v is Record<string, unknown> =>
     Boolean(v && typeof v === "object" && !Array.isArray(v));
-  const whereCols = isPlain(query.where?.columns) ? query.where!.columns : undefined;
   const whereKeys = isPlain(query.where?.keys) ? query.where!.keys : undefined;
   const explicitKeyFilter =
-    query.columns || query.keys || whereCols || whereKeys
+    query.keys || whereKeys
       ? {
-          ...(whereCols ?? {}),
           ...(whereKeys ?? {}),
-          ...(query.columns ?? {}),
           ...(query.keys ?? {}),
         }
       : undefined;
-  const { columns: _wc, keys: _wk, ...restWhere } = query.where ?? {};
+  const { keys: _wk, ...restWhere } = query.where ?? {};
   return {
     ...restWhere,
     ...(explicitKeyFilter
       ? { keys: explicitKeyFilter }
-      : {
-          ...(query.where?.columns !== undefined ? { columns: query.where.columns } : {}),
-          ...(query.where?.keys !== undefined ? { keys: query.where.keys } : {}),
-        }),
+      : query.where?.keys !== undefined
+        ? { keys: query.where.keys }
+        : {}),
   };
 }
 

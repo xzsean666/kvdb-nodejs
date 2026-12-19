@@ -57,7 +57,7 @@ describe("TASK-042 P0 Security & Concurrency Hardening", () => {
     };
 
     expect(() =>
-      parseSchemaWhere({ columns: { "meta.__proto__": "evil" } }, schema),
+      parseSchemaWhere({ keys: { "meta.__proto__": "evil" } }, schema),
     ).toThrow(KvdbQueryError);
 
     expect(() =>

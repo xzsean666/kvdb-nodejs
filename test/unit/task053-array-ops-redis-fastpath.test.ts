@@ -55,11 +55,11 @@ describe("TASK-053: $all / $size Array Operators & Redis Native Fast-Paths", () 
       },
       autoBatch: false,
     });
-    await tagged.set("d1", { title: "Doc 1" }, { columns: { labels: ["prod", "v2"] } });
-    await tagged.set("d2", { title: "Doc 2" }, { columns: { labels: ["dev"] } });
+    await tagged.set("d1", { title: "Doc 1" }, { keys: { labels: ["prod", "v2"] } });
+    await tagged.set("d2", { title: "Doc 2" }, { keys: { labels: ["dev"] } });
 
     const matchedSchema = await tagged.find({
-      columns: { labels: { $size: 2, $all: ["v2", "prod"] } },
+      keys: { labels: { $size: 2, $all: ["v2", "prod"] } },
     });
     expect(matchedSchema.map((r) => r.key)).toEqual(["d1"]);
   });

@@ -4,11 +4,9 @@ import type { JsonValue } from "../types/json.js";
 import { KvdbError, KvdbQueryError } from "./errors.js";
 import { serializeFast, deserialize } from "./serializer.js";
 
-export interface SetOptions<Columns = Record<string, unknown>> {
+export interface SetOptions<Keys = Record<string, unknown>> {
   ttlMs?: number;
-  /** Compatibility alias for `keys` (prefer `keys` in new code). */
-  columns?: Partial<Columns> | Record<string, unknown>;
-  keys?: Partial<Columns> | Record<string, unknown>;
+  keys?: Partial<Keys> | Record<string, unknown>;
   /** Skip populating point cache for large/ephemeral entries (e.g. blob chunks). */
   skipCache?: boolean;
   /**

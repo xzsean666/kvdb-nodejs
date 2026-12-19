@@ -38,7 +38,12 @@ import {
   schemasEqual,
 } from "../../core/table-schema.js";
 import { safeIndexName, schemaTableName } from "../shared/schema-helpers.js";
-import { MongoSchemaTable, type SchemaDocument } from "./mongo-schema-table.js";
+import {
+  MongoSchemaTable,
+  createMongoIndexSafe,
+  mongoErrorCode,
+  type SchemaDocument,
+} from "./mongo-schema-table.js";
 
 const PROVIDER: ProviderName = "mongodb";
 
@@ -483,55 +488,90 @@ export class MongoDriver implements Driver {
     const collName = schemaTableName(name);
     const collection = this.db.collection<SchemaDocument>(collName);
 
+    let resolvedSchema: TableSchema<Columns> = resolved;
     if (!existing) {
+      const convergeFromRegistry = async (): Promise<TableSchema<Columns> | null> => {
+        const latest = await registry.findOne({ _id: name });
+        if (!latest) return null;
+        const latestSchema = JSON.parse(latest.schema_json) as TableSchema<Columns>;
+        if (schema && !schemasEqual(latestSchema, schema)) {
+          throw new KvdbConfigError(`Schema conflict for table ${name}`);
+        }
+        return latestSchema;
+      };
+
+      const runIndexSafe = async (
+        spec: Record<string, 1 | -1>,
+        options: { name: string; unique?: boolean },
+      ): Promise<boolean> => {
+        try {
+          await createMongoIndexSafe(collection, spec, options);
+          return true;
+        } catch (err: unknown) {
+          const code = mongoErrorCode(err);
+          if (code === 85 || code === 86) {
+            const converged = await convergeFromRegistry();
+            if (converged) {
+              resolvedSchema = converged;
+              return false;
+            }
+          }
+          throw err;
+        }
+      };
+
       // Create indexes before registering so a failing index leaves no half-initialized entry.
+      let shouldRegister = true;
       for (const [column, definition] of Object.entries(norm.keys)) {
-        if (definition.index) {
+        if (definition.index && shouldRegister) {
           const idxOpts = typeof definition.index === "object" ? definition.index : {};
           const idxName = safeIndexName(idxOpts.name ?? `${collName}_${column}_idx`);
-          await collection.createIndex(
+          shouldRegister = await runIndexSafe(
             { [column]: 1 },
-            {
-              unique: Boolean(idxOpts.unique),
-              name: idxName,
-            },
+            { unique: Boolean(idxOpts.unique), name: idxName },
           );
         }
       }
 
       for (const index of norm.indexes) {
+        if (!shouldRegister) break;
         const idxName = safeIndexName(index.name ?? `${collName}_${index.keys.join("_")}_idx`);
-        const indexSpec = Object.fromEntries(index.keys.map((k) => [k, 1]));
-        await collection.createIndex(
-          indexSpec,
-          {
-            unique: Boolean(index.unique),
-            name: idxName,
-          },
+        const indexSpec = Object.fromEntries(index.keys.map((k) => [k, 1 as const]));
+        shouldRegister = await runIndexSafe(indexSpec, {
+          unique: Boolean(index.unique),
+          name: idxName,
+        });
+      }
+
+      if (shouldRegister) {
+        shouldRegister = await runIndexSafe(
+          { expiresAt: 1 },
+          { name: safeIndexName(`${collName}_expiresAt_idx`) },
         );
       }
 
-      await collection.createIndex(
-        { expiresAt: 1 },
-        { name: safeIndexName(`${collName}_expiresAt_idx`) },
-      );
-
-      await registry.updateOne(
-        { _id: name },
-        { $setOnInsert: { schema_json: JSON.stringify(resolved) } },
-        { upsert: true },
-      );
-      const afterInsert = await registry.findOne({ _id: name });
-      if (
-        afterInsert &&
-        schema &&
-        !schemasEqual(JSON.parse(afterInsert.schema_json) as TableSchema, schema)
-      ) {
-        throw new KvdbConfigError(`Schema conflict for table ${name}`);
+      if (shouldRegister) {
+        try {
+          await registry.updateOne(
+            { _id: name },
+            { $setOnInsert: { schema_json: JSON.stringify(resolvedSchema) } },
+            { upsert: true },
+          );
+        } catch (err: unknown) {
+          if (mongoErrorCode(err) !== 11000) throw err;
+        }
+        const afterInsert = await registry.findOne({ _id: name });
+        if (afterInsert) {
+          const registeredSchema = JSON.parse(afterInsert.schema_json) as TableSchema<Columns>;
+          if (schema && !schemasEqual(registeredSchema, schema)) {
+            throw new KvdbConfigError(`Schema conflict for table ${name}`);
+          }
+          resolvedSchema = registeredSchema;
+        }
       }
     }
 
-    return new MongoSchemaTable(collection, registry, collName, name, resolved, this.txContext);
+    return new MongoSchemaTable(collection, registry, collName, name, resolvedSchema, this.txContext);
   }
 
   async dropSchemaTable(name: string): Promise<void> {

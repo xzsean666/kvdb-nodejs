@@ -7,6 +7,8 @@ import type { RateLimiterOptions, RateLimitResult } from "./types.js";
 const DEFAULT_LIMITER_TABLE = "_kvdb_rate_limits";
 const MAX_CONTENTION_RETRIES = 5;
 
+const RATE_LIMITED = Symbol("kvdb.rateLimiter.limited");
+
 export class RateLimiter {
   private readonly table: Table<number>;
   readonly options: Readonly<RateLimiterOptions>;
@@ -85,7 +87,7 @@ export class RateLimiter {
             const candidate = this.buildResult(attemptNow, attemptCurWindow, prevVal, next);
             if (!candidate.allowed) {
               rejectedResult = candidate;
-              throw new Error("__KVDB_RATE_LIMITED__");
+              throw RATE_LIMITED;
             }
             return next;
           },
@@ -93,8 +95,7 @@ export class RateLimiter {
         );
         return this.buildResult(attemptNow, attemptCurWindow, prevVal, curVal);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : undefined;
-        if (msg === "__KVDB_RATE_LIMITED__" && rejectedResult) {
+        if (err === RATE_LIMITED && rejectedResult) {
           return rejectedResult;
         }
         const isContention =

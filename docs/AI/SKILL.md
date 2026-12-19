@@ -5,7 +5,7 @@ description: "Node.js (>=22.13/24/26) multi-driver KV + Multi-Key physical index
 
 # kvdb-sdk AI Skill & Verified Integration Guide
 
-> 所有 API 签名均已对照 `src/` 源码核实，专供 AI 编程助手与开发者快速、零幻觉地接入或维护 `kvdb-sdk`（当前版本 `0.2.0`，源码路径 `/ssd0/git/kvdb-nodejs`，托管账号 `xzsean666`）。
+> 所有 API 签名均已对照 `src/` 源码核实，专供 AI 编程助手与开发者快速、零幻觉地接入或维护 `kvdb-sdk`（当前版本 `1.0.0`，源码路径 `/ssd0/git/kvdb-nodejs`，托管账号 `xzsean666`）。
 
 ---
 
@@ -111,7 +111,7 @@ const inserted = await tokens.insert({
   meta: { chain: "ethereum", isL2: false },
   holders: 5_000_000,
 });
-// inserted: { key: "0x1111", value: ..., columns: { symbol: "ETH", chain: "ethereum", isL2: false, holders: 5000000 } }
+// inserted: { key: "0x1111", value: ..., keys: { symbol: "ETH", chain: "ethereum", isL2: false, holders: 5000000 } }
 
 // 2. 标准 set（无对象重载！）：未传 options.keys 时自动从 value 提取同步；显式 options.keys 永远优先
 await tokens.set("0x2222", {
@@ -156,7 +156,7 @@ await t.setIfAbsent(key, value, options?); // 返回 boolean
 await t.setMany([{ key, value, ttlMs?, keys?, autoSyncKeys? }]);
 await t.update(key, patchOrFn, { upsert?, default?, ttlMs?, keys?, autoSyncKeys? });
 await t.patch(key, partialObj, options?); // 对象浅合并
-await t.updateRecord(key, (current) => ({ value?, keys?, ttlMs? })); // 返回 { value, keys, columns }
+await t.updateRecord(key, (current) => ({ value?, keys?, ttlMs?, autoSyncKeys? })); // 返回 { value, keys }
 await t.updateMany([{ key, patch, options? }], { concurrency? });
 await t.updateWhere(where, (curr, key) => nextVal, { limit?, batchSize?, keys?, includeDeleted? });
 await t.increment(key, amount = 1, { path?, ttlMs?, default? });
@@ -315,8 +315,8 @@ try {
 ## 8. 高频踩坑清单（AI 生成代码前必查）
 
 1. **`table.set` 没有单对象重载**：写 `table.set(key, value, { keys })`，或用 `table.insert(value)`。
-2. **`updateRecord` 回调签名**：接收 `{ value, keys, columns, expiresAt? } | undefined`，返回 `{ value?, keys?, ttlMs? }`（`columns` 仅为兼容别名，新代码统一用 **`keys`**）。
-3. **统一术语约定**：全文与新代码统一使用 **`keys`**（`schema.keys`、`set(..., { keys })`、`record.keys`、`where: { keys: ..., value: ... }`、`KeyDefinition`、`validateMultiKeySchema`、`validateKeyValues`）。
+2. **`updateRecord` 回调签名**：接收 `{ value, keys, expiresAt? } | undefined`，返回 `{ value?, keys?, ttlMs?, autoSyncKeys? }`（v1.0.0 已移除 `columns` 兼容别名）。
+3. **统一术语约定**：v1.0.0 全面统一使用 **`keys`**（`schema.keys`、`set(..., { keys })`、`record.keys`、`insert().keys`、`where: { keys: ..., value: ... }`、`KeyDefinition`、`validateMultiKeySchema`、`validateKeyValues`）。
 4. **`Queue` API 命名**：入队是 `push()` 不是 `add()`；载荷字段是 `job.payload` 不是 `job.data`；`priority` **越小越优先**。
 5. **`Cache.wrap` 第三参数**：必须是 `{ ttlMs, refreshThreshold? }` 对象；`MemoryStore` 只收 `{ max }`。
 6. **动态加非空列**：`addKey` 设 `nullable: false` 时必须带 `default`。
