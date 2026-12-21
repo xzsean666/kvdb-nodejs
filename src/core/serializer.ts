@@ -84,6 +84,21 @@ function formatPath(pathStack: (string | number)[]): string {
   return str;
 }
 
+function isDisallowedBuiltin(object: object): boolean {
+  return (
+    object instanceof Map ||
+    object instanceof Set ||
+    object instanceof RegExp ||
+    object instanceof Error ||
+    object instanceof WeakMap ||
+    object instanceof WeakSet ||
+    object instanceof Promise ||
+    object instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== "undefined" && object instanceof SharedArrayBuffer) ||
+    ArrayBuffer.isView(object)
+  );
+}
+
 function canonicalize(
   value: unknown,
   seen: WeakSet<object>,
@@ -154,7 +169,16 @@ function canonicalize(
       return canonicalize(object.valueOf(), seen, pathStack, canonical);
     }
 
-    // Respect a custom toJSON (Date, Buffer, etc.) before rejecting non-plain built-ins.
+    // Reject non-JSON built-in objects (including Buffer and TypedArrays) that would
+    // otherwise silently collapse to "{}" or lose binary type fidelity when stored as JSON text.
+    if (isDisallowedBuiltin(object)) {
+      const typeName = object.constructor?.name || "NonPlainObject";
+      throw new KvdbSerializationError(
+        `${typeName} is not JSON-serializable at ${formatPath(pathStack)}; convert it to a JSON value first`,
+      );
+    }
+
+    // Respect a custom toJSON (Date, etc.) for plain/custom objects.
     const maybeToJson = (object as { toJSON?: () => unknown }).toJSON;
     if (typeof maybeToJson === "function") {
       pathStack.push("toJSON()");
@@ -169,26 +193,6 @@ function canonicalize(
       } finally {
         pathStack.pop();
       }
-    }
-
-    // Reject non-JSON built-in objects that would otherwise silently collapse to "{}"
-    // or lose type/data fidelity when stored as JSON text.
-    if (
-      object instanceof Map ||
-      object instanceof Set ||
-      object instanceof RegExp ||
-      object instanceof Error ||
-      object instanceof WeakMap ||
-      object instanceof WeakSet ||
-      object instanceof Promise ||
-      object instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer !== "undefined" && object instanceof SharedArrayBuffer) ||
-      ArrayBuffer.isView(object)
-    ) {
-      const typeName = object.constructor?.name || "NonPlainObject";
-      throw new KvdbSerializationError(
-        `${typeName} is not JSON-serializable at ${formatPath(pathStack)}; convert it to a JSON value first`,
-      );
     }
 
     const keys = Object.keys(object as Record<string, unknown>);
@@ -224,11 +228,16 @@ function resolveSerializableProperty(
   canonical: boolean,
 ): string | undefined {
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    if (isDisallowedBuiltin(value)) {
+      const typeName = value.constructor?.name || "NonPlainObject";
+      throw new KvdbSerializationError(
+        `${typeName} is not JSON-serializable at ${formatPath(pathStack)}; convert it to a JSON value first`,
+      );
+    }
     const maybeToJson = (value as { toJSON?: () => unknown }).toJSON;
     if (typeof maybeToJson === "function") {
       if (seen.has(value)) {
-        const path = pathStack.length > 0 ? pathStack.join(".") : "<root>";
-        throw new KvdbSerializationError(`Circular reference detected at "${path}"`);
+        throw new KvdbSerializationError(`Circular reference detected at ${formatPath(pathStack)}`);
       }
       seen.add(value);
       pathStack.push("toJSON()");

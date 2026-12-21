@@ -577,16 +577,16 @@ export class PostgresSchemaTable<Columns extends Record<string, unknown>>
     return Number(result.rows[0]?.count ?? 0);
   }
 
-  async countByColumn(columnName: string): Promise<Record<string, number>> {
-    if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
-      throw new KvdbConfigError(`Unknown key: ${columnName}`);
+  async countByKey(keyName: string): Promise<Record<string, number>> {
+    if (keyName !== this.pkName && !Object.hasOwn(this.secondaryKeys, keyName)) {
+      throw new KvdbConfigError(`Unknown key: ${keyName}`);
     }
     const colType =
-      columnName === this.pkName
+      keyName === this.pkName
         ? (this.schema.primaryKey?.type ?? "string")
-        : this.secondaryKeys[columnName]?.type;
+        : this.secondaryKeys[keyName]?.type;
     const result = await this.queryable.query<{ k: unknown; count: string | number }>(
-      `SELECT "${columnName}" AS k, COUNT(*) AS count FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $1) GROUP BY "${columnName}"`,
+      `SELECT "${keyName}" AS k, COUNT(*) AS count FROM "${this.table}" WHERE ("expires_at" IS NULL OR "expires_at" > $1) GROUP BY "${keyName}"`,
       [Date.now()],
     );
     const counts: Record<string, number> = {};

@@ -4,6 +4,7 @@
 // matching. Errors are explicit — thrown at the boundary where the problem is
 // detected, never swallowed.
 
+/** Coarse-grained error category attached to every {@link KvdbError}. */
 export type KvdbErrorCode =
   | "CONNECTION"
   | "QUERY"
@@ -11,6 +12,7 @@ export type KvdbErrorCode =
   | "UNSUPPORTED"
   | "CONFIG";
 
+/** Fine-grained error code for precise programmatic branching via {@link isKvdbError}. */
 export type KvdbDetailCode =
   | KvdbErrorCode
   | "NOT_FOUND"
@@ -25,6 +27,7 @@ export type KvdbDetailCode =
   | "MIGRATION"
   | "VALIDATION";
 
+/** Base error class for all errors thrown by `kvdb-sdk`. */
 export class KvdbError extends Error {
   readonly code: KvdbErrorCode;
   readonly detailCode: KvdbDetailCode;
@@ -41,6 +44,7 @@ export class KvdbError extends Error {
   }
 }
 
+/** Connection, closed-instance, or backend transport failure (`code: "CONNECTION"`). */
 export class KvdbConnectionError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown; detailCode?: KvdbDetailCode }) {
     super("CONNECTION", message, options);
@@ -48,6 +52,7 @@ export class KvdbConnectionError extends KvdbError {
   }
 }
 
+/** Query compilation, operator, or execution failure (`code: "QUERY"`). */
 export class KvdbQueryError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown; detailCode?: KvdbDetailCode }) {
     super("QUERY", message, options);
@@ -55,6 +60,7 @@ export class KvdbQueryError extends KvdbError {
   }
 }
 
+/** JSON serialization or deserialization failure (`code: "SERIALIZATION"`). */
 export class KvdbSerializationError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("SERIALIZATION", message, options);
@@ -62,6 +68,7 @@ export class KvdbSerializationError extends KvdbError {
   }
 }
 
+/** Feature not supported by the active database driver (`code: "UNSUPPORTED"`). */
 export class KvdbUnsupportedError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("UNSUPPORTED", message, options);
@@ -69,6 +76,7 @@ export class KvdbUnsupportedError extends KvdbError {
   }
 }
 
+/** Invalid SDK, driver, URL, or option configuration (`code: "CONFIG"`). */
 export class KvdbConfigError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown; detailCode?: KvdbDetailCode }) {
     super("CONFIG", message, options);
@@ -76,6 +84,7 @@ export class KvdbConfigError extends KvdbError {
   }
 }
 
+/** Multi-Key schema validation or missing schema table error (`detailCode: "SCHEMA"`). */
 export class KvdbSchemaError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("CONFIG", message, { ...options, detailCode: "SCHEMA" });
@@ -83,6 +92,7 @@ export class KvdbSchemaError extends KvdbError {
   }
 }
 
+/** Schema evolution / migration failure (`detailCode: "MIGRATION"`). */
 export class KvdbMigrationError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("CONFIG", message, { ...options, detailCode: "MIGRATION" });
@@ -90,6 +100,7 @@ export class KvdbMigrationError extends KvdbError {
   }
 }
 
+/** Task queue or worker lifecycle error (`detailCode: "QUEUE"`). */
 export class KvdbQueueError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("QUERY", message, { ...options, detailCode: "QUEUE" });
@@ -97,6 +108,7 @@ export class KvdbQueueError extends KvdbError {
   }
 }
 
+/** Distributed lock acquisition or lease error (`detailCode: "LOCK"`). */
 export class KvdbLockError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("QUERY", message, { ...options, detailCode: "LOCK" });
@@ -104,6 +116,7 @@ export class KvdbLockError extends KvdbError {
   }
 }
 
+/** Rate limiter validation or contention error (`detailCode: "RATE_LIMIT"`). */
 export class KvdbRateLimitError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("QUERY", message, { ...options, detailCode: "RATE_LIMIT" });
@@ -111,6 +124,7 @@ export class KvdbRateLimitError extends KvdbError {
   }
 }
 
+/** Idempotency lease, fingerprint, or timeout error (`detailCode: "IDEMPOTENCY"`). */
 export class KvdbIdempotencyError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("QUERY", message, { ...options, detailCode: "IDEMPOTENCY" });
@@ -118,6 +132,7 @@ export class KvdbIdempotencyError extends KvdbError {
   }
 }
 
+/** Missing record error thrown by `getOrThrow()` (`detailCode: "NOT_FOUND"`). */
 export class KvdbNotFoundError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("QUERY", message, { ...options, detailCode: "NOT_FOUND" });
@@ -125,6 +140,7 @@ export class KvdbNotFoundError extends KvdbError {
   }
 }
 
+/** Primary-key or unique-constraint conflict error (`detailCode: "CONFLICT"`). */
 export class KvdbConflictError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("QUERY", message, { ...options, detailCode: "CONFLICT" });
@@ -132,6 +148,7 @@ export class KvdbConflictError extends KvdbError {
   }
 }
 
+/** Operation or connection timeout error (`detailCode: "TIMEOUT"`). */
 export class KvdbTimeoutError extends KvdbError {
   constructor(message: string, options?: { cause?: unknown }) {
     super("CONNECTION", message, { ...options, detailCode: "TIMEOUT" });

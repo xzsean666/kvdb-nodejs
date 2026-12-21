@@ -713,7 +713,7 @@ class SqliteDriver implements Driver {
     return this.database;
   }
 
-  dropSchemaTable(name: string): MaybePromise<void> {
+  dropSchemaTable(name: string): MaybePromise<boolean> {
     return this.withTxIsolation(() => {
       const physical = schemaTableName(name);
       for (const tbl of this.schemaTables) {
@@ -722,16 +722,23 @@ class SqliteDriver implements Driver {
           this.schemaTables.delete(tbl);
         }
       }
+      const tableExisted = withStatement(
+        this.database,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (stmt) => Boolean(stmt.get(physical)),
+      );
       this.database.exec(`DROP TABLE IF EXISTS ${quoteIdent(physical)}`);
+      let registryDeleted = false;
       try {
-        withStatement(
+        registryDeleted = withStatement(
           this.database,
           "DELETE FROM kvdb_schema_registry WHERE logical_name = ?",
-          (stmt) => stmt.run(name),
+          (stmt) => Number(stmt.run(name).changes) > 0,
         );
       } catch (err) {
         if (!isSqliteMissingTableError(err)) throw err;
       }
+      return tableExisted || registryDeleted;
     });
   }
 

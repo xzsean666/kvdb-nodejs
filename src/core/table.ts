@@ -38,7 +38,7 @@ import {
   type PaginatedResult, type PaginateQuery, type TableDxHost,
 } from "./table-dx.js";
 import {
-  runCount, runCountByColumn, runExists, runExplain, runFind, runFindCursor, runFindRecords,
+  runCount, runCountByKey, runExists, runExplain, runFind, runFindCursor, runFindRecords,
   runFindRecordsCursor, runGet, runGetBy, runGetByPrefix, runGetMany, runGetRecord,
   type TableReadHost,
 } from "./table-read.js";
@@ -601,9 +601,9 @@ export class Table<
     return runCount(this.readHost, query);
   }
 
-  /** Native GROUP BY count aggregation for a physical schema column (single query). */
-  async countByColumn(columnName: string): Promise<Record<string, number> | undefined> {
-    return runCountByColumn(this.readHost, columnName);
+  /** Native GROUP BY count aggregation for a physical schema key (single query). */
+  async countByKey(keyName: string): Promise<Record<string, number> | undefined> {
+    return runCountByKey(this.readHost, keyName);
   }
 
   async findRecords(query: FindQuery = {}): Promise<PhysicalRecord<Columns, Value>[]> {

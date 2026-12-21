@@ -660,14 +660,25 @@ export class PostgresDriver implements Driver {
     return this.pool;
   }
 
-  async dropSchemaTable(name: string): Promise<void> {
+  async dropSchemaTable(name: string): Promise<boolean> {
     const physical = schemaTableName(name);
+    const existsRes = await this.pool.query<{ oid: string | null }>(
+      "SELECT to_regclass($1) AS oid",
+      [`"${physical}"`],
+    );
+    const tableExisted = existsRes.rows[0]?.oid != null;
     await this.pool.query(`DROP TABLE IF EXISTS "${physical}" CASCADE`);
+    let registryDeleted = false;
     try {
-      await this.pool.query("DELETE FROM kvdb_schema_registry WHERE logical_name = $1", [name]);
+      const delRes = await this.pool.query(
+        "DELETE FROM kvdb_schema_registry WHERE logical_name = $1",
+        [name],
+      );
+      registryDeleted = (delRes.rowCount ?? 0) > 0;
     } catch (err) {
       if (!isMissingRelationError(err)) throw err;
     }
+    return tableExisted || registryDeleted;
   }
 
   async close(): Promise<void> {

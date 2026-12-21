@@ -625,19 +625,23 @@ export class MongoDriver implements Driver {
     return new MongoSchemaTable(collection, registry, collName, name, resolvedSchema, this.txContext);
   }
 
-  async dropSchemaTable(name: string): Promise<void> {
+  async dropSchemaTable(name: string): Promise<boolean> {
     const collName = schemaTableName(name);
+    let droppedCollection = false;
     try {
-      await this.db.collection(collName).drop();
+      droppedCollection = await this.db.collection(collName).drop();
     } catch (err) {
       if (!isNamespaceNotFoundError(err)) throw err;
     }
+    let registryDeleted = false;
     try {
       const registry = this.db.collection<{ _id: string; schema_json: string }>("kvdb_schema_registry");
-      await registry.deleteOne({ _id: name });
+      const res = await registry.deleteOne({ _id: name });
+      registryDeleted = res.deletedCount > 0;
     } catch (err) {
       if (!isNamespaceNotFoundError(err)) throw err;
     }
+    return droppedCollection || registryDeleted;
   }
 
   async close(): Promise<void> {

@@ -605,14 +605,14 @@ export async function runCount<Value>(
   }
 }
 
-export async function runCountByColumn<Value>(
+export async function runCountByKey<Value>(
   host: TableReadHost<Value>,
-  columnName: string,
+  keyName: string,
 ): Promise<Record<string, number> | undefined> {
   await host.flushPendingBatchIfAny();
   const schema = await host.schemaDriver();
-  if (!schema?.countByColumn) return undefined;
-  return schema.countByColumn(columnName);
+  if (!schema?.countByKey) return undefined;
+  return schema.countByKey(keyName);
 }
 
 export async function runFindRecords<Value, Columns extends Record<string, unknown>>(

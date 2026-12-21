@@ -20,7 +20,7 @@ import { HookRuntime } from "../plugins/runtime.js";
 import type { Plugin } from "../plugins/types.js";
 import { AutoIndexManager } from "./auto-index.js";
 import type { JsonValue } from "../types/json.js";
-import { KvdbConfigError, KvdbConnectionError, KvdbUnsupportedError } from "./errors.js";
+import { KvdbConfigError, KvdbConnectionError, KvdbSchemaError, KvdbUnsupportedError } from "./errors.js";
 import type {
   TableSchema,
   MultiKeySchema,
@@ -335,11 +335,21 @@ export class KVDB {
         try {
           const opened = await driver.openSchemaTable(effectiveSchemaName, undefined);
           discoveredSchema = opened?.schema;
-        } catch {
-          // Not yet registered as a schema table; fall back to opening normally so Table.addKey throws a clear error
+        } catch (err) {
+          if (!(err instanceof KvdbSchemaError)) {
+            const msg = err instanceof Error ? err.message.toLowerCase() : "";
+            if (!msg.includes("does not exist") && !msg.includes("not found") && !msg.includes("not registered")) {
+              throw err;
+            }
+          }
         }
       }
-      tbl = this.table(namespace, discoveredSchema ? { schema: discoveredSchema } : {});
+      if (!discoveredSchema) {
+        throw new KvdbSchemaError(
+          `Cannot alter table "${namespace}": schema table does not exist or driver does not support physical schema tables`,
+        );
+      }
+      tbl = this.table(namespace, { schema: discoveredSchema });
     }
     for (const [name, def] of Object.entries(options.addKeys ?? {})) {
       await tbl.addKey(name, def);
@@ -499,7 +509,7 @@ export class KVDB {
     }
     const driver = await this.getDriver();
     const dropped = driver.dropSchemaTable
-      ? (await driver.dropSchemaTable(effectiveName), true)
+      ? await driver.dropSchemaTable(effectiveName)
       : false;
     if (dropped && table) {
       this.tableCache.delete(name);

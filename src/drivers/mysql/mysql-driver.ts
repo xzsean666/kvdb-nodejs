@@ -717,14 +717,25 @@ export class MysqlDriver implements Driver {
     }
   }
 
-  async dropSchemaTable(name: string): Promise<void> {
+  async dropSchemaTable(name: string): Promise<boolean> {
     const physical = sharedSchemaTableName(name, 36);
+    const [existingRows] = await this.pool.query<RowDataPacket[]>(
+      "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ? LIMIT 1",
+      [physical],
+    );
+    const tableExisted = existingRows.length > 0;
     await this.pool.query(`DROP TABLE IF EXISTS \`${physical}\``);
+    let registryDeleted = false;
     try {
-      await this.pool.query(`DELETE FROM \`kvdb_schema_registry\` WHERE \`logical_name\` = ?`, [name]);
+      const [delRes] = await this.pool.query<ResultSetHeader>(
+        `DELETE FROM \`kvdb_schema_registry\` WHERE \`logical_name\` = ?`,
+        [name],
+      );
+      registryDeleted = delRes.affectedRows > 0;
     } catch (err) {
       if (!isTableMissingError(err)) throw err;
     }
+    return tableExisted || registryDeleted;
   }
 
   raw(): Pool {

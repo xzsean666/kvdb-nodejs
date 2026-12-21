@@ -34,6 +34,29 @@ export function scheduleJobPrefix(encodedQueueName: string, scheduleName: string
   return `sched:${encodedQueueName}::${encodeURIComponent(scheduleName)}:`;
 }
 
+async function cancelQueuedScheduleJobs<Payload, Result>(
+  host: QueueScheduleHost<Payload, Result>,
+  name: string,
+  excludeToken?: string,
+): Promise<void> {
+  const schedPrefix = scheduleJobPrefix(host.encodedQueueName, name);
+  const keepPrefix = excludeToken ? `${schedPrefix}${excludeToken}:` : undefined;
+  const keysToDelete: Array<string | number> = [];
+  for await (const rec of host.table.findRecordsCursor({
+    where: { state: { $in: ["delayed", "waiting"] } },
+    select: ["_id"],
+  })) {
+    const keyStr = String(rec.key);
+    if (keyStr.startsWith(schedPrefix) && (!keepPrefix || !keyStr.startsWith(keepPrefix))) {
+      keysToDelete.push(rec.key);
+    }
+  }
+  const CANCEL_CHUNK_SIZE = 200;
+  for (let i = 0; i < keysToDelete.length; i += CANCEL_CHUNK_SIZE) {
+    await host.table.deleteMany(keysToDelete.slice(i, i + CANCEL_CHUNK_SIZE));
+  }
+}
+
 export function getScheduleTable<Payload, Result>(
   host: QueueScheduleHost<Payload, Result>,
 ): Table<StoredSchedule<Payload>> {
@@ -107,9 +130,10 @@ export async function schedule<Payload, Result>(
   const schedKey = scheduleKey(host.encodedQueueName, name);
   await scheduleTable.set(schedKey, scheduledJob);
 
-  // Enqueue the delayed job with deterministic jobId to prevent duplicates.
+  // Enqueue the delayed job with deterministic token-scoped jobId to prevent duplicates
+  // and isolate superseded schedules from firing under a replacement schedule's token.
   // Roll back the schedule metadata if pushing the initial delayed job fails.
-  const jobId = `${scheduleJobPrefix(host.encodedQueueName, name)}${nextRunAt}`;
+  const jobId = `${scheduleJobPrefix(host.encodedQueueName, name)}${scheduleToken}:${nextRunAt}`;
   try {
     await host.push(payload, {
       ...options,
@@ -127,6 +151,9 @@ export async function schedule<Payload, Result>(
       .catch(() => {});
     throw err;
   }
+
+  // Cancel any stale delayed/waiting occurrences left by a previous schedule with the same name.
+  await cancelQueuedScheduleJobs(host, name, scheduleToken).catch(() => {});
 
   return {
     name,
@@ -150,23 +177,7 @@ export async function unschedule<Payload, Result>(
   const scheduleTable = getScheduleTable(host);
   const deleted = await scheduleTable.delete(scheduleKey(host.encodedQueueName, name));
   try {
-    const schedPrefix = scheduleJobPrefix(host.encodedQueueName, name);
-    const CANCEL_CHUNK_SIZE = 200;
-    const chunk: Array<string | number> = [];
-    for await (const rec of host.table.findRecordsCursor({
-      where: { state: { $in: ["delayed", "waiting"] } },
-      select: ["_id"],
-    })) {
-      if (String(rec.key).startsWith(schedPrefix)) {
-        chunk.push(rec.key);
-        if (chunk.length >= CANCEL_CHUNK_SIZE) {
-          await host.table.deleteMany(chunk.splice(0, chunk.length));
-        }
-      }
-    }
-    if (chunk.length > 0) {
-      await host.table.deleteMany(chunk);
-    }
+    await cancelQueuedScheduleJobs(host, name);
   } catch (err) {
     throw new KvdbQueueError(`Failed to cancel queued occurrences for schedule "${name}"`, { cause: err });
   }
@@ -198,11 +209,16 @@ export async function triggerNextSchedule<Payload, Result>(
 ): Promise<void> {
   const queuePrefix = `sched:${host.encodedQueueName}::`;
   if (!jobId.startsWith(queuePrefix)) return;
-  const lastColon = jobId.lastIndexOf(":");
-  if (lastColon <= queuePrefix.length) return;
+  const remainder = jobId.slice(queuePrefix.length);
+  const lastColon = remainder.lastIndexOf(":");
+  if (lastColon <= 0) return;
+  const prevColon = remainder.lastIndexOf(":", lastColon - 1);
+  if (prevColon <= 0) return;
+  const jobScheduleToken = remainder.slice(prevColon + 1, lastColon);
+  if (!jobScheduleToken) return;
   let scheduleName: string;
   try {
-    scheduleName = decodeURIComponent(jobId.slice(queuePrefix.length, lastColon));
+    scheduleName = decodeURIComponent(remainder.slice(0, prevColon));
   } catch {
     return;
   }
@@ -214,7 +230,7 @@ export async function triggerNextSchedule<Payload, Result>(
   let previousLastTriggeredJobId: string | undefined;
   try {
     await scheduleTable.update(schedKey, (curr) => {
-      if (!curr || curr.lastTriggeredJobId === jobId) {
+      if (!curr || curr.scheduleToken !== jobScheduleToken || curr.lastTriggeredJobId === jobId) {
         throw SCHED_SKIP;
       }
       claimedSched = curr;
@@ -244,10 +260,10 @@ export async function triggerNextSchedule<Payload, Result>(
     if (nextRunAt > 0) {
       // Guard against resurrection if unschedule() or a replacement schedule() ran concurrently
       const stillActive = await scheduleTable.get(schedKey);
-      if (!stillActive || stillActive.scheduleToken !== claimedSched.scheduleToken) {
+      if (!stillActive || stillActive.scheduleToken !== jobScheduleToken) {
         return;
       }
-      const nextJobId = `${scheduleJobPrefix(host.encodedQueueName, scheduleName)}${nextRunAt}`;
+      const nextJobId = `${scheduleJobPrefix(host.encodedQueueName, scheduleName)}${jobScheduleToken}:${nextRunAt}`;
       await host.push(claimedSched.payload, {
         ...claimedSched.options,
         jobId: nextJobId,

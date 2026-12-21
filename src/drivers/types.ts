@@ -39,8 +39,8 @@ export interface SchemaTableDriver<_Value = JsonValue, Columns extends Record<st
   ): AsyncIterable<{ key: string | number; value: string; columns: Record<string, unknown> }>;
   /** Count matching records using native database aggregation. */
   count?(where: QueryNode): MaybePromise<number>;
-  /** Optional native GROUP BY count aggregation for a physical column (live rows only). */
-  countByColumn?(columnName: string): MaybePromise<Record<string, number>>;
+  /** Optional native GROUP BY count aggregation for a physical key (live rows only). */
+  countByKey?(keyName: string): MaybePromise<Record<string, number>>;
   /** Optional lightweight existence check returning live matching primary keys (avoids reading full JSON values). */
   getExistingKeys?(keys: (string | number)[]): MaybePromise<Set<string | number>>;
   /** Optional atomic batch record insertion. */
@@ -156,7 +156,7 @@ export interface Driver extends KVStore {
   purgeExpired(): MaybePromise<number>;
 
   openSchemaTable?<Columns extends Record<string, unknown>>(name: string, schema?: TableSchema<Columns> | MultiKeySchema<Columns>): MaybePromise<SchemaTableDriver<JsonValue, Columns> | undefined>;
-  dropSchemaTable?(name: string): MaybePromise<void>;
+  dropSchemaTable?(name: string): MaybePromise<boolean>;
 
   /** Execute an async callback inside a backend ACID transaction (when supported). */
   transaction?<T>(fn: () => Promise<T>): Promise<T>;

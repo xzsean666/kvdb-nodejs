@@ -661,13 +661,13 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       : this.collection.countDocuments({ $and: conditions });
   }
 
-  async countByColumn(columnName: string): Promise<Record<string, number>> {
-    if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
-      throw new KvdbConfigError(`Unknown key: ${columnName}`);
+  async countByKey(keyName: string): Promise<Record<string, number>> {
+    if (keyName !== this.pkName && !Object.hasOwn(this.secondaryKeys, keyName)) {
+      throw new KvdbConfigError(`Unknown key: ${keyName}`);
     }
     const pipeline = [
       { $match: { $or: [{ expiresAt: null }, { expiresAt: { $gt: Date.now() } }] } },
-      { $group: { _id: `$${columnName}`, count: { $sum: 1 } } },
+      { $group: { _id: `$${keyName}`, count: { $sum: 1 } } },
     ];
     const sOpts = this.sessionOpts();
     const cursor = sOpts
@@ -675,9 +675,9 @@ export class MongoSchemaTable<Columns extends Record<string, unknown>>
       : this.collection.aggregate(pipeline);
     const rows = await cursor.toArray();
     const colType =
-      columnName === this.pkName
+      keyName === this.pkName
         ? (this.schema.primaryKey?.type ?? "string")
-        : this.secondaryKeys[columnName]?.type;
+        : this.secondaryKeys[keyName]?.type;
     const counts: Record<string, number> = {};
     for (const row of rows) {
       if (row._id !== null && row._id !== undefined) {

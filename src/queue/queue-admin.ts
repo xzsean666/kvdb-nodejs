@@ -40,7 +40,7 @@ export async function getStats<Payload, Result>(
     total: 0,
   };
 
-  const grouped = await host.table.countByColumn("state");
+  const grouped = await host.table.countByKey("state");
   if (grouped) {
     for (const s of states) {
       const c = grouped[s] ?? 0;

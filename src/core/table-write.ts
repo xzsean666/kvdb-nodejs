@@ -317,27 +317,35 @@ async function executeDirectUpdate<Value, Columns extends Record<string, unknown
         return out.result;
       });
     } else {
-      const record = await schema.getRecord(key);
-      const out = computeUpdateMutation(host, record, strKey, patch, options, schema.schema);
-      written = out.written;
-      writtenTtl = out.writtenTtl;
-      let encoded = out.result.value;
-      let columnsToWrite = out.result.columns ?? record?.columns ?? {};
-      if (hasBeforeWrite) {
-        const before = await applyBeforeWrite(host, strKey, written, writtenTtl);
-        written = before.value;
-        writtenTtl = before.ttlMs;
-        encoded = serializeFast(written as JsonValue);
-        const explicitKeys = options.keys as Record<string, unknown> | undefined;
-        columnsToWrite = syncColumnsAfterBeforeWrite(
-          schema.schema,
-          written,
-          columnsToWrite,
-          explicitKeys,
-          options.autoSyncKeys !== false,
-        );
+      const runWithBeforeWrite = async () => {
+        const record = await schema.getRecord(key);
+        const out = computeUpdateMutation(host, record, strKey, patch, options, schema.schema);
+        written = out.written;
+        writtenTtl = out.writtenTtl;
+        let encoded = out.result.value;
+        let columnsToWrite = out.result.columns ?? record?.columns ?? {};
+        if (hasBeforeWrite) {
+          const before = await applyBeforeWrite(host, strKey, written, writtenTtl);
+          written = before.value;
+          writtenTtl = before.ttlMs;
+          encoded = serializeFast(written as JsonValue);
+          const explicitKeys = options.keys as Record<string, unknown> | undefined;
+          columnsToWrite = syncColumnsAfterBeforeWrite(
+            schema.schema,
+            written,
+            columnsToWrite,
+            explicitKeys,
+            options.autoSyncKeys !== false,
+          );
+        }
+        await schema.setRecord(key, encoded, columnsToWrite, writtenTtl);
+      };
+      const driver = hasBeforeWrite && !host.isInTransaction() ? await host.getDriver() : undefined;
+      if (driver?.transaction) {
+        await driver.transaction(runWithBeforeWrite);
+      } else {
+        await runWithBeforeWrite();
       }
-      await schema.setRecord(key, encoded, columnsToWrite, writtenTtl);
     }
   } else {
     const driver = await host.getDriver();
@@ -350,15 +358,22 @@ async function executeDirectUpdate<Value, Columns extends Record<string, unknown
     if (driver.update && !hasBeforeWrite) {
       await driver.update(cKey, mutate);
     } else {
-      const res = mutate(await driver.get(cKey));
-      let encoded = res.value;
-      if (hasBeforeWrite) {
-        const before = await applyBeforeWrite(host, strKey, written, writtenTtl);
-        written = before.value;
-        writtenTtl = before.ttlMs;
-        encoded = serializeFast(written as JsonValue);
+      const runWithBeforeWrite = async () => {
+        const res = mutate(await driver.get(cKey));
+        let encoded = res.value;
+        if (hasBeforeWrite) {
+          const before = await applyBeforeWrite(host, strKey, written, writtenTtl);
+          written = before.value;
+          writtenTtl = before.ttlMs;
+          encoded = serializeFast(written as JsonValue);
+        }
+        await driver.set(cKey, encoded, writtenTtl);
+      };
+      if (hasBeforeWrite && !host.isInTransaction() && driver.transaction) {
+        await driver.transaction(runWithBeforeWrite);
+      } else {
+        await runWithBeforeWrite();
       }
-      await driver.set(cKey, encoded, writtenTtl);
     }
   }
 
@@ -498,31 +513,39 @@ export async function runUpdateRecord<Value, Columns extends Record<string, unkn
       finalColumns = validatedCols as Columns;
       finalTtl =
         mutation.ttlMs ??
-        (parsedCurrent?.expiresAt ? ttlFromExpiry(parsedCurrent.expiresAt) : undefined);
+        (parsedCurrent?.expiresAt !== undefined ? ttlFromExpiry(parsedCurrent.expiresAt) : undefined);
       return { value: serializeFast(finalValue as JsonValue), columns: validatedCols, ttlMs: finalTtl };
     };
 
     if (schema.updateRecord && !hasBeforeWrite) {
       await schema.updateRecord(key, buildMutation);
     } else {
-      const next = buildMutation(await schema.getRecord(key));
-      let encoded = next.value;
-      let columnsToWrite = next.columns ?? {};
-      if (hasBeforeWrite) {
-        const before = await applyBeforeWrite(host, strKey, finalValue, finalTtl);
-        finalValue = before.value;
-        finalTtl = before.ttlMs;
-        encoded = serializeFast(finalValue as JsonValue);
-        columnsToWrite = syncColumnsAfterBeforeWrite(
-          schema.schema,
-          finalValue,
-          columnsToWrite,
-          lastExplicitKeys,
-          lastAutoSync,
-        );
-        finalColumns = columnsToWrite as Columns;
+      const runWithBeforeWrite = async () => {
+        const next = buildMutation(await schema.getRecord(key));
+        let encoded = next.value;
+        let columnsToWrite = next.columns ?? {};
+        if (hasBeforeWrite) {
+          const before = await applyBeforeWrite(host, strKey, finalValue, finalTtl);
+          finalValue = before.value;
+          finalTtl = before.ttlMs;
+          encoded = serializeFast(finalValue as JsonValue);
+          columnsToWrite = syncColumnsAfterBeforeWrite(
+            schema.schema,
+            finalValue,
+            columnsToWrite,
+            lastExplicitKeys,
+            lastAutoSync,
+          );
+          finalColumns = columnsToWrite as Columns;
+        }
+        await schema.setRecord(key, encoded, columnsToWrite, finalTtl);
+      };
+      const driver = hasBeforeWrite && !host.isInTransaction() ? await host.getDriver() : undefined;
+      if (driver?.transaction) {
+        await driver.transaction(runWithBeforeWrite);
+      } else {
+        await runWithBeforeWrite();
       }
-      await schema.setRecord(key, encoded, columnsToWrite, finalTtl);
     }
 
     await host.emitWriteEffects([{ strKey, cKey, value: finalValue, ttlMs: finalTtl }]);

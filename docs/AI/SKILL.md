@@ -174,7 +174,7 @@ await t.getBy(keyName, keyValue); // SchemaTable 二级键点查
 await t.getMany(keys, { skipCache?, includeDeleted? });
 await t.exists(key);
 await t.count(query?);
-await t.countByColumn(columnName); // SchemaTable 原生单条 GROUP BY 统计
+await t.countByKey(keyName); // SchemaTable 原生单条 GROUP BY 统计
 await t.find(query?);
 await t.findOne(query?);
 await t.findRecords(query?);
@@ -327,10 +327,10 @@ try {
 
 1. **`table.set` 没有单对象重载，且禁止传 `undefined`**：写 `table.set(key, value, { keys })`，或用 `table.insert(value)`；删除必须显式调用 `table.delete(key)`（`set(k, undefined)` 抛 `KvdbSerializationError`）。
 2. **`updateRecord` 回调签名**：接收 `{ value, keys, expiresAt? } | undefined`，返回 `{ value?, keys?, ttlMs?, autoSyncKeys? }`（已彻底移除 `columns`、`InferSchemaColumns`、`QueueColumns`）。
-3. **统一术语约定**：全仓统一使用 **`keys`**（`schema.keys`、`set(..., { keys })`、`record.keys`、`insert().keys`、`where: { keys: ..., value: ... }`、`InferSchemaKeys`、`QueueKeys`、`KeyDefinition`、`validateMultiKeySchema`、`validateKeyValues`）。
+3. **统一术语约定**：全仓统一使用 **`keys`**（`schema.keys`、`set(..., { keys })`、`record.keys`、`insert().keys`、`where: { keys: ..., value: ... }`、`countByKey()`、`InferSchemaKeys`、`QueueKeys`、`KeyDefinition`、`validateMultiKeySchema`、`validateKeyValues`）。
 4. **`Queue` & `Cron` 规则**：入队是 `push()` 不是 `add()`；载荷字段是 `job.payload` 不是 `job.data`；`priority` **越小越优先**；`Cron` **默认 `"UTC"` 时区**。
 5. **`Cache` 生命周期与参数**：谁创建谁关闭（外部传入的 `new Cache(...)` 不会被 `db.close()` / `dropTable()` 关闭）；`Cache.wrap` 第三参数必须是 `{ ttlMs, refreshThreshold? }` 对象；`MemoryStore` 只收 `{ max }`。
-6. **严格序列化**：禁止写入 `Set` / `Map` / `RegExp` / `Error` / `Uint8Array` 等非 JSON 内置对象（直接抛 `KvdbSerializationError`，不再静默存成 `{}`）；`SQL $eq` 不接受对象/数组；`$like` 最多 12 个通配段。
+6. **严格序列化**：禁止写入 `Set` / `Map` / `RegExp` / `Error` / `Buffer` / `Uint8Array` 等非 JSON 内置对象（直接抛 `KvdbSerializationError`，不再静默存成 `{}` 或 `{ type: "Buffer", data: [...] }`）；`SQL $eq` 不接受对象/数组；`$like` 最多 12 个通配段。
 7. **动态加非空列**：`addKey` 设 `nullable: false` 时必须带 `default`。
 8. **禁止在无索引 KV 表大范围 `find`**：高频查询请用 `defineSchema` + `schemaTable`（配合 `path` 自动同步），并用 `explain()` 确认是否命中物理列。
 9. **`autoBatch` 默认开启且 `adaptive: true`**：空闲单笔写微任务 ~0ms 刷盘，高并发自动切回 20ms / 50 条窗口折叠；关键表（订单/支付等）可按表传 `autoBatch: false` 直写落盘；外部 SQL 直读前需 `await table.flush()`；停机务必 `await db.close()` 或用 `await using`（`close()` 会抛出未成功的 flush 错误）。

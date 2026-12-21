@@ -4,13 +4,18 @@ import { serializeFast, stableStringify } from "./serializer.js";
 
 /** Supported data types for secondary and primary keys. */
 export type KeyType = "string" | "integer" | "number" | "boolean" | "json";
+/** Supported data types for primary keys (`"string"` or `"integer"`). */
 export type PrimaryKeyType = "string" | "integer";
 
+/** Index options for a single secondary key definition. */
 export interface KeyIndexOptions {
+  /** Optional explicit SQL/Mongo index name. */
   name?: string;
+  /** Enforce uniqueness on the indexed key values. */
   unique?: boolean;
 }
 
+/** Definition of a physical secondary key (column / top-level indexed field). */
 export interface KeyDefinition<T extends KeyType = KeyType> {
   type: T;
   nullable?: boolean;
@@ -23,14 +28,21 @@ export interface KeyDefinition<T extends KeyType = KeyType> {
   path?: string;
 }
 
+/** Definition of a table's physical primary key. */
 export interface PrimaryKeyDefinition<T extends PrimaryKeyType = PrimaryKeyType> {
+  /** Physical primary key field name (default: `"key"`). */
   name: string;
+  /** Storage type for the primary key (default: `"string"`). */
   type?: T;
 }
 
+/** Composite or single-key physical index definition. */
 export interface MultiKeyIndexDefinition {
+  /** Optional explicit index name. */
   name?: string;
+  /** Ordered list of physical key names included in the index. */
   keys: string[];
+  /** Enforce uniqueness across the indexed key tuple. */
   unique?: boolean;
 }
 
@@ -87,7 +99,7 @@ export type InferSchemaKeys<S> =
 
 /**
  * Single-source-of-truth schema builder that preserves TypeScript literal types
- * so `db.schemaTable(name, schema)` infers typed `Columns` automatically.
+ * so `db.schemaTable(name, schema)` infers typed `Keys` automatically.
  */
 export function defineSchema<
   const Keys extends Record<string, KeyDefinition>,

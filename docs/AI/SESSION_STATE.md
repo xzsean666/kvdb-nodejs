@@ -114,8 +114,26 @@ pnpm test:compliance:all
 
 - **定位修正**：明确 `kvdb-sdk` 核心目标是 **AI 友好、易用、零外部基础设施起步、生产可用且可靠**，不替代 Drizzle/Prisma/Kysely（强关系/JOIN）、BullMQ/Temporal（大规模分布式队列）或专业 Redis 集群。已同步至 [README.md](file:///ssd0/git/kvdb-nodejs/README.md)、[AGENTS.md](file:///ssd0/git/kvdb-nodejs/AGENTS.md)、[GOAL.md](file:///ssd0/git/kvdb-nodejs/docs/AI/GOAL.md)、[SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md)、[ARCHITECTURE.md](file:///ssd0/git/kvdb-nodejs/docs/ARCHITECTURE.md) 与 [SKILL.md](file:///ssd0/git/kvdb-nodejs/docs/AI/SKILL.md)。
 - **元数据与示例修正**：
-  - [package.json](file:///ssd0/git/kvdb-nodejs/package.json)：补齐 `author`、`homepage`、`repository`、`bugs` 字段。
+  - [package.json](file:///ssd0/git/kvdb-nodejs/package.json)：补齐 `author`、`homepage`、`repository`、`bugs` 字段，并将 `docs/AI/SKILL.md` 纳入 `files` 发布清单。
   - [README.md](file:///ssd0/git/kvdb-nodejs/README.md)：`RateLimiter` 示例改用 `result.retryAfterMs`（与 `RateLimitResult` 语义一致），修正测试文件数/用例数描述。
   - [SPEC.md](file:///ssd0/git/kvdb-nodejs/docs/SPEC.md)：更新 `v2.0.0` 当前版本说明与 `RateLimitResult` 示例（补齐 `retryAfterMs: 0`）。
   - [AGENTS.md](file:///ssd0/git/kvdb-nodejs/AGENTS.md)：同步当前状态为 `v2.0.0` 与 5 驱动现状。
   - 本文件：修正过期测试统计与文件行数描述。
+
+---
+
+## 7. 深度代码审计修复与去历史包袱（2026-12-19）
+
+- **并发与事务原子性**：[table-write.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-write.ts) 在存在 `beforeWrite` hook 时，对 `update()` / `updateRecord()` 在驱动支持 `transaction()` 且未处于外层事务时自动包裹事务执行，消除非原子 `get → set` 丢写隐患；修正 `parsedCurrent?.expiresAt !== undefined` 判定。
+- **定时调度与 Worker 生命周期**：
+  - [queue-schedule.ts](file:///ssd0/git/kvdb-nodejs/src/queue/queue-schedule.ts)：jobId 纳入 `scheduleToken` 并在覆盖同名调度时先收集再取消旧 `delayed`/`waiting` 任务，彻底阻断旧任务复活与 SQLite 游标边遍历边删除风险。
+  - [worker.ts](file:///ssd0/git/kvdb-nodejs/src/queue/worker.ts)：未 `start()` 的 `Worker` 调用 `close()` 也触发 `"closed"` 事件，防止 `KVDB.activeWorkers` 泄漏；禁止在 `close()` 后重启（抛 `KvdbQueueError`）。
+- **批处理缓存与契约去历史包袱**：
+  - [table-batch.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-batch.ts)：顺序模式（`coalesce: false`）在 `skipCache: true` 时同步删除旧缓存，与合并模式一致。
+  - [kvdb.ts](file:///ssd0/git/kvdb-nodejs/src/core/kvdb.ts) & 四大驱动 `dropSchemaTable()`：统一返回真实 `boolean`（不再恒返 `true`）；`alterTable()` 表不存在时直接抛 `KvdbSchemaError`，不再污染 `tableCache`。
+  - 彻底将公开 API `countByColumn` 重命名为 `countByKey`（无旧别名），同步更新 4 驱动、`table-read.ts`、`table.ts`、`queue-admin.ts`、测试与 `docs/AI/SKILL.md`。
+  - [serializer.ts](file:///ssd0/git/kvdb-nodejs/src/core/serializer.ts)：抽取 `isDisallowedBuiltin()`，在顶层与嵌套属性路径均拒绝 `Buffer`（与 `Uint8Array` 对齐）；统一循环引用报错路径格式。
+  - [table-dx.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-dx.ts)：`increment()` 遇数组非数字路径显式抛 `KvdbQueryError`，防止挂 expando 属性静默丢数据。
+  - [compiler.ts](file:///ssd0/git/kvdb-nodejs/src/query/compiler.ts)：清理过时 `"in v1"` 错误文案。
+- **AI 友好性提升**：`package.json` `files` 加入 `docs/AI/SKILL.md`；补齐 [errors.ts](file:///ssd0/git/kvdb-nodejs/src/core/errors.ts) 与 [table-schema.ts](file:///ssd0/git/kvdb-nodejs/src/core/table-schema.ts) 导出 JSDoc，并修正 `defineSchema` 注释中残留的 `Columns` 为 `Keys`。
+- **回归测试与验证**：新增 [audit-fixes-v21.test.ts](file:///ssd0/git/kvdb-nodejs/test/unit/audit-fixes-v21.test.ts)；`pnpm lint` 0 错误；`pnpm test` **55 passed / 6 skipped（61 文件）、485 passed / 54 skipped（539 用例）**；`pnpm build` 通过；`pnpm examples` 27/27 执行通过（Redis/MySQL 示例因无本地服务按设计跳过）。

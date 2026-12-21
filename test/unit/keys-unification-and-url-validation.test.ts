@@ -91,7 +91,7 @@ describe("Comprehensive Optimizations & Bug Fixes Regression Suite", () => {
     expect(changed?.meta).toEqual({ a: 1, b: 3 });
   });
 
-  it("aligns Queue.pushMany dedup with push(), aggregates getStats() via countByColumn, and propagates non-sentinel errors", async () => {
+  it("aligns Queue.pushMany dedup with push(), aggregates getStats() via countByKey, and propagates non-sentinel errors", async () => {
     await using db = KVDB.open(":memory:");
     const q = db.queue<{ v: number }>("jobs");
 

@@ -124,8 +124,7 @@ function walk(node: QueryNode, dialect: SqlDialect, params: unknown[]): string {
     case "cmp":
       return compileCompare(node.op, node.path, node.value, dialect, params);
     case "elemMatch":
-      // v1: not yet supported by the SQL dialects; surfaced explicitly.
-      throw new KvdbQueryError("$elemMatch is not supported by the SQL backends in v1");
+      throw new KvdbQueryError("$elemMatch is not supported by SQL backends");
     default: {
       const exhaustive: never = node;
       throw new KvdbQueryError(`Unhandled query node: ${JSON.stringify(exhaustive)}`);

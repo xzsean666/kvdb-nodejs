@@ -2,6 +2,7 @@
 // backoff retries, and graceful shutdown (docs/AI/tasks/completed/TASK-028-QUEUE.md).
 
 import { EventEmitter } from "node:events";
+import { KvdbQueueError } from "../core/errors.js";
 import type { Queue } from "./queue.js";
 import type {
   Job,
@@ -29,6 +30,7 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
 
   private isRunning = false;
   private isPaused = false;
+  private isClosed = false;
   private hadWork = false;
   private activeJobs = new Map<
     string,
@@ -90,6 +92,9 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
    * Start the worker and begin polling for ready jobs.
    */
   start(): this {
+    if (this.isClosed) {
+      throw new KvdbQueueError("Worker has been closed and cannot be restarted");
+    }
     if (this.isRunning) return this;
     this.isRunning = true;
     this.isPaused = false;
@@ -123,9 +128,16 @@ export class Worker<Payload = unknown, Result = unknown> extends EventEmitter {
     if (this.closePromise) {
       return this.closePromise;
     }
-    if (!this.isRunning) return;
+    if (this.isClosed) return;
+    const wasRunning = this.isRunning;
+    this.isClosed = true;
     this.isRunning = false;
     this.isPaused = false;
+
+    if (!wasRunning) {
+      this.emit("closed");
+      return;
+    }
 
     this.closePromise = (async () => {
       // Wake up any sleeping poll loop

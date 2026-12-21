@@ -5,7 +5,7 @@ import type { Driver, SchemaTableDriver } from "../drivers/types.js";
 import type { HookRuntime } from "../plugins/runtime.js";
 import type { KeyScope } from "./key.js";
 import { toPhysicalPrefix, toUserKey } from "./key.js";
-import { KvdbError } from "./errors.js";
+import { KvdbError, KvdbQueryError } from "./errors.js";
 import { deserialize } from "./serializer.js";
 import { isSoftDeletedValue } from "./soft-delete.js";
 import { parsePath } from "../query/parser.js";
@@ -406,6 +406,11 @@ export async function runIncrement<Value, Columns extends Record<string, unknown
         let target: Record<string, unknown> = obj;
         for (let i = 0; i < pathSegments.length - 1; i++) {
           const seg = pathSegments[i]!;
+          if (Array.isArray(target) && !/^(?:0|[1-9]\d*)$/.test(seg)) {
+            throw new KvdbQueryError(
+              `Cannot traverse non-index property "${seg}" on an array at path "${options.path}"`,
+            );
+          }
           const existing = target[seg];
           const next: Record<string, unknown> =
             !existing || typeof existing !== "object"
@@ -417,6 +422,11 @@ export async function runIncrement<Value, Columns extends Record<string, unknown
           target = next;
         }
         const lastSeg = pathSegments[pathSegments.length - 1]!;
+        if (Array.isArray(target) && !/^(?:0|[1-9]\d*)$/.test(lastSeg)) {
+          throw new KvdbQueryError(
+            `Cannot increment non-index property "${lastSeg}" on an array at path "${options.path}"`,
+          );
+        }
         finalValue = toNum(target[lastSeg]) + amount;
         target[lastSeg] = finalValue;
         return obj as Value;

@@ -482,16 +482,16 @@ export class MysqlSchemaTable<Columns extends Record<string, unknown>>
     return Number((rows[0] as { count?: unknown } | undefined)?.count ?? 0);
   }
 
-  async countByColumn(columnName: string): Promise<Record<string, number>> {
-    if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
-      throw new KvdbConfigError(`Unknown key: ${columnName}`);
+  async countByKey(keyName: string): Promise<Record<string, number>> {
+    if (keyName !== this.pkName && !Object.hasOwn(this.secondaryKeys, keyName)) {
+      throw new KvdbConfigError(`Unknown key: ${keyName}`);
     }
     const colType =
-      columnName === this.pkName
+      keyName === this.pkName
         ? (this.schema.primaryKey?.type ?? "string")
-        : this.secondaryKeys[columnName]?.type;
+        : this.secondaryKeys[keyName]?.type;
     const [rows] = await this.queryable.query<RowDataPacket[]>(
-      `SELECT \`${columnName}\` AS k, COUNT(*) AS count FROM \`${this.table}\` WHERE (\`expires_at\` IS NULL OR \`expires_at\` > ?) GROUP BY \`${columnName}\``,
+      `SELECT \`${keyName}\` AS k, COUNT(*) AS count FROM \`${this.table}\` WHERE (\`expires_at\` IS NULL OR \`expires_at\` > ?) GROUP BY \`${keyName}\``,
       [Date.now()],
     );
     const counts: Record<string, number> = {};

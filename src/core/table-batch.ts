@@ -139,9 +139,9 @@ export async function flushTableBatch<Value>(
           await driver!.set(cKey, raw, ttlMs);
         }
         if (ctx.cache && !ctx.writeBatcher?.hasPending(op.key)) {
-          if (isImmediateExpiryTtl(ttlMs)) {
+          if (isImmediateExpiryTtl(ttlMs) || op.item.skipCache) {
             await ctx.cache.delete(cKey);
-          } else if (!op.item.skipCache) {
+          } else {
             await ctx.cache.set(cKey, op.item.value, ttlMs);
           }
         }

@@ -114,7 +114,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "docs/AI/SKILL.md"
   ],
   "scripts": {
     "prepare": "tsup",

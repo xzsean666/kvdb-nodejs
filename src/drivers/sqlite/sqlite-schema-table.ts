@@ -512,16 +512,16 @@ export class SqliteSchemaTable<Columns extends Record<string, unknown>>
     });
   }
 
-  countByColumn(columnName: string): MaybePromise<Record<string, number>> {
+  countByKey(keyName: string): MaybePromise<Record<string, number>> {
     return this.withTxIsolation(() => {
-      if (columnName !== this.pkName && !Object.hasOwn(this.secondaryKeys, columnName)) {
-        throw new KvdbConfigError(`Unknown key: ${columnName}`);
+      if (keyName !== this.pkName && !Object.hasOwn(this.secondaryKeys, keyName)) {
+        throw new KvdbConfigError(`Unknown key: ${keyName}`);
       }
       const colType =
-        columnName === this.pkName
+        keyName === this.pkName
           ? (this.schema.primaryKey?.type ?? "string")
-          : this.secondaryKeys[columnName]?.type;
-      const colIdent = quoteIdent(columnName);
+          : this.secondaryKeys[keyName]?.type;
+      const colIdent = quoteIdent(keyName);
       const sql = `SELECT ${colIdent} AS k, COUNT(*) AS c FROM ${quoteIdent(
         this.table,
       )} WHERE ("expires_at" IS NULL OR "expires_at" > ?) GROUP BY ${colIdent}`;

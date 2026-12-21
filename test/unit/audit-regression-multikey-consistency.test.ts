@@ -273,7 +273,7 @@ describe("Comprehensive Audit Fixes Regression Suite (TASK-072)", () => {
     const users = db.schemaTable<{ email: string; active: boolean }>("users_uniq", schema);
     await users.set("u1", { email: "a@x.com", active: true });
     await users.set("u2", { email: "b@x.com", active: false });
-    expect(await users.countByColumn("active")).toEqual({ true: 1, false: 1 });
+    expect(await users.countByKey("active")).toEqual({ true: 1, false: 1 });
 
     // Setting ttlMs <= 0 deletes immediately so UNIQUE slot is free
     await users.set("u1", { email: "a@x.com", active: true }, { ttlMs: 0 });
